@@ -61,7 +61,7 @@ Expect consent for these calls:
 - Every `import_model` call.
 - `save_document` over a different existing file.
 - `close_document` for a dirty or unsaved nonempty document.
-- `reload_document` for a dirty document.
+- Every `reload_document` call.
 - `export` over an existing destination.
 
 The operator selects **Allow Once** in FreeCAD. The local prompt expires after 30 seconds or at the operation deadline, whichever comes first. The tool refuses the effect when approval is unavailable, declined, cancelled, expired, or the target changes. A form-capable client first answers the fixed confirmation form. The signed `requestState` is single-use, target-bound, and valid for 300 seconds.
