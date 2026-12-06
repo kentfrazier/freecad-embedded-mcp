@@ -316,8 +316,8 @@ Read `details.nextTool` when present and call that tool next: its value is alway
 
 ## Sources
 
-- [FreeCAD MCP README](https://github.com/bradsjm/freecad-embedded-mcp/blob/main/README.md)
-- [Server orchestrator](https://github.com/bradsjm/freecad-embedded-mcp/blob/main/addon/FreeCADMCP/mcp_server/server.py)
-- [Tool modules](https://github.com/bradsjm/freecad-embedded-mcp/tree/main/addon/FreeCADMCP/mcp_server/tools)
-- [GUI dispatch](https://github.com/bradsjm/freecad-embedded-mcp/blob/main/addon/FreeCADMCP/mcp_server/gui_dispatch.py)
-- [Dependency-free client example (FEM)](https://github.com/bradsjm/freecad-embedded-mcp/blob/main/examples/cantilever_fem.py)
+- [FreeCAD MCP README](https://github.com/kentfrazier/freecad-embedded-mcp/blob/main/README.md)
+- [Server orchestrator](https://github.com/kentfrazier/freecad-embedded-mcp/blob/main/addon/FreeCADMCP/mcp_server/server.py)
+- [Tool modules](https://github.com/kentfrazier/freecad-embedded-mcp/tree/main/addon/FreeCADMCP/mcp_server/tools)
+- [GUI dispatch](https://github.com/kentfrazier/freecad-embedded-mcp/blob/main/addon/FreeCADMCP/mcp_server/gui_dispatch.py)
+- [Dependency-free client example (FEM)](https://github.com/kentfrazier/freecad-embedded-mcp/blob/main/examples/cantilever_fem.py)
