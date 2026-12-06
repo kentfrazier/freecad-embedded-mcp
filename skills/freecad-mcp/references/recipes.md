@@ -44,10 +44,10 @@ Use `inspect_objects`. Add a nonempty `objects` list for an explicit selection. 
 To open an FCStd file:
 
 ```json
-{"path":"/absolute/allowed/path/Bracket.FCStd","untrusted":true}
+{"path":"/absolute/allowed/path/Bracket.FCStd"}
 ```
 
-Use `open_document`. Expect consent for untrusted input.
+Use `open_document`. The operator approves the open in FreeCAD.
 
 ## Create and edit a primitive
 

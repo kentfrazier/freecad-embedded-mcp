@@ -8,8 +8,8 @@ VTK result summary against Euler-Bernoulli beam theory.
 The example is a dependency-free standard-library client for the v2 wire
 protocol: streamable HTTP on the loopback interface with bearer
 authentication, request metadata headers, per-request ``_meta`` and the
-consent elicitation round trip (used here only to close the example's own
-document at the end).
+client consent elicitation round trip. Approve the example document's dirty
+close in FreeCAD at the end.
 
 Prerequisites:
 - FreeCAD 1.1.3 or a later 1.1.x release, or stable FreeCAD 26.3.x, with the add-on installed.
@@ -442,8 +442,7 @@ def main() -> int:
         return 1
 
     # Close only the example's own document. It is dirty (the solver wrote
-    # results into it), so the server requires consent; the client accepts
-    # the elicitation round trip. No preexisting document is ever closed.
+    # results into it), so FreeCAD prompts the operator before closing it.
     tool_payload(
         f"close_document({{'document': {doc_name!r}}})",
         resolve_tool_result(client, "close_document", {"document": doc_name}),

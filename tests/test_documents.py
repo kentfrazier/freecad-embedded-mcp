@@ -237,11 +237,11 @@ def test_open_preflight_untrusted_returns_file_target_without_mutation(tmp_path)
     assert ctx.App.calls == []  # preflight never mutates
 
 
-def test_open_preflight_trusted_flag_skips_consent(tmp_path):
+def test_open_preflight_legacy_flag_does_not_change_the_target(tmp_path):
     ctx = FakeCtx(tmp_path)
     path = ctx.write_file(ctx.allowed_root / "Trusted.FCStd")
     target = documents.preflight(ctx, "open_document", {"path": path, "untrusted": False})
-    assert target is None
+    assert target == documents.preflight(ctx, "open_document", {"path": path})
 
 
 def test_open_preflight_rejects_bad_extension_and_missing_file(tmp_path):
@@ -427,11 +427,17 @@ def test_open_document_target_changed_between_consent_and_effect(tmp_path):
     assert ctx.App.calls == []
 
 
-def test_open_document_untrusted_flag_opens_without_consent(tmp_path):
+def test_open_document_legacy_flag_cannot_skip_approval(tmp_path):
     ctx = FakeCtx(tmp_path)
     path = ctx.write_file(ctx.allowed_root / "ExistingTrusted.FCStd")
-    payload = documents.HANDLERS["open_document"](ctx, {"path": path, "untrusted": False})
-    assert payload["name"] == "existing"
+    arguments = {"path": path, "untrusted": False}
+    with pytest.raises(ToolError) as excinfo:
+        documents.HANDLERS["open_document"](ctx, arguments)
+    assert excinfo.value.code == CONSENT_DENIED
+    assert ctx.App.calls == []
+    ctx.approved_target = documents.preflight(ctx, "open_document", arguments)
+    payload = documents.HANDLERS["open_document"](ctx, arguments)
+    assert payload["alreadyOpen"] is False
 
 
 def test_open_document_failure_cleans_only_newly_introduced(tmp_path):
@@ -678,6 +684,22 @@ def test_reload_document_dirty_without_consent_refuses(tmp_path):
     assert "d" in ctx.App.documents
 
 
+def test_reload_document_does_not_close_if_the_approved_file_changed(tmp_path):
+    ctx = FakeCtx(tmp_path)
+    path = ctx.allowed_root / "Existing.FCStd"
+    doc = FakeDoc("d", file_name=ctx.write_file(path, "v1"), modified=True)
+    ctx.add_document(doc)
+    arguments = {"document": "d"}
+    ctx.approved_target = documents.preflight(ctx, "reload_document", arguments)
+    ctx.write_file(path, "v2")
+
+    with pytest.raises(ToolError) as excinfo:
+        documents.HANDLERS["reload_document"](ctx, arguments)
+    assert excinfo.value.code == CONSENT_DENIED
+    assert ctx.App.calls == []
+    assert ctx.App.documents["d"] is doc
+
+
 def test_reload_document_failed_reopen_reports_truthfully(tmp_path):
     ctx = FakeCtx(tmp_path)
     path = ctx.write_file(ctx.allowed_root / "d.FCStd")
@@ -694,6 +716,27 @@ def test_reload_document_failed_reopen_reports_truthfully(tmp_path):
     assert "reopening" in message
     assert "rollback" not in message.casefold()
     assert "d" not in ctx.App.documents  # the close really happened
+
+
+def test_reload_document_does_not_reopen_replaced_file_after_close(tmp_path, monkeypatch):
+    ctx = FakeCtx(tmp_path)
+    path = ctx.allowed_root / "Existing.FCStd"
+    doc = FakeDoc("d", file_name=ctx.write_file(path, "v1"), modified=True)
+    ctx.add_document(doc)
+    arguments = {"document": "d"}
+    ctx.approved_target = documents.preflight(ctx, "reload_document", arguments)
+    close_document = ctx.App.closeDocument
+
+    def close_and_replace(name):
+        close_document(name)
+        ctx.write_file(path, "v2")
+
+    monkeypatch.setattr(ctx.App, "closeDocument", close_and_replace)
+    with pytest.raises(ToolError) as excinfo:
+        documents.HANDLERS["reload_document"](ctx, arguments)
+    assert excinfo.value.code == CONSENT_DENIED
+    assert "was closed" in excinfo.value.message
+    assert ctx.App.calls == [("closeDocument", "d")]
 
 
 def test_reload_document_unsaved_scratch_is_actionable(tmp_path):

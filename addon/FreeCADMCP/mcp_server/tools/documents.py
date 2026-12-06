@@ -2,16 +2,15 @@
 
 Every handler runs on the GUI thread; the server dispatches tool calls, so
 these functions never dispatch themselves and never wait. ``preflight`` is
-called by the server on the GUI thread before task creation and before any
-mutation, both for the initial consent challenge and again on an accepted
-retry; it must therefore stay pure (no document mutations, no recompute) and
-deterministic for the same arguments.
+called by the server on the GUI thread to identify the target for client
+elicitation and FreeCAD approval, and again after the dialog. It must stay
+pure (no document mutations, no recompute).
 
 Consent targets
 ---------------
 
 ``preflight`` returns ``None`` when the operation needs no consent and a
-target dictionary otherwise. The server binds the consent challenge to a
+target dictionary otherwise. The server binds approval to a
 fingerprint of the target while excluding the ``requires_consent`` and
 ``message`` keys, so those two keys never influence consent identity. File
 targets carry the canonical real path plus the server's file fingerprint at
@@ -185,8 +184,8 @@ def _target_identity(target: dict[str, Any]) -> dict[str, Any]:
 def _require_approved(ctx: Any, target: dict[str, Any] | None) -> None:
     """Recheck the consent target immediately before an effect.
 
-    The server stored ``ctx.approved_target`` when it consumed the consent
-    nonce. The recomputed target must carry the same identity keys; anything
+    The server stored ``ctx.approved_target`` after approval in FreeCAD.
+    The recomputed target must carry the same identity keys; anything
     else (including no approved target at all) is a changed-target rejection
     that performs no effect and asks the client for fresh consent.
     """
@@ -206,7 +205,7 @@ def _require_approved(ctx: Any, target: dict[str, Any] | None) -> None:
 
 
 def _file_consent_target(ctx: Any, path: str, *, purpose: str, message: str) -> dict[str, Any]:
-    """Build a file consent target with its preflight content fingerprint."""
+    """Build a file consent target with its preflight fingerprint."""
     return {
         "kind": "file",
         "path": path,
@@ -296,17 +295,12 @@ def preflight(ctx: Any, name: str, args: dict[str, Any]) -> dict[str, Any] | Non
     return None  # new_document
 
 
-def _open_preflight(ctx: Any, args: dict[str, Any]) -> dict[str, Any] | None:
-    """Return the untrusted-open consent target, or None for a trusted open."""
+def _open_preflight(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+    """Return the consent target for an FCStd open."""
     path = _canonical_document_path(ctx, args.get("path"), what="open path")
     _validate_fcstd_path(path, what="open path")
     if not os.path.isfile(path):
         raise ToolError(VALIDATION_FAILED, f"no such document file: '{path}'")
-    untrusted = args.get("untrusted", True)
-    if untrusted is not True and untrusted is not False:
-        raise ToolError(VALIDATION_FAILED, "untrusted must be a boolean when provided")
-    if not untrusted:
-        return None
     return _open_target(ctx, path)
 
 
@@ -340,6 +334,11 @@ def _close_preflight(ctx: Any, args: dict[str, Any]) -> dict[str, Any] | None:
     doc = ctx.require_document(args["document"])
     if not _is_dirty(ctx, doc):
         return None
+    return _close_target(ctx, doc)
+
+
+def _close_target(ctx: Any, doc: Any) -> dict[str, Any]:
+    """Bind approval to the dirty document that will be closed."""
     message = (
         f"Close document '{doc.Name}'? It has unsaved changes (or has never "
         "been saved); closing will discard them."
@@ -353,11 +352,21 @@ def _reload_preflight(ctx: Any, args: dict[str, Any]) -> dict[str, Any] | None:
     path = _reload_path(ctx, doc)
     if not _is_dirty(ctx, doc):
         return None
+    return _reload_target(ctx, doc, path)
+
+
+def _reload_target(ctx: Any, doc: Any, path: str) -> dict[str, Any]:
+    """Bind dirty-reload approval to the document and the file it will load."""
     message = (
         f"Reload document '{doc.Name}' from '{path}'? The document has "
-        "unsaved changes that will be discarded."
+        "unsaved changes that will be discarded. Loading an FCStd file can execute "
+        "embedded Python with your full user privileges."
     )
-    return _document_consent_target(ctx, doc, purpose="reload-discard", message=message)
+    return {
+        **_document_consent_target(ctx, doc, purpose="reload-discard", message=message),
+        "path": path,
+        "fingerprint": ctx.file_fingerprint(path),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -426,19 +435,16 @@ TOOL_DEFINITIONS = [
         "open_document",
         "Open an existing .FCStd document from an allowed root and return its "
         "actual Name, Label, object count, file path and current generation. "
-        "Untrusted opens "
-        "(the default) require MRTR consent first, because loading an FCStd "
-        "file can execute embedded Python; a granted consent never certifies "
-        "the file safe. A failed load removes only documents the failure "
-        "newly introduced, never preexisting ones. A path that is already "
+        "Every open requires approval in FreeCAD because loading an FCStd "
+        "file can execute embedded Python. A failed load removes only documents "
+        "it newly introduced. A path that is already "
         "open returns the live in-memory document without re-reading the "
         "file, reported as alreadyOpen.",
         {
             "path": {"type": "string", "minLength": 1},
             "untrusted": {
                 "type": "boolean",
-                "default": True,
-                "description": "Require consent before opening (default true).",
+                "description": "Legacy compatibility field. FreeCAD approval is always required.",
             },
         },
         ["path"],
@@ -456,7 +462,7 @@ TOOL_DEFINITIONS = [
         "``path`` is an actionable error. An explicit ``path`` performs a "
         "native save-as: saving to the document's own current file is normal "
         "behavior, while saving over a different existing file requires "
-        "overwrite consent first. The result reports the saved path and the "
+        "approval in FreeCAD. The result reports the saved path and the "
         "document's generation after the write.",
         {
             "document": _DOCUMENT_SCHEMA,
@@ -477,7 +483,7 @@ TOOL_DEFINITIONS = [
     _definition(
         "close_document",
         "Close exactly one document. A dirty or unsaved nonempty document "
-        "requires MRTR consent first; unsaved changes are then discarded. "
+        "requires approval in FreeCAD before unsaved changes are discarded. "
         "Only the named document is closed. The result reports the path, "
         "whether the pre-close state discarded unsaved changes, and the "
         "document's final known generation.",
@@ -494,7 +500,7 @@ TOOL_DEFINITIONS = [
     _definition(
         "reload_document",
         "Reload a document from its saved .FCStd file: requires a saved "
-        "existing path, asks for dirty-discard consent when the document is "
+        "existing path, asks for approval in FreeCAD when the document is "
         "dirty, then closes and reopens it. Returns the actual reopened "
         "Name, Label, object count, file path and generation. If reopening "
         "fails after the close, the error says so truthfully; no rollback is "
@@ -534,13 +540,8 @@ def _open_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     _validate_fcstd_path(canonical, what="open path")
     if not os.path.isfile(canonical):
         raise ToolError(VALIDATION_FAILED, f"no such document file: '{canonical}'")
-    untrusted = arguments.get("untrusted", True)
-    if untrusted is not True and untrusted is not False:
-        raise ToolError(VALIDATION_FAILED, "untrusted must be a boolean when provided")
-    if untrusted:
-        # Recheck against the canonical path resolved above: consent binds
-        # to the exact file this handler opens, never a re-resolution.
-        _require_approved(ctx, _open_target(ctx, canonical))
+    # Bind approval to the exact canonical path this handler opens.
+    _require_approved(ctx, _open_target(ctx, canonical))
 
     app = ctx.App
     before = set(app.listDocuments())
@@ -635,7 +636,7 @@ def _close_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     ctx.check_document_idle(doc)
     discarded_changes = _is_dirty(ctx, doc)
     if discarded_changes:
-        _require_approved(ctx, _close_preflight(ctx, arguments))
+        _require_approved(ctx, _close_target(ctx, doc))
     name = str(doc.Name)
     path = str(getattr(doc, "FileName", "")) or None
     # Read while the document is still live; reported as the result's final
@@ -661,8 +662,11 @@ def _reload_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     doc = ctx.require_document(arguments["document"])
     ctx.check_document_idle(doc)
     path = _reload_path(ctx, doc)
+    approved_file = None
     if _is_dirty(ctx, doc):
-        _require_approved(ctx, _reload_preflight(ctx, arguments))
+        target = _reload_target(ctx, doc, path)
+        _require_approved(ctx, target)
+        approved_file = target["fingerprint"]
     name = str(doc.Name)
     try:
         ctx.App.closeDocument(name)
@@ -671,6 +675,14 @@ def _reload_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
             VALIDATION_FAILED,
             f"closing document '{name}' before reload failed: {_describe(exc)}",
         ) from exc
+    # Closing can trigger native observers. Recheck the approved file
+    # again before the load, and report the close if the file changed.
+    if approved_file is not None and ctx.file_fingerprint(path) != approved_file:
+        raise ToolError(
+            CONSENT_DENIED,
+            f"document '{name}' was closed, but its saved file changed before reopening",
+            {"reason": "target_changed", "path": path},
+        )
     try:
         reopened = ctx.App.openDocument(path)
     except Exception as exc:

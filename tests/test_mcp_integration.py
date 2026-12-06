@@ -231,9 +231,14 @@ def test_legacy_session_flow_delivers_final_results_over_sse(wired_server):
     assert finals[0]["result"]["content"][0]["type"] == "text"
 
 
-def test_legacy_formless_client_falls_back_to_execution(wired_server):
-    # 1.0 fallback over real HTTP: a formless 2025-03-26 client is never
-    # blocked by consent; the consent-requiring tool runs unprompted.
+def test_legacy_formless_client_is_denied_when_freecad_declines(wired_server, monkeypatch):
+    prompts = []
+
+    def confirm(_gui, message, **_kwargs):
+        prompts.append(message)
+        return False
+
+    monkeypatch.setattr(ts.server_module.gui_approval, "confirm_operation", confirm)
     _server, http, _waker = wired_server
     response = _post(http, _initialize("2025-03-26"), {})
     _status, _body, headers = _read_json(response)
@@ -262,9 +267,10 @@ def test_legacy_formless_client_falls_back_to_execution(wired_server):
     events = _read_sse(response)
     finals = [event for event in events if event.get("id") == 9]
     assert len(finals) == 1
-    assert finals[0]["result"].get("isError") is not True
-    assert "elicitation" not in finals[0]["result"]["content"][0]["text"]
-    assert len(ts.STUB_CALLS) == 1  # executed once, without any prompt
+    assert finals[0]["result"]["isError"] is True
+    assert "FreeCAD approval declined" in finals[0]["result"]["content"][0]["text"]
+    assert prompts == ["Close document?"]
+    assert ts.STUB_CALLS == []
 
 
 def test_modern_requests_validate_unchanged_and_skip_legacy_sessions(

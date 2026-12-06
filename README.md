@@ -324,9 +324,9 @@ The mutation is refused when the checkpoint cannot be verified. The failure repo
 
 ### Consent
 
-Destructive or untrusted operations—opening an untrusted FCStd file, importing an untrusted STEP or STL file, saving over a different existing path, overwriting an export destination, closing a dirty or unsaved nonempty document, and reloading a dirty document—offer an MRTR elicitation round trip before taking effect.
+Opening an FCStd file, importing STEP or STL, saving over a different existing file, overwriting an export destination, closing a dirty or unsaved nonempty document, and reloading a dirty document require **Allow Once** in the FreeCAD window. The prompt expires after 30 seconds or at the operation deadline, whichever comes first. A decline, cancellation, unavailable dialog, or target change during approval prevents the operation from starting. Existing clients may still send the `open_document` argument `untrusted`. Both values require approval.
 
-A client that declares `elicitation.form` must answer the fixed `confirm` boolean form. The signed, single-use `requestState` binds the principal, method, arguments, and target fingerprint, and expires after 300 seconds or a server restart. Declining, cancelling, or tampering with the consent state aborts the operation without any effect. A client without form support falls back to 1.0 behavior and proceeds without the prompt; each bypass is noted in the Report view.
+A client that declares `elicitation.form` first answers the fixed `confirm` boolean form. The signed, single-use `requestState` binds the principal, method, arguments, and target fingerprint, and expires after 300 seconds or a server restart. Clients without form support go directly to the same FreeCAD approval prompt.
 
 ### Long-running operations and cancellation
 
@@ -338,7 +338,7 @@ A client that declares `elicitation.form` must answer the fixed `confirm` boolea
 
 The task store allows 32 active tasks and retains up to 1024 task records for one hour. The advertised polling interval is 500 ms. A client without the Tasks extension receives a blocking final result.
 
-Cancellation is honest about its limits. A running CalculiX solver is never killed by a timeout or cancel request; the task result reports whether cancellation was requested, but the process keeps running until it finishes. Likewise, a `run_script` deadline that has already started is reported while the code continues running to completion. `tasks/update` acknowledges the task but does not grant input keys because all consent happens before task creation.
+A running CalculiX solver keeps running after a timeout or cancel request. The task result reports whether cancellation was requested. When `run_script` exceeds its deadline after starting, the code continues running to completion. An export task may wait for overwrite approval in FreeCAD. Use `tasks/update` to acknowledge a task and `tasks/cancel` to cancel a pending approval.
 
 ### GUI dispatch timeouts
 
@@ -415,9 +415,9 @@ The project targets Python 3.11 and newer and has no runtime dependencies. The a
 
 The CI workflow runs the lock check, Ruff lint, Ruff format check, add-on compile check, and the full headless pytest suite on Python 3.11. The tests use FreeCAD-shaped stubs and do not require a FreeCAD installation.
 
-[`examples/cantilever_fem.py`](examples/cantilever_fem.py) is a dependency-free client example for this handshake and a full FEM run.
+[`examples/cantilever_fem.py`](examples/cantilever_fem.py) is a dependency-free client example for this handshake and a full FEM run. Approve the example document's dirty close in FreeCAD at the end.
 
-[`examples/native_contract_probe.py`](examples/native_contract_probe.py) verifies native behavior against a live FreeCAD server. It writes `tests/native_contract.json` by default for FreeCAD 1.1.x. To refresh the FreeCAD 26.3.x record, run `python3 examples/native_contract_probe.py --record tests/native_contract_26_3.json` against that release family. The `--dev` and `--sweep` modes use macOS crash recovery. `--dev` resumes after recorded crashes, and `--sweep` also records deliberately invalid constraint forms.
+[`examples/native_contract_probe.py`](examples/native_contract_probe.py) verifies native behavior against a live FreeCAD server. Approve sensitive probe calls in FreeCAD when prompted. It writes `tests/native_contract.json` by default for FreeCAD 1.1.x. To refresh the FreeCAD 26.3.x record, run `python3 examples/native_contract_probe.py --record tests/native_contract_26_3.json` against that release family. The `--dev` and `--sweep` modes use macOS crash recovery. `--dev` resumes after recorded crashes, and `--sweep` also records deliberately invalid constraint forms.
 
 ### What was carried over
 
@@ -441,6 +441,6 @@ The CI workflow runs the lock check, Ruff lint, Ruff format check, add-on compil
 | **Security** | Both modes require bearer authentication. Local mode binds loopback and checks Host/Origin. Network mode binds all interfaces and has an optional CIDR allow-list. File-touching tools use `allowed_roots` path containment and recovery copies have a dedicated absolute `recovery_directory`. |
 | **Document safety** | Unvalidated success/error dictionaries became MCP-owned transactions with prevalidation, rollback, dependent-object checks, and solid-count baselines. |
 | **Long-running work** | Blocking calls with client-side timeouts became detached tasks under the `io.modelcontextprotocol/tasks` extension, with polling and cooperative cancellation. |
-| **Consent** | Operations that touch untrusted or existing data—opening or importing files, saving over paths, exporting over existing files, and closing or reloading dirty documents—became explicit elicitation round trips instead of implicit effects. |
+| **Consent** | Opening or importing files, overwriting destinations, and closing or reloading dirty documents require approval in FreeCAD. |
 | **FEM** | The legacy `SolverCcxTools` auto-create became the modern `Fem::SolverCalculiX` pipeline, which returns a VTK result summary. Legacy solvers are refused with an explicit error. |
 | **Testing and packaging** | The original proxy and RPC tests were replaced with a larger headless suite that runs without a FreeCAD install. CI dropped the MCP SDK compatibility job and now runs the lock check, ruff lint and format gates, a compile check of the add-on, and the pytest suite on Python 3.11. No wheel is built or published; the add-on ships from this repository through the Addon Manager. |

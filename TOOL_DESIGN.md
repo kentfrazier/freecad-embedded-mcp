@@ -135,10 +135,10 @@ Expensive feature operations first write a verified recovery copy (`checkpoint`)
 
 ### 11. Danger is explicit and consented
 
-Some operations touch the world outside the document graph: reading an untrusted file, overwriting a file, discarding unsaved work. The tools make these operations possible but never silent when the client supports the consent form contract.
+Some operations touch the world outside the document graph. Reading an untrusted file, overwriting a file, and discarding unsaved work require approval in FreeCAD.
 
-- Consent targets: untrusted document open, STEP/STL import, overwrite-style save, dirty or unsaved close, dirty reload, export overwrite. Consent is a round trip: the server returns `InputRequired`, the client answers, and the retry carries an HMAC-signed single-use `requestState` that binds principal, method, arguments, and target fingerprints. A model cannot obtain consent for target A and spend it on target B.
-- Clients without `elicitation.form` use the documented 1.0 compatibility fallback and proceed without the prompt. This is an intentional capability downgrade, not a second consent protocol; the host records each bypass in the Report view.
+- FCStd open, STEP/STL import, overwrite-style save, dirty or unsaved nonempty close, dirty reload, and export overwrite require **Allow Once** in FreeCAD. The approval belongs to the operation and the preflight target. Recheck the target before applying the effect.
+- With `elicitation.form`, the server first returns `InputRequired`. The client answers and retries with an HMAC-signed single-use `requestState` that binds principal, method, arguments, and target fingerprints. All clients need FreeCAD approval for the effect.
 - `allowed_roots` contains every file-touching tool and the FEM working directory. A path outside containment fails in preflight, before any file effect. `run_script` is the documented exception: it is full local code execution with the user's privileges, which is why it is opt-in, hidden by default, and answered with `METHOD_NOT_FOUND` before schema validation when disabled.
 - Discovery reports `scriptingEnabled` and `recoveryEnabled`, so a model reads the active policy instead of probing for it.
 
@@ -230,6 +230,6 @@ Apply these tests before adding a tool, a parameter, or a behavior. A capability
 7. **Writes carry expectations.** Any tool that changes geometry accepts `expected_solids` / `expected_bounds` / `expected_volume` / `expected_topology_counts` / `expected_generation` as applicable, and reports `operationState` honestly.
 8. **Results self-identify.** New results carry `document` and `generation` where state matters, report actual names, and validate against an `outputSchema`.
 9. **Bound the payload.** Choose a limit from the design space, not the native maximum, and add pagination or a `detail` switch before the payload can crowd a context window.
-10. **Make danger explicit.** New file effects join the consent targets and the `allowed_roots` preflight. New expensive operations join the checkpoint list. Nothing risky ships silent when the client supports the consent contract; documented legacy fallback remains explicit.
+10. **Make danger explicit.** New file effects join the FreeCAD approval targets and the `allowed_roots` preflight. New expensive operations join the checkpoint list.
 
 The one-sentence version: surface the model's intent as closed parameters, return the server's effect as self-describing evidence, refuse what cannot be proven safe before it runs, make every failure the first step of recovery, speak the vocabulary the model already holds, and accept the synonym while emitting the canonical form.
