@@ -247,7 +247,7 @@ New volumetric geometry defaults to one solid; pass `expected_solids` to require
 
 Link-valued properties accept the shared target vocabulary. `Link` and `LinkList` positions take whole objects only — a selected subshape or query refuses `subshape_not_allowed`. `LinkSub` accepts exactly one shared target that resolves to one subshape. `LinkSubList` entries expand in order, are all validated before assignment, and cap the expanded pairs at 64 per operation. Query-origin link writes report `resolvedSelections` receipts with the selection-time generation.
 
-`create_object`, `create_objects`, `edit_object`, and `edit_objects` reject writes to file-backed properties, including those on `ViewObject`. This covers `PropertyFile`, `PropertyFileIncluded`, `PropertyPath`, and `PropertyDir`, and native properties that perform file I/O through other types. The same check applies to generic property assignments in `create_feature`. A refusal returns `VALIDATION_FAILED` with `details.reason` set to `file_backed_property` and names the requested property. Use `import_model` and `export` for supported file formats.
+`create_object`, `create_objects`, `edit_object`, and `edit_objects` reject writes to file-backed properties, including those on `ViewObject`. This covers `PropertyFile`, `PropertyFileIncluded`, `PropertyPath`, and `PropertyDir`, and native properties that perform file I/O through other types. The same check applies to generic property assignments in `create_feature` and expression bindings in `edit_parameters`. A refusal returns `VALIDATION_FAILED` with `details.reason` set to `file_backed_property` and names the requested property. Use `import_model` and `export` for supported file formats.
 
 ### Structured CSG through `create_object`
 

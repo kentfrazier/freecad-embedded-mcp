@@ -40,7 +40,12 @@ from collections.abc import Callable
 from typing import Any
 
 from .. import topology_query as tq
-from ..object_validation import geometry_report, mutation, preflight_expectations
+from ..object_validation import (
+    check_file_property,
+    geometry_report,
+    mutation,
+    preflight_expectations,
+)
 from ..protocol import VALIDATION_FAILED, ToolError
 from ..tool_contracts import (
     _BOUNDS_TOLERANCE,
@@ -479,9 +484,10 @@ def _validate_all(obj: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         rename_pairs.append((old, new))
         renamed_to.add(new)
 
-    # 3. Expressions: final (post-rename) property names, read-only targets.
+    # 3. Expressions: final (post-rename), writable, non-file-backed targets.
     final_names = existing_set.union(added_names).union(renamed_to)
     final_names.difference_update(old for old, _new in rename_pairs)
+    original_names = {new: old for old, new in rename_pairs}
     expression_pairs: list[tuple[str, str]] = []
     for prop, expression in expressions.items():
         if not isinstance(prop, str) or not isinstance(expression, str):
@@ -500,6 +506,10 @@ def _validate_all(obj: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         if not expression.strip():
             raise _fail(f"expression for '{prop}' must be a non-empty string")
         _reject_expression_read_only(obj, prop, root, what="expression")
+        target_name = root if root in final_names else prop
+        original_name = original_names.get(target_name, target_name)
+        if original_name in existing_set:
+            check_file_property(obj, obj, original_name)
         expression_pairs.append((prop, expression))
 
     # 4. Clears: final (post-rename) names, not paired with a set, unique.

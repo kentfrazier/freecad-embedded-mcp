@@ -38,6 +38,7 @@ class FakeObj:
     ):
         self.Name = name
         self.Label = name
+        self.TypeId = "Part::Box"
         self.State = []
         self.InList = []
         self._props: dict[str, dict] = {}
@@ -61,6 +62,9 @@ class FakeObj:
 
     def getEditorMode(self, name):
         return list(self._modes.get(name, []))
+
+    def getTypeIdOfProperty(self, name):
+        return self._props[name]["type"]
 
     def addProperty(self, prop_type, name, group="", doc="", *args, **kwargs):
         self.ops.append(("add", name, prop_type, group))
@@ -533,6 +537,29 @@ def test_expression_may_target_a_property_added_in_the_same_call():
     )
     assert obj.expressions == {"Width": "2 * 1.75"}
     assert ctx.doc.transactions[-1] == ("commit",)
+
+
+@pytest.mark.parametrize(
+    ("object_type", "property_type", "rename"),
+    [
+        ("App::InventorObject", "App::PropertyString", {}),
+        ("Part::Box", "App::PropertyFileIncluded", {"FileName": "Attachment"}),
+    ],
+)
+def test_expression_refuses_file_backed_properties(object_type, property_type, rename):
+    obj = FakeObj(properties=("FileName",))
+    obj.TypeId = object_type
+    obj._props["FileName"]["type"] = property_type
+    ctx = FakeCtx(obj)
+    target = rename.get("FileName", "FileName")
+    with pytest.raises(ToolError) as excinfo:
+        call(ctx, {**base(), "rename": rename, "expressions": {target: "0"}})
+
+    assert excinfo.value.code == VALIDATION_FAILED
+    assert excinfo.value.details["reason"] == "file_backed_property"
+    assert excinfo.value.details["property"] == "FileName"
+    assert obj.ops == []
+    assert ctx.doc.transactions == []
 
 
 # ---------------------------------------------------------------------------

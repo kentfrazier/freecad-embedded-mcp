@@ -7,6 +7,7 @@ shapeless objects stay valid). On top of it this module provides:
 
 - ``geometry_report``: a finite, JSON-safe shape report with the shared
   one-solid and positive-volume contract.
+- ``check_file_property``: the shared write guard for file-backed properties.
 - ``mutation``: the transaction contextmanager every mutating tool enters.
   It never nests inside a user transaction, opens its own transaction,
   recomputes, validates the affected objects *and* their recomputed
@@ -33,6 +34,63 @@ _FAILED_STATES = {"invalid", "error", "touched"}
 # Bounds that keep the gate cheap and its diagnostics JSON-safe.
 _MAX_DEPENDENTS = 256
 _MAX_DIAGNOSTICS = 16
+
+_FILE_PROPERTY_TYPES = {"PropertyFile", "PropertyFileIncluded", "PropertyPath", "PropertyDir"}
+# Native string properties used for file I/O by FreeCAD 1.1:
+# Part import features and Mesh::Export in execute(), Inventor in
+# ViewProviderInventorObject::updateData(), and VRML in SaveDocFile().
+_NATIVE_FILE_PROPERTIES = {
+    "FileName": (
+        "App::InventorObject",
+        "Mesh::Export",
+        "Part::CurveNet",
+        "Part::ImportBrep",
+        "Part::ImportIges",
+        "Part::ImportStep",
+    ),
+    # The Inventor scene parser can load external files referenced by the buffer.
+    "Buffer": ("App::InventorObject",),
+    "Urls": ("App::VRMLObject",),
+    "Resources": ("App::VRMLObject",),
+}
+
+
+def check_file_property(obj: Any, holder: Any, prop: str) -> str:
+    """Require native type metadata and refuse properties that drive file I/O."""
+    field = prop if holder is obj else f"ViewObject.{prop}"
+    name = str(getattr(obj, "Name", "<unknown>"))
+    try:
+        ptype = holder.getTypeIdOfProperty(prop)
+    except Exception:
+        ptype = None
+    if not isinstance(ptype, str) or not ptype:
+        raise ToolError(
+            VALIDATION_FAILED,
+            f"cannot verify the native type of property '{field}' on object '{name}'",
+            {"reason": "property_type_unavailable", "object": name, "property": field},
+        )
+
+    # Path::PropertyPath holds a CAM toolpath. App::PropertyPath is a filesystem path.
+    namespace, _, kind = ptype.rpartition("::")
+    file_type = namespace in ("App", "Gui") and kind in _FILE_PROPERTY_TYPES
+    native_types = _NATIVE_FILE_PROPERTIES.get(prop, ()) if holder is obj else ()
+    if file_type or (
+        native_types
+        and (
+            obj.TypeId in native_types or any(obj.isDerivedFrom(native) for native in native_types)
+        )
+    ):
+        raise ToolError(
+            VALIDATION_FAILED,
+            f"file-backed property '{field}' on object '{name}' cannot be assigned by this tool",
+            {
+                "reason": "file_backed_property",
+                "object": name,
+                "property": field,
+                "propertyType": ptype,
+            },
+        )
+    return ptype
 
 
 # ---------------------------------------------------------------------------

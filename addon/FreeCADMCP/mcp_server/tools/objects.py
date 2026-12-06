@@ -21,6 +21,7 @@ import FreeCAD
 
 from .. import topology_query as tq
 from ..object_validation import (
+    check_file_property,
     dependent_count,
     document_bounds,
     geometry_report,
@@ -199,24 +200,7 @@ _FLOAT_TYPES = {
 }
 _BOOL_TYPES = {"App::PropertyBool"}
 _STRING_TYPES = {"App::PropertyString", "App::PropertyUUID"}
-_FILE_PROPERTY_TYPES = {"PropertyFile", "PropertyFileIncluded", "PropertyPath", "PropertyDir"}
-# Native string properties used for file I/O by FreeCAD 1.1:
-# Part import features and Mesh::Export in execute(), Inventor in
-# ViewProviderInventorObject::updateData(), and VRML in SaveDocFile().
-_NATIVE_FILE_PROPERTIES = {
-    "FileName": (
-        "App::InventorObject",
-        "Mesh::Export",
-        "Part::CurveNet",
-        "Part::ImportBrep",
-        "Part::ImportIges",
-        "Part::ImportStep",
-    ),
-    # The Inventor scene parser can load external files referenced by the buffer.
-    "Buffer": ("App::InventorObject",),
-    "Urls": ("App::VRMLObject",),
-    "Resources": ("App::VRMLObject",),
-}
+
 
 # ---------------------------------------------------------------------------
 # Finite JSON-value schema building blocks.
@@ -2333,44 +2317,6 @@ def _view_value(prop: str, value: Any) -> Any:
     )
 
 
-def _check_file_property(obj: Any, holder: Any, prop: str) -> str:
-    """Require native type metadata and refuse properties that drive file I/O."""
-    field = prop if holder is obj else f"ViewObject.{prop}"
-    name = str(getattr(obj, "Name", "<unknown>"))
-    try:
-        ptype = holder.getTypeIdOfProperty(prop)
-    except Exception:
-        ptype = None
-    if not isinstance(ptype, str) or not ptype:
-        raise ToolError(
-            VALIDATION_FAILED,
-            f"cannot verify the native type of property '{field}' on object '{name}'",
-            {"reason": "property_type_unavailable", "object": name, "property": field},
-        )
-
-    # Path::PropertyPath holds a CAM toolpath. App::PropertyPath is a filesystem path.
-    namespace, _, kind = ptype.rpartition("::")
-    file_type = namespace in ("App", "Gui") and kind in _FILE_PROPERTY_TYPES
-    native_types = _NATIVE_FILE_PROPERTIES.get(prop, ()) if holder is obj else ()
-    if file_type or (
-        native_types
-        and (
-            obj.TypeId in native_types or any(obj.isDerivedFrom(native) for native in native_types)
-        )
-    ):
-        raise ToolError(
-            VALIDATION_FAILED,
-            f"file-backed property '{field}' on object '{name}' cannot be assigned by this tool",
-            {
-                "reason": "file_backed_property",
-                "object": name,
-                "property": field,
-                "propertyType": ptype,
-            },
-        )
-    return ptype
-
-
 def _check_view_property(obj: Any, view: Any, prop: str) -> None:
     """Check that a ViewObject property is writable through the tool."""
     if not _property_exists(view, prop):
@@ -2378,7 +2324,7 @@ def _check_view_property(obj: Any, view: Any, prop: str) -> None:
             VALIDATION_FAILED,
             f"ViewObject of '{getattr(obj, 'Name', '<unknown>')}' has no property '{prop}'",
         )
-    _check_file_property(obj, view, prop)
+    check_file_property(obj, view, prop)
     if _is_read_only(view, prop):
         raise ToolError(
             VALIDATION_FAILED,
@@ -2411,7 +2357,7 @@ def _check_document_property(obj: Any, prop: str) -> str:
                 "nextTool": "inspect_objects",
             },
         )
-    ptype = _check_file_property(obj, obj, prop)
+    ptype = check_file_property(obj, obj, prop)
     if _is_read_only(obj, prop):
         raise ToolError(VALIDATION_FAILED, f"property '{prop}' of object '{name}' is read-only")
     return ptype
