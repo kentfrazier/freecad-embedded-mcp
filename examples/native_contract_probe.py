@@ -214,7 +214,7 @@ class FreeCadMcpClient:
             conn.close()
 
     def call_tool(self, name: str, arguments: dict, timeout: float = HTTP_TIMEOUT_S) -> dict:
-        """Call a tool, answering any consent elicitation with accept.
+        """Call a tool, accepting client elicitation and awaiting any FreeCAD approval.
 
         Returns ``structuredContent`` from a complete result.
         """

@@ -57,16 +57,14 @@ changes take effect after a server restart.
 
 Expect consent for these calls:
 
-- `open_document` with untrusted input, which is the default.
+- Every `open_document` call.
 - Every `import_model` call.
 - `save_document` over a different existing file.
 - `close_document` for a dirty or unsaved nonempty document.
 - `reload_document` for a dirty document.
 - `export` over an existing destination.
 
-A form-capable client must answer the fixed confirmation form. The signed `requestState` is single-use, target-bound, and valid for 300 seconds.
-
-Treat decline, cancel, expiry, and tampering as no-effect failures. A client without form support proceeds under the legacy fallback.
+The operator selects **Allow Once** in FreeCAD. The local prompt expires after 30 seconds or at the operation deadline, whichever comes first. The tool refuses the effect when approval is unavailable, declined, cancelled, expired, or the target changes. A form-capable client first answers the fixed confirmation form. The signed `requestState` is single-use, target-bound, and valid for 300 seconds.
 
 ## Tasks and cancellation
 
@@ -77,7 +75,7 @@ The server can detach `measure`, `export`, `run_fem`, and `run_script` when the 
 3. Treat only a terminal task result as completion.
 4. Use `tasks/cancel` to request cooperative cancellation.
 
-Use `tasks/update` only to acknowledge a task. Consent completes before task creation, so this method does not supply consent input.
+Use `tasks/update` to acknowledge a task. An export task that would overwrite a file waits for approval in FreeCAD. Use `tasks/cancel` to cancel the wait.
 
 Cancellation does not kill a running CalculiX solve. Cancellation and deadline expiry do not stop a `run_script` call that already started.
 

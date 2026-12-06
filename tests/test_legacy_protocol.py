@@ -76,7 +76,8 @@ def make_adapter(server, clock=None):
 
 
 @pytest.fixture(autouse=True)
-def _clean_state():
+def _clean_state(monkeypatch):
+    monkeypatch.setattr(server_module.gui_approval, "confirm_operation", lambda *_a, **_kw: True)
     STUB_CALLS.clear()
     PREFLIGHT_RESULTS.clear()
     STUB_HANDLERS.clear()
@@ -445,9 +446,14 @@ def test_discover_capabilities_tool_works_through_legacy():
 # ---------------------------------------------------------------------------
 
 
-def test_consent_without_form_support_falls_back_to_execution():
-    # 1.0 fallback: a client without elicitation support is never blocked
-    # by consent; the operation proceeds unprompted on every revision.
+def test_consent_without_form_support_requires_freecad_approval(monkeypatch):
+    prompts = []
+
+    def confirm(_gui, message, **_kwargs):
+        prompts.append(message)
+        return True
+
+    monkeypatch.setattr(server_module.gui_approval, "confirm_operation", confirm)
     server = make_server()
     adapter = make_adapter(server)
     PREFLIGHT_RESULTS["new_document"] = {
@@ -463,7 +469,8 @@ def test_consent_without_form_support_falls_back_to_execution():
         assert event["id"] == 7
         assert event["result"].get("isError") is not True, version
         assert "elicitation" not in event["result"]["content"][0]["text"]
-    assert len(STUB_CALLS) == 3  # executed once per session, no prompts
+    assert prompts == ["Create document?"] * len(legacy.LEGACY_PROTOCOL_VERSIONS)
+    assert len(STUB_CALLS) == len(prompts)
 
 
 def test_consent_accept_executes_exactly_once():
@@ -997,8 +1004,7 @@ def test_batch_cancel_notification_passes_immediately():
     ]
     reply = send(adapter, sid, batch)
     event = next_event(reply.stream)
-    # The cancellation lands before the (now unprompted) execution: the
-    # request is cancelled before any effect.
+    # The cancellation lands before approval and execution.
     assert_consent_denied(event, version="2025-03-26")
     assert STUB_CALLS == []
     assert next_event(reply.stream) is None

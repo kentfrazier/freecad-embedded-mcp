@@ -43,7 +43,7 @@ from typing import Any
 import FreeCAD
 import FreeCADGui
 
-from mcp_server import gui_dispatch, topology_query
+from mcp_server import gui_approval, gui_dispatch, topology_query
 from mcp_server.http_server import McpHTTPServer, StreamResponse
 from mcp_server.protocol import (
     CONSENT_DENIED,
@@ -66,6 +66,7 @@ from mcp_server.protocol import (
     complete_result,
     consent_input_request,
     error_response,
+    fingerprint,
     input_required_result,
     tool_error_result,
     tool_result,
@@ -233,6 +234,7 @@ ASYNC_TIMEOUT_MIN_S = 1.0
 ASYNC_TIMEOUT_MAX_S = 3600.0
 
 _PREFLIGHT_TIMEOUT_S = 30.0
+_APPROVAL_TIMEOUT_S = 30.0
 _RESOURCE_READ_TIMEOUT_S = 10.0
 
 MAX_SCRIPT_SESSIONS = 32
@@ -243,8 +245,7 @@ def _client_supports_form(client_capabilities: Mapping[str, Any] | None) -> bool
 
     Mirrors the legacy adapter's capability normalization: an elicitation
     object with ``form`` (or the backwards-compatible empty elicitation
-    object) means form support; anything else falls back to unprompted
-    execution.
+    object) means form support. FreeCAD approval is independent of it.
     """
 
     if not isinstance(client_capabilities, Mapping):
@@ -986,13 +987,19 @@ class Server:
         )
 
     def file_fingerprint(self, path: Any) -> dict | None:
-        """Size/mtime identity of ``path``; ``None`` when it does not exist."""
+        """Stat identity of ``path``; ``None`` when it cannot be statted."""
 
         try:
             st = os.stat(path)
         except OSError:
             return None
-        return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+        return {
+            "device": st.st_dev,
+            "inode": st.st_ino,
+            "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "ctime_ns": st.st_ctime_ns,
+        }
 
     def ensure_script_namespace(self, session_id: str) -> dict:
         """Return the named script session, capped at 32 live sessions.
@@ -1435,7 +1442,7 @@ class Server:
             )
         try:
             target = self._consent_phase(
-                name, arguments, params, principal, validated["client_capabilities"]
+                name, arguments, params, principal, validated["client_capabilities"], cancel_event
             )
         except ToolError as exc:
             return _rpc_result(request_id, self._error_result(exc))
@@ -1475,23 +1482,12 @@ class Server:
         params: dict,
         principal: str,
         client_capabilities: Mapping[str, Any] | None,
+        cancel_event: threading.Event | None,
     ) -> dict | None:
-        """Run preflight and consent for one tool call.
+        """Run preflight and the client form round trip for clients that support it.
 
-        Form-elicitation is offered, never required: a client that
-        declares the ``elicitation.form`` capability gets the full MRTR
-        round trip (challenge, retry, single-use nonce consumption), and
-        a client WITHOUT that capability falls back to 1.0 behavior and
-        proceeds without a prompt. Nothing is fabricated: a fallback
-        execution is an unprompted execution, reported as such in the
-        Report view.
-
-        On a retry, the signed ``requestState`` is verified — even when
-        the target no longer needs consent — before any effect. A
-        changed target gets a fresh challenge for form-capable clients;
-        every other consent failure is a ``CONSENT_DENIED`` tool error.
-        The nonce is consumed under the signer lock exactly once, before
-        task creation and mutations.
+        The signed state is verified on every retry. A successful form
+        response allows the request to reach the FreeCAD approval prompt.
         """
 
         preflight = self._preflights.get(name)
@@ -1500,7 +1496,7 @@ class Server:
         method_key = f"tools/call:{name}"
 
         if preflight is None:
-            if request_state is not None:
+            if request_state is not None or input_responses is not None:
                 raise ProtocolError(
                     INVALID_PARAMS,
                     f"invalid parameters: tool '{name}' does not use consent retries",
@@ -1508,11 +1504,9 @@ class Server:
             return None
 
         form_capable = _client_supports_form(client_capabilities)
-        target = self._run_preflight(
-            name,
-            arguments,
-            report_unprompted=(request_state is None and not form_capable),
-        )
+        if request_state is None and input_responses is not None:
+            raise ProtocolError(INVALID_PARAMS, "inputResponses requires requestState")
+        target = self._run_preflight(name, arguments, cancel_event=cancel_event)
         identity = _target_identity(target)
 
         if request_state is not None:
@@ -1545,12 +1539,7 @@ class Server:
                 raise
             return target
 
-        if target is not None and target.get("requires_consent"):
-            if not form_capable:
-                # 1.0 fallback: no elicitation support, no prompt — the
-                # operation proceeds unprompted; the preflight already
-                # reported the bypass on the GUI thread.
-                return target
+        if target is not None and target.get("requires_consent") and form_capable:
             message = target.get("message") or "Confirm this operation."
             token = self.signer.challenge(
                 principal=principal,
@@ -1563,31 +1552,20 @@ class Server:
         return target
 
     def _run_preflight(
-        self, name: str, arguments: dict, *, report_unprompted: bool = False
+        self, name: str, arguments: dict, *, cancel_event: threading.Event | None = None
     ) -> dict | None:
-        """Run the tool's consent preflight on the GUI thread and return its target.
-
-        ``report_unprompted`` logs the consent-fallback bypass from the GUI
-        thread when the preflight returns a consent-required target.
-        """
-        preflight = self._preflights[name]
+        """Run the tool's consent preflight on the GUI thread and return its target."""
 
         def guarded() -> Any:
             """Run the preflight callable, carrying a ToolError through as the outcome value."""
             try:
-                target = preflight(self, name, arguments)
+                return self._preflights[name](self, name, arguments)
             except ToolError as exc:
                 # Preserve the domain code through the dispatcher: a refused
                 # path or a missing file is PATH_NOT_ALLOWED/VALIDATION_FAILED,
                 # not a broken GUI dispatch. Same channel the tool handlers
                 # use to carry a ToolError back as the outcome value.
                 return exc
-            if report_unprompted and isinstance(target, dict) and target.get("requires_consent"):
-                FreeCAD.Console.PrintMessage(
-                    f"[MCP] '{name}' proceeded without its consent prompt: "
-                    "the client does not support form elicitation.\n"
-                )
-            return target
 
         with self._direct_gui_scope(f"preflight:{name}") as rejection:
             if rejection is not None:
@@ -1595,12 +1573,19 @@ class Server:
             outcome = gui_dispatch.dispatch_to_gui(
                 guarded,
                 timeout=_PREFLIGHT_TIMEOUT_S,
+                cancel_event=cancel_event,
                 operation_name=f"preflight:{name}",
                 on_finished=lambda _outcome: self._maybe_finish_draining(),
             )
             if outcome.error is not None:
                 if outcome.stuck is not None:
                     raise _stuck_tool_error(outcome)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ToolError(
+                        CONSENT_DENIED,
+                        "Operation cancelled before execution",
+                        {"reason": "cancelled"},
+                    )
                 details = {"traceback": outcome.traceback} if outcome.traceback else None
                 raise ToolError(
                     GUI_DISPATCH_FAILED,
@@ -1616,6 +1601,62 @@ class Server:
                     f"preflight for '{name}' returned an invalid target",
                 )
             return target
+
+    def _approve_target(
+        self, ctx: _OpContext, name: str, arguments: dict, target: dict | None
+    ) -> None:
+        """Set the operation's approval only after a GUI decision and target recheck."""
+        if target is None or not target.get("requires_consent"):
+            return
+
+        initial = fingerprint(_target_identity(target))
+        document_name = arguments.get("document")
+
+        def check_target() -> dict:
+            current = self._preflights[name](self, name, arguments)
+            if (
+                not isinstance(current, dict)
+                or not current.get("requires_consent")
+                or fingerprint(_target_identity(current)) != initial
+                or ("fingerprint" in current and current["fingerprint"] is None)
+            ):
+                raise ToolError(
+                    CONSENT_DENIED,
+                    "The approval target changed or is unavailable. Retry the operation.",
+                    {"reason": "target_changed"},
+                )
+            return current
+
+        current = check_target()
+        document_identity = None
+        if document_name is not None:
+            document_identity = self.document_identity(self.require_document(document_name))
+        message = current.get("message") or "Confirm this operation."
+        if document_name is not None and name in {"import_model", "export"}:
+            message = f"Document: {document_name}\n\n{message}"
+        approved = gui_approval.confirm_operation(
+            self.Gui,
+            message,
+            cancel_event=ctx.cancel_event,
+            timeout_s=min(_APPROVAL_TIMEOUT_S, ctx.deadline_mono - self._clock()),
+        )
+        if approved is not True:
+            raise ToolError(CONSENT_DENIED, "FreeCAD approval declined", {"reason": "declined"})
+
+        current = check_target()
+        if document_name is not None and document_identity != self.document_identity(
+            self.require_document(document_name)
+        ):
+            raise ToolError(
+                CONSENT_DENIED,
+                "The document changed during approval. Retry the operation.",
+                {"reason": "target_changed"},
+            )
+        if ctx.cancel_event.is_set():
+            raise ToolError(CONSENT_DENIED, "FreeCAD approval cancelled", {"reason": "cancelled"})
+        if self._clock() >= ctx.deadline_mono:
+            raise ToolError(CONSENT_DENIED, "FreeCAD approval timed out", {"reason": "timeout"})
+        ctx.approved_target = _target_identity(current)
 
     # -- operation registry ------------------------------------------------
 
@@ -1846,7 +1887,7 @@ class Server:
             )
         except ToolError as exc:
             return _rpc_result(request_id, self._error_result(exc))
-        op_ctx = _OpContext(self, operation=op, approved_target=_target_identity(target))
+        op_ctx = _OpContext(self, operation=op, approved_target=None)
         handler = self._handlers[name]
 
         def runner() -> Any:
@@ -1856,6 +1897,7 @@ class Server:
                     VALIDATION_FAILED, f"tool '{name}' is disabled", {"reason": "tool_disabled"}
                 )
             try:
+                self._approve_target(op_ctx, name, arguments, target)
                 result = handler(op_ctx, arguments)
                 if isinstance(result, dict) and op_ctx.checkpoint:
                     result["checkpoint"] = dict(op_ctx.checkpoint)
@@ -2031,7 +2073,7 @@ class Server:
         # The shared operation slot is reserved first so a full operation
         # cap never leaves an orphan task record behind; the record is then
         # created (queryable) before the flat resultType:"task" response is
-        # sent, and consent was already consumed.
+        # sent. Any required FreeCAD approval runs before the handler.
         try:
             op = self._register_operation(
                 name,
@@ -2057,7 +2099,7 @@ class Server:
             if op.cancel_event.is_set() or (self._bound and self._state != "running"):
                 record.cancel_event.set()
             op.cancel_event = record.cancel_event
-        op_ctx = _OpContext(self, operation=op, approved_target=_target_identity(target))
+        op_ctx = _OpContext(self, operation=op, approved_target=None)
         handler = self._handlers[name]
 
         def runner() -> Any:
@@ -2067,6 +2109,7 @@ class Server:
                     VALIDATION_FAILED, f"tool '{name}' is disabled", {"reason": "tool_disabled"}
                 )
             try:
+                self._approve_target(op_ctx, name, arguments, target)
                 result = handler(op_ctx, arguments)
                 if isinstance(result, dict) and op_ctx.checkpoint:
                     result["checkpoint"] = dict(op_ctx.checkpoint)

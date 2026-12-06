@@ -4,7 +4,7 @@ Runs the real server module against stubbed FreeCAD/PySide and stubbed tool
 modules (contract-shaped), defending: the exact 24-tool registry and plan
 order, GUI-independent discovery/list, wire result envelopes, task creation
 and lifecycle, the Tasks capability gate, consent preflight ordering and
-single-use nonces, the shared 32-operation cap, blocking deadline
+single-use nonces and local approval, the shared 32-operation cap, blocking deadline
 semantics, document observer generations with resources/updated events, and
 startup failure cleanup / duplicate / refused-restart semantics.
 
@@ -14,6 +14,7 @@ No sockets: requests are driven through ``protocol.validate_request`` +
 
 import base64
 import json
+import os
 import queue
 import struct
 import sys
@@ -342,6 +343,8 @@ from mcp_server import (
     protocol,
 )
 
+_confirm_operation = server_module.gui_approval.confirm_operation
+
 
 def _drop_stub_tool_modules() -> None:
     """Remove the stub tool package from ``sys.modules`` after server import.
@@ -502,7 +505,8 @@ def drain_stream(stream, expected: int, timeout: float = 3.0) -> list:
 
 
 @pytest.fixture(autouse=True)
-def _clean_state():
+def _clean_state(monkeypatch):
+    monkeypatch.setattr(server_module.gui_approval, "confirm_operation", lambda *_a, **_kw: True)
     STUB_CALLS.clear()
     PREFLIGHT_RESULTS.clear()
     STUB_HANDLERS.clear()
@@ -1161,9 +1165,15 @@ def test_consent_challenge_precedes_any_execution():
     assert not server.has_pending_operations()
 
 
-def test_consent_without_form_capability_falls_back_to_execution():
-    # 1.0 fallback: a client without the form capability is never blocked
-    # by consent; the operation proceeds unprompted.
+def test_consent_without_form_capability_requires_local_approval(monkeypatch):
+    prompts = []
+
+    def confirm(gui, message, **kwargs):
+        prompts.append((gui, message))
+        assert STUB_CALLS == []
+        return True
+
+    monkeypatch.setattr(server_module.gui_approval, "confirm_operation", confirm)
     server = make_server()
     _reset_dispatcher_for_tests()
     PREFLIGHT_RESULTS["close_document"] = dict(CONSENT_TARGET)
@@ -1172,11 +1182,19 @@ def test_consent_without_form_capability_falls_back_to_execution():
     events = drain_stream(response, 2)
     result = events[0]["result"]
     assert result["resultType"] == "complete"
-    assert len(STUB_CALLS) == 1  # executed without any challenge
+    assert not result.get("isError")
+    assert prompts == [(server.Gui, CONSENT_TARGET["message"])]
+    assert len(STUB_CALLS) == 1
     assert not server.has_pending_operations()
+
+
+def test_valid_form_retry_without_form_capability_still_requires_local_approval(monkeypatch):
+    server = make_server()
+    _reset_dispatcher_for_tests()
+    PREFLIGHT_RESULTS["close_document"] = dict(CONSENT_TARGET)
+    monkeypatch.setattr(server_module.gui_approval, "confirm_operation", lambda *_a, **_kw: False)
     # A formless retry carrying a signed token is still verified: the
-    # signer validates it, and the client has voluntarily supplied an
-    # acceptance, so the operation executes exactly once more.
+    # client can accept the form, but FreeCAD can decline the operation.
     token = _call_close(server, rpc_id=2)["result"]["requestState"]
     accept = {"confirm": {"action": "accept", "content": {"confirmed": True}}}
     retry = _call_close(
@@ -1187,9 +1205,10 @@ def test_consent_without_form_capability_falls_back_to_execution():
         capabilities={},
     )
     events = drain_stream(retry, 2)
-    assert events[0]["result"]["resultType"] == "complete"
-    assert len(STUB_CALLS) == 2
-    # Replay: the same requestState cannot execute a third time.
+    error = events[0]["result"]["structuredContent"]["error"]
+    assert error["code"] == protocol.CONSENT_DENIED
+    assert error["details"] == {"reason": "declined"}
+    # The client reply was consumed even though FreeCAD declined.
     replay = _call_close(
         server,
         rpc_id=4,
@@ -1197,20 +1216,16 @@ def test_consent_without_form_capability_falls_back_to_execution():
         input_responses=accept,
         capabilities={},
     )
-    replay_result = None
-    if isinstance(replay, server_module.StreamResponse):
-        events = drain_stream(replay, 2)
-        replay_result = events[0]["result"]
-    else:
-        replay_result = replay["result"]
+    replay_result = replay["result"]
     assert replay_result["isError"] is True
     assert replay_result["structuredContent"]["error"]["code"] == "CONSENT_DENIED"
-    assert len(STUB_CALLS) == 2
+    assert STUB_CALLS == []
 
 
 def test_import_model_consent_challenge_precedes_execution():
     server = make_server()
     _reset_dispatcher_for_tests()
+    FC_STATE["documents"]["Smoke"] = FakeDoc("Smoke")
     PREFLIGHT_RESULTS["import_model"] = {
         "kind": "file",
         "path": "/tmp/part.step",
@@ -2310,6 +2325,22 @@ def test_canonical_path_and_fingerprint_helpers():
     assert server.file_fingerprint("/tmp/fc-test/missing") is None
 
 
+def test_file_fingerprint_detects_replacement_with_same_size_and_mtime(tmp_path):
+    server = make_server()
+    target = tmp_path / "part.FCStd"
+    target.write_text("initial")
+    before = server.file_fingerprint(target)
+    replacement = tmp_path / "replacement.FCStd"
+    replacement.write_text("changed")
+    os.utime(replacement, ns=(before["mtime_ns"], before["mtime_ns"]))
+    replacement.replace(target)
+
+    after = server.file_fingerprint(target)
+    assert before["size"] == after["size"]
+    assert before["mtime_ns"] == after["mtime_ns"]
+    assert before != after
+
+
 # ---------------------------------------------------------------------------
 # Discover refresh (document-scoped capability snapshot).
 # ---------------------------------------------------------------------------
@@ -3093,36 +3124,114 @@ def test_queued_run_script_rechecks_permission_before_execution():
     assert exc.value.code == protocol.METHOD_NOT_FOUND
 
 
-def test_consent_fallback_message_is_written_on_the_gui_preflight_thread(monkeypatch):
+@pytest.mark.parametrize("change", [None, {"generation": 2}])
+def test_consent_target_change_during_dialog_prevents_execution(monkeypatch, change):
     server = make_server()
     _reset_dispatcher_for_tests()
-    writes: list = []
-    preflight_threads: list = []
-    monkeypatch.setattr(
-        FakeConsole,
-        "PrintMessage",
-        staticmethod(lambda message: writes.append((threading.get_ident(), str(message)))),
-    )
-    original = server._preflights["close_document"]
-
-    def recording(*args):
-        preflight_threads.append(threading.get_ident())
-        return original(*args)
-
-    server._preflights["close_document"] = recording
     PREFLIGHT_RESULTS["close_document"] = dict(CONSENT_TARGET)
-    drain_stream(_call_close(server, rpc_id=1, capabilities={}), 2)
-    [preflight_thread] = preflight_threads
-    assert preflight_thread != threading.get_ident()  # not the request thread
-    assert writes == [
-        (
-            preflight_thread,
-            (
-                "[MCP] 'close_document' proceeded without its consent prompt: "
-                "the client does not support form elicitation.\n"
-            ),
-        )
-    ]
-    # A form-capable client gets a challenge and no fallback message.
-    _call_close(server, rpc_id=2)
-    assert len(writes) == 1
+    request_thread = threading.get_ident()
+
+    def confirm(*_args, **_kwargs):
+        assert threading.get_ident() != request_thread
+        assert STUB_CALLS == []
+        PREFLIGHT_RESULTS["close_document"] = None if change is None else CONSENT_TARGET | change
+        return True
+
+    monkeypatch.setattr(server_module.gui_approval, "confirm_operation", confirm)
+    events = drain_stream(_call_close(server, rpc_id=1, capabilities={}), 2)
+    error = events[0]["result"]["structuredContent"]["error"]
+    assert error["code"] == protocol.CONSENT_DENIED
+    assert error["details"] == {"reason": "target_changed"}
+    assert STUB_CALLS == []
+
+
+@pytest.mark.parametrize(("timeout", "reason"), [(30.0, "approval_unavailable"), (0.0, "timeout")])
+def test_missing_or_expired_freecad_approval_fails_closed(monkeypatch, timeout, reason):
+    server = make_server()
+    _reset_dispatcher_for_tests()
+    PREFLIGHT_RESULTS["close_document"] = dict(CONSENT_TARGET)
+    monkeypatch.setattr(server_module, "_APPROVAL_TIMEOUT_S", timeout)
+    monkeypatch.setattr(server_module.gui_approval, "confirm_operation", _confirm_operation)
+    events = drain_stream(_call_close(server, rpc_id=1, capabilities={}), 2)
+    error = events[0]["result"]["structuredContent"]["error"]
+    assert error["code"] == protocol.CONSENT_DENIED
+    assert error["details"] == {"reason": reason}
+    assert STUB_CALLS == []
+
+
+def test_blocking_disconnect_cancels_pending_approval(monkeypatch):
+    server = make_server()
+    _reset_dispatcher_for_tests()
+    PREFLIGHT_RESULTS["close_document"] = dict(CONSENT_TARGET)
+    entered = threading.Event()
+
+    def confirm(*_args, cancel_event, **_kwargs):
+        entered.set()
+        assert cancel_event.wait(timeout=3)
+        return True  # A raced approval must still lose to cancellation.
+
+    monkeypatch.setattr(server_module.gui_approval, "confirm_operation", confirm)
+    stream = _call_close(server, rpc_id=1, capabilities={})
+    assert entered.wait(timeout=3)
+    stream.on_disconnect()
+    events = drain_stream(stream, 2)
+    error = events[0]["result"]["structuredContent"]["error"]
+    assert error["code"] == protocol.CONSENT_DENIED
+    assert error["details"] == {"reason": "cancelled"}
+    assert STUB_CALLS == []
+
+
+def test_export_task_cancellation_cancels_pending_approval(monkeypatch):
+    server = make_server()
+    _reset_dispatcher_for_tests()
+    PREFLIGHT_RESULTS["export"] = dict(CONSENT_TARGET)
+    entered = threading.Event()
+
+    def confirm(*_args, cancel_event, **_kwargs):
+        entered.set()
+        assert cancel_event.wait(timeout=3)
+        return True
+
+    monkeypatch.setattr(server_module.gui_approval, "confirm_operation", confirm)
+    result = dispatch(server, "tools/call", {"name": "export"}, capabilities=TASKS_CAPS)
+    task_id = result["result"]["taskId"]
+    assert entered.wait(timeout=3)
+    dispatch(server, "tasks/cancel", {"taskId": task_id}, capabilities=TASKS_CAPS)
+
+    record = server._task_store.get(task_id, principal=PRINCIPAL)
+    assert wait_until(lambda: record.terminal)
+    error = record.result["structuredContent"]["error"]
+    assert error["code"] == protocol.CONSENT_DENIED
+    assert error["details"] == {"reason": "cancelled"}
+    assert STUB_CALLS == []
+
+
+def test_server_stop_cancels_pending_approval(lifecycle, monkeypatch):
+    server_module.start_server()
+    server = server_module.get_server()
+    install_waker()
+    PREFLIGHT_RESULTS["close_document"] = dict(CONSENT_TARGET)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def confirm(*_args, cancel_event, **_kwargs):
+        entered.set()
+        assert cancel_event.wait(timeout=3)
+        assert release.wait(timeout=3)
+        return True
+
+    monkeypatch.setattr(server_module.gui_approval, "confirm_operation", confirm)
+    stream = _call_close(server, rpc_id=1, capabilities={})
+    assert entered.wait(timeout=3)
+    try:
+        assert server_module.stop_server()["state"] == "draining"
+        assert server.has_pending_operations()
+    finally:
+        release.set()
+    events = drain_stream(stream, 2)
+    error = events[0]["result"]["structuredContent"]["error"]
+    assert error["details"] == {"reason": "cancelled"}
+    assert STUB_CALLS == []
+    assert wait_until(lambda: bool(GUI_CLEANUPS))
+    run_gui_cleanups()
+    assert server.status()["state"] == "stopped"

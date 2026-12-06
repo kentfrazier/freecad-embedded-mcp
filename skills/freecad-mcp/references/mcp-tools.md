@@ -34,7 +34,7 @@ setting is enabled. Document tools return the actual sanitized
 | `discover_capabilities` | Versions, workbenches, supported types, exporter and FEM availability, GUI dispatch health | optional `refresh` (default `false`; `true` re-captures through the GUI path) and `detail` (`compact` default or `full`); GUI-independent without `refresh`. Use `tools/list` for exact tool schemas. |
 | `inspect_documents` | Open-document inventory with generation, dirty/active flags, and transaction state | none |
 | `new_document` | Create an empty document and return its generation | `name` |
-| `open_document` | Open an `.FCStd`; returns `alreadyOpen: true` when that file is already live, plus its generation | `path`; `untrusted` defaults true and requires consent |
+| `open_document` | Open an `.FCStd` after approval in FreeCAD. Returns `alreadyOpen: true` when that file is already live, plus its generation | `path` |
 | `import_model` | Import STEP or STL behind file consent | `document`, `path`, `format`; optional `name` (STL mesh feature) |
 | `save_document` | Save to the existing path, or save-as; reports the saved path and generation | `document`; optional `path` (consent to overwrite a different existing file) |
 | `close_document` | Close one document and report its prior path, discarded state, and final known generation | `document`; consent when dirty or unsaved nonempty |
