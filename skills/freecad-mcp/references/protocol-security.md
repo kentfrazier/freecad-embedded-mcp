@@ -29,7 +29,7 @@ Use network mode only when the task requires it. It binds `0.0.0.0` and uses a s
 
 The server does not provide TLS or CORS. Never forward, proxy, or tunnel the endpoint to an untrusted network.
 
-Treat the token as full local code-execution authority. Never log or print it. `run_script` is not sandboxed.
+Keep the token private. Once a `run_script` call is locally approved, it executes with the FreeCAD user's full privileges.
 
 ## Settings and path access
 
@@ -64,6 +64,7 @@ Expect consent for these calls:
 - `close_document` for a dirty or unsaved nonempty document.
 - Every `reload_document` call.
 - `export` over an existing destination.
+- Every `run_script` call. FreeCAD shows the source under **Show Details**.
 
 The operator selects **Allow Once** in FreeCAD. The local prompt expires after 30 seconds or at the operation deadline, whichever comes first. The tool refuses the effect when approval is unavailable, declined, cancelled, expired, or the target changes. A form-capable client first answers the fixed confirmation form. The signed `requestState` is single-use, target-bound, and valid for 300 seconds.
 

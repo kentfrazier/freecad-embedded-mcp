@@ -11,10 +11,10 @@ retained text stays readable and any unrecoverable capture failure is
 reported as a structured error with ``operationState:
 "may_have_changed"``, never as a GUI traceback.
 
-``run_script`` executes arbitrary code with the FreeCAD user's privileges
-and is explicitly NOT sandboxed by allowed_roots: the bearer token is full
-local code-execution authority. While any FEM solve is active the tool is
-refused as busy because script target documents cannot be inferred.
+Every call requires approval in FreeCAD for the submitted source and session.
+Approved scripts execute with the FreeCAD user's privileges, without path
+containment. While any FEM solve is active the tool is refused as busy because
+script target documents cannot be inferred.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ import traceback
 from collections.abc import Callable
 from typing import Any
 
-from mcp_server.protocol import SERVER_BUSY, VALIDATION_FAILED, ToolError
+from mcp_server.protocol import SERVER_BUSY, VALIDATION_FAILED, ToolError, fingerprint
 
 # Stored namespaces are bounded; new sessions are rejected when full rather
 # than evicting live state (PLAN item 17).
@@ -53,9 +53,9 @@ _RUN_SCRIPT_DEFINITION: dict[str, Any] = {
         "stdout, stderr and the traceback are captured even when the script "
         "fails, even when the script closes or damages the streams "
         "themselves; the result reports cancellation_requested and "
-        "deadline_exceeded factually. Execution is not interruptible and "
-        "not sandboxed: the bearer token grants full local code-execution "
-        "authority. Refused while a FEM solve is active. Prefer structured "
+        "deadline_exceeded factually. FreeCAD prompts for local approval on "
+        "each call. Approved code runs with the user's full privileges and "
+        "cannot be interrupted. Refused while a FEM solve is active. Prefer structured "
         "mutation tools when they cover the operation. Successful script "
         "execution does not certify geometry validity. After a "
         "geometry-changing script finishes, call validate_geometry for the "
@@ -115,6 +115,25 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [_RUN_SCRIPT_DEFINITION]
 HANDLERS: dict[str, Callable[[Any, dict[str, Any]], Any]] = {}
 
 
+def preflight(_ctx: Any, _name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Bind local script approval to the exact source and persistent session."""
+
+    code = arguments["code"]
+    session_id = arguments.get("session_id") or "default"
+    return {
+        "kind": "script",
+        "session": session_id,
+        "sourceFingerprint": fingerprint(code),
+        "requires_consent": True,
+        "message": (
+            f"Run the submitted Python code in FreeCAD session {session_id!r}? "
+            "The code runs with your user permissions and can access your files. "
+            "Review it under Show Details before choosing Allow Once."
+        ),
+        "details_text": code,
+    }
+
+
 def run_script(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     """Run ``code`` in the session namespace; returns captured streams."""
     code = arguments["code"]
@@ -144,6 +163,10 @@ def run_script(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
             "cancellation_requested": True,
             "deadline_exceeded": _deadline_exceeded(ctx),
         }
+
+    from mcp_server.tools.documents import _require_approved
+
+    _require_approved(ctx, preflight(ctx, "run_script", arguments))
 
     # One allocator for every script session: the server owns the cap, the
     # refusal code and the seeding, so this module only executes code.

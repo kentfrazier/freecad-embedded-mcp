@@ -14,7 +14,12 @@ _CANCEL_CHECK_MS = 100
 
 
 def confirm_operation(
-    gui: Any, message: str, *, cancel_event: threading.Event, timeout_s: float
+    gui: Any,
+    message: str,
+    *,
+    cancel_event: threading.Event,
+    timeout_s: float,
+    details_text: str | None = None,
 ) -> bool:
     """Wait on the GUI thread for an explicit Allow Once click."""
     deadline = time.monotonic() + timeout_s
@@ -48,6 +53,8 @@ def confirm_operation(
         dialog.setIcon(QtWidgets.QMessageBox.Warning)
         dialog.setTextFormat(QtCore.Qt.PlainText)
         dialog.setText(message)
+        if details_text is not None:
+            dialog.setDetailedText(details_text)
         allow = dialog.addButton("Allow Once", QtWidgets.QMessageBox.AcceptRole)
         cancel = dialog.addButton(QtWidgets.QMessageBox.Cancel)
         dialog.setDefaultButton(cancel)

@@ -19,7 +19,7 @@ SCRIPT_PATH = ADDON_DIR / "mcp_server" / "tools" / "script.py"
 if str(ADDON_DIR) not in sys.path:
     sys.path.insert(0, str(ADDON_DIR))
 
-from mcp_server.protocol import ToolError
+from mcp_server.protocol import CONSENT_DENIED, ToolError
 
 
 @contextmanager
@@ -46,6 +46,7 @@ class FakeCtx:
         self.script_namespaces: dict[str, dict[str, Any]] = {}
         self.active_solves: dict[str, Any] = {}
         self.cancel_event: threading.Event | None = None
+        self.approved_target: dict[str, Any] | None = None
         self.allocation_calls: list[str] = []
 
     def ensure_script_namespace(self, session_id: str) -> dict[str, Any]:
@@ -61,7 +62,23 @@ class FakeCtx:
 def call(module: types.ModuleType, code: str, **kwargs: Any) -> Any:
     ctx = kwargs.pop("ctx")
     arguments: dict[str, Any] = {"code": code, **kwargs}
+    ctx.approved_target = module.preflight(ctx, "run_script", arguments)
     return module.run_script(ctx, arguments)
+
+
+@pytest.mark.parametrize("changed", [None, {"code": "marker = 2"}, {"session_id": "other"}])
+def test_script_requires_approval_for_its_source_and_session(changed) -> None:
+    with load_script() as script:
+        ctx = FakeCtx()
+        arguments = {"code": "marker = 1", "session_id": "sample"}
+        if changed is not None:
+            ctx.approved_target = script.preflight(ctx, "run_script", arguments | changed)
+
+        with pytest.raises(ToolError) as excinfo:
+            script.run_script(ctx, arguments)
+
+        assert excinfo.value.code == CONSENT_DENIED
+        assert ctx.allocation_calls == []
 
 
 def test_success_captures_stdout_and_persists_the_namespace() -> None:

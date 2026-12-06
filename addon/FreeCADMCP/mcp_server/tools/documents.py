@@ -70,7 +70,7 @@ _FCSTD_SUFFIX = ".fcstd"
 
 # Keys the server excludes from the consent-binding fingerprint; identity
 # comparison ignores them exactly the same way (agreed with ServerIntegration).
-_IDENTITY_EXCLUDED_KEYS = frozenset({"requires_consent", "message"})
+_IDENTITY_EXCLUDED_KEYS = frozenset({"requires_consent", "message", "details_text"})
 
 _MAX_NAME_LENGTH = 100
 
