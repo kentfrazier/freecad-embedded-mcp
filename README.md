@@ -1,6 +1,6 @@
 # FreeCAD Embedded MCP
 
-FreeCAD add-on that embeds a Model Context Protocol server inside FreeCAD. MCP clients can drive FreeCAD over a local or remote HTTP connection. Remote connections are optional and require a token.
+FreeCAD add-on that embeds a Model Context Protocol server inside FreeCAD. MCP clients connect over bearer-authenticated HTTP. FreeCAD listens on loopback by default and supports opt-in network access.
 
 This project is a full rewrite of the original [freecad-mcp](https://github.com/neka-nat/freecad-mcp), built on the original project's work.
 
@@ -119,7 +119,7 @@ The **FreeCAD MCP** toolbar has one contextual action. Its label, icon, and avai
 
 The menu also provides:
 
-- **Connection Details…** — endpoint, access mode, bind address, allowed IPs, and, when network access is enabled, the masked bearer token with copy buttons.
+- **Connection Details…** — endpoint, access mode, bind address, allowed IPs, and the masked bearer token. The endpoint and token each have a copy button.
 - **MCP Settings…** — port, auto-start, network access, allowed IPs, allowed roots, verified recovery copies, and unrestricted Python access in one dialog. Scripting, allowed roots, and recovery settings apply to a running server immediately; port, network access, and allowed IPs take effect on the next server start.
 
 A status-bar indicator shows the confirmed state, such as **MCP: Running (Local only)**, **MCP: Running (Network enabled)**, **MCP: Running — GUI blocked**, **MCP: Starting**, **MCP: Stopping (N operations)**, or **MCP: Stopped**, and opens **Connection Details…** when clicked.
@@ -130,7 +130,7 @@ The server has two access modes:
 
 | Mode | Bind address | Authentication | Peer restrictions |
 | --- | --- | --- | --- |
-| **Local only** (default) | `127.0.0.1` on port `9876` by default | No token | Loopback peers only; loopback Host/Origin checks reject browser-borne cross-origin requests |
+| **Local only** (default) | `127.0.0.1` on port `9876` by default | Bearer token required on every request | Loopback peers only. Loopback Host/Origin checks reject browser-borne cross-origin requests. |
 | **Network access** (opt-in) | `0.0.0.0` | Bearer token required on every request | `allowed_ips` is empty by default (any host with the token); populated addresses and CIDR subnets restrict peers further |
 
 There is no TLS or CORS handling. Network access sends plaintext traffic, so enable it only on networks you trust. Never forward, proxy, or tunnel the endpoint to an untrusted network.
@@ -138,7 +138,8 @@ There is no TLS or CORS handling. Network access sends plaintext traffic, so ena
 Settings live in `freecad_mcp_settings.json` inside FreeCAD's user application data directory:
 
 - `port`
-- `token`
+- `local_token` (Local only)
+- `token` (Network access)
 - `auto_start`
 - `remote_enabled`
 - `allowed_ips`
@@ -147,7 +148,11 @@ Settings live in `freecad_mcp_settings.json` inside FreeCAD's user application d
 - `recovery_directory`
 - `allow_scripts`
 
-When `remote_enabled` is true and no token exists, the server generates and persists one before it starts. **Security warning:** The bearer token grants full local code-execution authority. The `run_script` tool executes arbitrary Python with the FreeCAD user's privileges and is deliberately not restricted by `allowed_roots`.
+FreeCAD generates a random loopback token on first use, including when upgrading an existing settings file. On POSIX, it writes the settings with user-only permissions and refuses settings owned by another user or writable by a group or other users. Existing network credentials stay valid in Network access mode. If network access is enabled without a network token, FreeCAD generates one before binding the listener.
+
+To rotate the loopback token, stop the MCP server, remove `local_token` from the settings file, then start the server and update your clients.
+
+Treat bearer tokens as secrets. They authorize the enabled MCP tools, including unrestricted Python with the FreeCAD user's privileges when `run_script` is enabled.
 
 `allowed_roots` defaults to the user's home directory. It contains document paths, export destinations, and FEM working directories; it is not a sandbox for `run_script`.
 
@@ -178,39 +183,28 @@ The transport accepts up to 64 HTTP connections and 32 active SSE streams. It li
 
 ## Connecting an MCP client
 
-The server speaks the JSON-RPC MCP protocol over Streamable HTTP at `http://127.0.0.1:9876/mcp` by default. Start FreeCAD and start the MCP server before connecting a client. With **Network access**, **Connection Details…** shows this machine's network address as the endpoint for remote clients; clients on this machine can use the loopback URL. Send `Authorization: Bearer <token>` on every request.
+Start the MCP server in FreeCAD and open **Connection Details…** from the workbench menu or status indicator. Copy the endpoint and bearer token. The examples use the default Local only endpoint, `http://127.0.0.1:9876/mcp`. With **Network access**, use the displayed network endpoint or the loopback URL from the same machine, together with the displayed network token.
+
+Send `Authorization: Bearer <token>` on every request, including session initialization. If an existing local client receives HTTP 401 after upgrading, add the bearer token from **Connection Details…** to its configuration.
 
 ### Claude Code
 
 Add the server with the Claude Code CLI:
 
 ```bash
-claude mcp add --transport http freecad http://127.0.0.1:9876/mcp
+claude mcp add --transport http freecad http://127.0.0.1:9876/mcp \
+  --header "Authorization: Bearer ${FREECAD_MCP_TOKEN}"
 ```
 
-For Network access, include the bearer token:
-
-```bash
-claude mcp add --transport http freecad http://HOST:9876/mcp \
-  --header "Authorization: Bearer YOUR_TOKEN"
-```
-
-Run `claude mcp list` to check the connection.
+Set `FREECAD_MCP_TOKEN` in your shell before running the command. Run `claude mcp list` to check the connection.
 
 ### Codex
 
-Add a Streamable HTTP server to Codex with `config.toml` (`~/.codex/config.toml` or a project-scoped `.codex/config.toml`):
+Set `FREECAD_MCP_TOKEN` in the environment that launches Codex. Add a Streamable HTTP server to `config.toml` (`~/.codex/config.toml` or a project-scoped `.codex/config.toml`):
 
 ```toml
 [mcp_servers.freecad]
 url = "http://127.0.0.1:9876/mcp"
-```
-
-For Network access, store the token in an environment variable and add:
-
-```toml
-[mcp_servers.freecad]
-url = "http://HOST:9876/mcp"
 bearer_token_env_var = "FREECAD_MCP_TOKEN"
 ```
 
@@ -224,14 +218,17 @@ Choose **Streamable HTTP** (sometimes named `HTTP` or `streamable-http`) and use
 http://127.0.0.1:9876/mcp
 ```
 
-For Network access, configure the request header `Authorization: Bearer YOUR_TOKEN`. A generic client configuration commonly looks like this:
+Configure the request header `Authorization: Bearer YOUR_TOKEN` in the client.
 
 ```json
 {
   "mcpServers": {
     "freecad": {
       "type": "streamable-http",
-      "url": "http://127.0.0.1:9876/mcp"
+      "url": "http://127.0.0.1:9876/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_TOKEN"
+      }
     }
   }
 }
@@ -241,20 +238,7 @@ Use the client’s HTTP or Streamable HTTP setting when it provides one. Do not 
 
 ### Clients without HTTP support
 
-Use `mcp-remote` to bridge a STDIO-only client to the embedded HTTP server. For example, a client that accepts an `mcpServers` configuration can use:
-
-```json
-{
-  "mcpServers": {
-    "freecad": {
-      "command": "npx",
-      "args": ["-y", "mcp-remote", "http://127.0.0.1:9876/mcp"]
-    }
-  }
-}
-```
-
-For Network access, add the bearer header to the arguments. Keep the token out of the configuration when possible by using an environment variable or `--header-file`:
+Use `mcp-remote` to bridge a STDIO-only client to the embedded HTTP server. Pass the bearer header to the bridge. Prefer supplying `FREECAD_MCP_TOKEN` through the client's environment or a private `--header-file` when supported.
 
 ```json
 {
@@ -262,7 +246,7 @@ For Network access, add the bearer header to the arguments. Keep the token out o
     "freecad": {
       "command": "npx",
       "args": [
-        "-y", "mcp-remote", "http://HOST:9876/mcp",
+        "-y", "mcp-remote", "http://127.0.0.1:9876/mcp",
         "--header", "Authorization: Bearer ${FREECAD_MCP_TOKEN}"
       ],
       "env": {
@@ -441,7 +425,7 @@ The CI workflow runs the lock check, Ruff lint, Ruff format check, add-on compil
 - **Dispatch health:** A GUI operation that overruns its timeout fails fast and blocks later GUI operations until the dispatcher is healthy. `dispatch_health.py` moved across almost unchanged and is now reported through `discover_capabilities`.
 - **Persistent script namespace:** `run_script` keeps a namespace with `FreeCAD`/`App` and `Gui` aliases for each `session_id`.
 - **Add-on UX:** The “MCP Addon” workbench, the “FreeCAD MCP” toolbar and menu, status indicator, connection details, and settings in `freecad_mcp_settings.json` under FreeCAD's user app-data directory.
-- **Remote connections and allowed IPs:** The CIDR allow-list carried over (`ip_parse.py`). Enabling remote access now requires a bearer token, and the allow-list defaults to “any host” instead of `127.0.0.1`.
+- **HTTP authentication and allowed IPs** — Local and network connections require a bearer token. The network mode CIDR allow-list defaults to “any host” (`ip_parse.py`).
 - **Recovery copies:** Optional verified FCStd checkpoints protect expensive feature mutations before their transactions open.
 - **Resources and subscriptions:** The server exposes a live documents resource and bounded SSE notification subscriptions for document updates and detached tasks.
 - **CalculiX FEM, view screenshots, and the cantilever FEM example:** CalculiX FEM with a summary result, view screenshots with named orientations, and the cantilever FEM example all survive in their new tool forms.
@@ -451,10 +435,10 @@ The CI workflow runs the lock check, Ruff lint, Ruff format check, add-on compil
 
 | Area | Changes |
 | --- | --- |
-| **Architecture** | The PyPI proxy package (`src/freecad_mcp`, FastMCP over stdio) and the in-FreeCAD XML-RPC server are gone. One embedded server speaks MCP over Streamable HTTP (JSON-RPC + SSE) at `http://127.0.0.1:9876/mcp`. No pip or uvx install and no client config file are needed. |
+| **Architecture** | One embedded server speaks MCP over Streamable HTTP (JSON-RPC + SSE) at `http://127.0.0.1:9876/mcp`. Clients connect directly using the endpoint and bearer token from **Connection Details…**. |
 | **Protocol** | XML-RPC with ad-hoc dictionaries became the MCP JSON-RPC wire protocol, version `2026-07-28`, with request-metadata headers, capability negotiation, and session-based support for the 2025 Streamable HTTP revisions. |
 | **Tools** | Fifteen loosely typed tools became a structured surface validated against JSON input and output schemas, with structured error codes and paginated results. `run_script` is opt-in through the `allow_scripts` setting. `execute_code` became `run_script`; `get_view` became `capture_view`; `get_rpc_status` became `discover_capabilities`; `inspect_documents` was added for live document inventory; `create_objects` adds atomic 1–32 object creation. |
-| **Security** | The IP allow-list alone became two explicit modes: local (loopback bind, Host/Origin checks, no token) and remote (bind to all interfaces, mandatory bearer token, optional CIDR allow-list), plus `allowed_roots` path containment for file-touching tools and a dedicated absolute `recovery_directory` for recovery copies. |
+| **Security** | Both modes require bearer authentication. Local mode binds loopback and checks Host/Origin. Network mode binds all interfaces and has an optional CIDR allow-list. File-touching tools use `allowed_roots` path containment and recovery copies have a dedicated absolute `recovery_directory`. |
 | **Document safety** | Unvalidated success/error dictionaries became MCP-owned transactions with prevalidation, rollback, dependent-object checks, and solid-count baselines. |
 | **Long-running work** | Blocking calls with client-side timeouts became detached tasks under the `io.modelcontextprotocol/tasks` extension, with polling and cooperative cancellation. |
 | **Consent** | Operations that touch untrusted or existing data—opening or importing files, saving over paths, exporting over existing files, and closing or reloading dirty documents—became explicit elicitation round trips instead of implicit effects. |

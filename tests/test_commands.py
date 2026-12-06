@@ -405,6 +405,7 @@ from mcp_server import (
 
 SAVED_SETTINGS = {
     "port": 9876,
+    "local_token": "saved-loopback-token",
     "token": "saved-token-value",
     "auto_start": False,
     "remote_enabled": False,
@@ -499,6 +500,7 @@ def test_controller_refresh_updates_indicator_and_shared_action(monkeypatch):
     assert action.isEnabled() is True
     assert controller._timer.interval == 500
     assert "Dispatch health" in controller._button.toolTip()
+    assert SAVED_SETTINGS["local_token"] not in controller._button.toolTip()
     assert SAVED_SETTINGS["token"] not in controller._button.toolTip()
 
     status["state"] = "stopped"
@@ -572,20 +574,27 @@ def test_settings_refuses_invalid_ip_or_empty_roots(monkeypatch, field, value):
 # ---------------------------------------------------------------------------
 
 
-def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch):
+@pytest.mark.parametrize("remote", [False, True])
+def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch, remote):
+    host = "0.0.0.0" if remote else "127.0.0.1"
     status = _status(
         state="running",
         running=True,
         port=9876,
-        endpoint="http://0.0.0.0:9876/mcp",
+        endpoint=f"http://{host}:9876/mcp",
         connection={
-            "remote_enabled": True,
+            "remote_enabled": remote,
             "allowed_ips": "192.168.1.0/24",
             "configured_port": 9876,
         },
     )
     active = server_module.Server(
-        settings=dict(SAVED_SETTINGS, token="active-token-value"),
+        settings=dict(
+            SAVED_SETTINGS,
+            remote_enabled=remote,
+            local_token="active-loopback-token",
+            token="active-network-token",
+        ),
         signer=protocol.ConsentSigner(),
         task_store=ts.tasks_module.TaskStore(),
         registry=ts.subs_module.SubscriptionRegistry(),
@@ -601,15 +610,16 @@ def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch):
     # the copyable endpoint; the wildcard URL is never shown. The active
     # token is never echoed into the status bar, console output or tooltips.
     widget_texts = [str(widget.text()) for widget in FakeWidget.instances]
-    assert "http://192.168.1.50:9876/mcp" in widget_texts
+    expected_host = "192.168.1.50" if remote else "127.0.0.1"
+    assert f"http://{expected_host}:9876/mcp" in widget_texts
     assert "http://0.0.0.0:9876/mcp" not in widget_texts
     endpoint_texts = [call[0] for call in window.status_bar.messages]
     assert endpoint_texts == []
     assert all("0.0.0.0" not in message for message in ts.FakeConsole.messages)
     assert all("0.0.0.0" not in message for message, _ms in window.status_bar.messages)
     # The dialog used the ACTIVE server's token, never a stale saved one.
-    active_token = active.settings["token"]
-    assert active_token not in window.status_bar.messages
+    active_token = active.settings["token" if remote else "local_token"]
+    assert all(active_token not in message for message, _ms in window.status_bar.messages)
     assert active_token not in "".join(ts.FakeConsole.messages)
     # Masking: one token field, holding the ACTIVE token, password-echoed
     # and read-only.
@@ -619,6 +629,23 @@ def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch):
     assert len(token_fields) == 1
     assert token_fields[0].text() == active_token
     assert token_fields[0].isReadOnly() is True
+    copy = next(widget for widget in FakeWidget.instances if widget.text() == "Copy Token")
+    assert copy.isEnabled()
+    assert FakeClipboard.calls == []
+    copy.clicked.emit()
+    assert FakeClipboard.calls == [active_token]
+
+
+def test_connection_details_shows_saved_local_endpoint_and_token_when_stopped(monkeypatch):
+    monkeypatch.setattr(server_module, "server_status", lambda: _status(connection={}))
+
+    commands.ConnectionDetailsCommand().Activated()
+
+    assert any(widget.text() == "http://127.0.0.1:9876/mcp" for widget in FakeWidget.instances)
+    token_field = next(
+        widget for widget in FakeWidget.instances if widget.echoMode() == FakeWidget.Password
+    )
+    assert token_field.text() == SAVED_SETTINGS["local_token"]
 
 
 def test_connection_details_network_mode_uses_configured_port_when_stopped(monkeypatch):
@@ -732,6 +759,7 @@ def test_status_snapshots_never_contain_the_token():
     serialized = repr(status)
     assert "test-token" not in serialized
     assert "token" not in status["connection"]
+    assert "local_token" not in status["connection"]
     module_status = server_module.server_status()
     assert "test-token" not in repr(module_status)
 

@@ -10,11 +10,11 @@ Construction API::
 
     server = McpHTTPServer(
         dispatch,                    # (message, principal, connection_id) -> dict | StreamResponse
-        token="...",                 # bearer token; required in remote mode
+        token="...",                 # bearer token required in either mode
         host="127.0.0.1",            # bind "0.0.0.0" when remote_enabled
         port=9876,                   # 0 binds an OS-assigned port; see .port
         allowed_ips="",              # peer allow-list; empty = any peer
-        remote_enabled=False,        # True: token required, loopback Host/Origin skipped
+        remote_enabled=False,        # True: loopback Host/Origin checks skipped
     )
     server.start()                   # daemon thread running serve_forever
     server.port                      # actual bound port (resolves port 0)
@@ -272,12 +272,10 @@ class McpHTTPServer(http.server.ThreadingHTTPServer):
     Binds in the constructor (so ``port=0`` resolves immediately via
     :attr:`port`) and fails closed on invalid ``allowed_ips``.
 
-    Security model: local mode (default) accepts loopback peers only and
-    needs no token — the loopback Host/Origin checks stay active there.
-    Remote mode (``remote_enabled=True``) requires a non-empty ``token``
-    (bearer auth on every request) and skips the loopback Host/Origin
-    checks; a non-empty ``allowed_ips`` list additionally restricts peers,
-    an empty list accepts any peer.
+    Both modes require a non-empty bearer token on every request. Local mode
+    (default) accepts loopback peers only and checks Host and Origin. Remote
+    mode (``remote_enabled=True``) skips the loopback Host/Origin checks and
+    applies the optional ``allowed_ips`` peer allow-list.
     """
 
     daemon_threads = True
@@ -302,19 +300,12 @@ class McpHTTPServer(http.server.ThreadingHTTPServer):
         service_hook=None,
     ):
         """Validate mode configuration, bind the socket and build the legacy adapter."""
-        if token is not None and (not isinstance(token, str) or not token.strip()):
-            raise ValueError("token must be None or a non-empty string")
-        if remote_enabled and not (isinstance(token, str) and token.strip()):
-            raise ValueError("remote_enabled requires a token")
+        if not isinstance(token, str) or not token.strip():
+            raise ValueError("MCP HTTP requires a non-empty bearer token")
         self.dispatch = dispatch
-        self.token = token or ""
+        self._token = token.strip().encode("utf-8")
         # Non-reversible principal fingerprint; never log the token itself.
-        # Tokenless local mode shares one stable principal so consent
-        # challenges still bind to a single identity.
-        if self.token:
-            self.principal = "sha256:" + sha256(self.token.encode("utf-8")).hexdigest()[:32]
-        else:
-            self.principal = "local"
+        self.principal = "sha256:" + sha256(self._token).hexdigest()[:32]
         self.allowed_networks = parse_allowed_networks(allowed_ips)
         self.remote_enabled = bool(remote_enabled)
         self.bound_host = host
@@ -640,8 +631,12 @@ class _McpRequestHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(403, {"error": "forbidden", "detail": detail}, close=close)
 
     def _lowered_headers(self):
-        """Return the request headers keyed by lowercase name."""
-        return {name.lower(): value for name, value in self.headers.items()}
+        """Return protocol headers without carrying the bearer credential forward."""
+        return {
+            name.lower(): value
+            for name, value in self.headers.items()
+            if name.lower() != "authorization"
+        }
 
     # -------------------------------------------------------------- pipeline
 
@@ -870,9 +865,6 @@ class _McpRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _authorized(self):
         """Compare bearer credentials against the token in constant time."""
-        token = self.server.token
-        if not token:
-            return True  # tokenless local mode; loopback gates apply instead
         auth = self.headers.get("Authorization")
         if not isinstance(auth, str):
             return False
@@ -881,7 +873,7 @@ class _McpRequestHandler(http.server.BaseHTTPRequestHandler):
             return False
         return hmac.compare_digest(
             credentials.strip().encode("utf-8"),
-            token.encode("utf-8"),
+            self.server._token,
         )
 
     def _content_type_is_json(self):

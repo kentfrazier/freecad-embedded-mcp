@@ -28,7 +28,7 @@ Read `details.reason` first. When `details.nextTool` exists, call that tool next
 
 1. Call `discover_capabilities`. It does not use the GUI thread. Treat one transport error as transient and re-query before concluding failure.
 2. If the client still cannot connect, the embedded server is not running. It lives inside FreeCAD's GUI process, so enable auto-start in MCP Settings or enable the add-on's server start for unattended runs.
-3. Match the client to the configured port, mode, and token: local mode needs no token, network mode requires the bearer token on every request.
+3. For HTTP 401, check that every request sends the bearer token for the running mode. Use **Connection Details…** to get the current endpoint and token.
 4. `PATH_NOT_ALLOWED` means the path is outside `allowed_roots`. The configured absolute `recovery_directory` is allowed automatically.
 
 Endpoint, modes, token, and path contract: [protocol-security.md](protocol-security.md#connection), [protocol-security.md](protocol-security.md#settings-and-path-access).

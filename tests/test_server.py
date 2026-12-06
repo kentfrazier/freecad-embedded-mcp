@@ -407,6 +407,7 @@ def make_server(clock=None) -> "server_module.Server":
     return server_module.Server(
         settings={
             "port": 9876,
+            "local_token": "test-loopback-token",
             "token": "test-token",
             "auto_start": False,
             "remote_enabled": False,
@@ -622,13 +623,19 @@ def test_apply_settings_publishes_tools_list_changed_once():
 def test_apply_settings_keeps_bind_time_transport_values():
     """Restart-tier changes stay out of the active settings until a restart."""
     server = make_server()
-    saved = {**server.settings, "port": 9999, "remote_enabled": True}
+    saved = {
+        **server.settings,
+        "port": 9999,
+        "remote_enabled": True,
+        "local_token": "changed-loopback-token",
+    }
 
     outcome = server.apply_settings(saved)
     assert outcome["applied"] == []
-    assert outcome["restartRequired"] == ["port", "remote_enabled"]
+    assert outcome["restartRequired"] == ["local_token", "port", "remote_enabled"]
     assert server.settings["port"] == 9876
     assert server.settings["remote_enabled"] is False
+    assert server.connection_token() == "test-loopback-token"
     assert server.status()["connection"]["configured_port"] == 9876
 
     # A live-tier change in the same save still applies.
@@ -2112,6 +2119,7 @@ class FakeHTTP:
 
 TEST_SETTINGS = {
     "port": 9876,
+    "local_token": "lifecycle-loopback-token",
     "token": "lifecycle-token",
     "auto_start": False,
     "allowed_ips": "127.0.0.1",
@@ -2205,6 +2213,7 @@ def test_startup_captures_static_capabilities_and_registers_observer(lifecycle):
     assert status["running"] is True
     assert status["port"] == 9876
     assert status["endpoint"] == "http://127.0.0.1:9876/mcp"
+    assert lifecycle.instances[0].token == TEST_SETTINGS["local_token"]
     server = server_module.get_server()
     assert server is not None
     snapshot = server._static_capabilities
@@ -2217,6 +2226,19 @@ def test_startup_captures_static_capabilities_and_registers_observer(lifecycle):
     assert again == status
     assert len(lifecycle.instances) == 1
     server_module.stop_server()
+
+
+def test_startup_uses_existing_token_in_network_mode(lifecycle, monkeypatch):
+    settings = dict(TEST_SETTINGS, remote_enabled=True)
+    monkeypatch.setattr(server_module, "load_settings", lambda: settings)
+
+    status = server_module.start_server()
+    try:
+        assert status["connection"]["remote_enabled"] is True
+        assert lifecycle.instances[0].host == "0.0.0.0"
+        assert lifecycle.instances[0].token == settings["token"]
+    finally:
+        server_module.stop_server()
 
 
 def test_stop_closes_streams_and_retains_late_finalizers(lifecycle):

@@ -199,11 +199,12 @@ class McpUiController(QtCore.QObject):
 
     @staticmethod
     def _load_settings():
-        """Return the saved settings, or ``None`` when they fail to load."""
+        """Cache only the saved connection fields used by the indicator."""
         try:
-            return load_settings()
+            settings = load_settings()
         except SettingsError:
             return None
+        return {key: settings[key] for key in ("remote_enabled", "allowed_ips", "port")}
 
     def settings_changed(self) -> None:
         """Re-read saved settings (after a successful settings save)."""
@@ -494,16 +495,26 @@ def _connection_details(status: dict, saved: dict | None) -> dict:
 
     state = status.get("state")
     connection = status.get("connection") or {}
+    if not connection and saved is not None:
+        connection = {
+            "remote_enabled": saved.get("remote_enabled", False),
+            "allowed_ips": saved.get("allowed_ips", ""),
+            "configured_port": saved.get("port"),
+        }
     network_active = bool(connection.get("remote_enabled"))
     configured_port = connection.get("configured_port")
     # The shared mapping resolves listening state, port precedence and host.
-    endpoint, listening = _display_endpoint(status)
+    endpoint, listening = _display_endpoint({**status, "connection": connection})
     mode = "Network enabled" if network_active else "Local only"
     return {
         "state": state or "stopped",
         "mode": mode,
         "bind_address": "0.0.0.0" if network_active else "127.0.0.1",
-        "allowed_ips": str(connection.get("allowed_ips", "") or "(any host - open)"),
+        "allowed_ips": (
+            str(connection.get("allowed_ips") or "(any host - open)")
+            if network_active
+            else "(loopback only)"
+        ),
         "endpoint": endpoint,
         "listening": listening,
         "endpoint_copyable": bool(listening or configured_port),
@@ -528,31 +539,27 @@ class ConnectionDetailsCommand:
     def Activated(self):
         """Show the details dialog with freshly loaded saved settings.
 
-        A running network server's live token takes precedence over the
-        saved file's value.
+        A listening server's credential takes precedence over saved settings.
         """
-        # Saved settings are re-loaded every time the dialog opens, so
-        # external file changes are reflected without a watcher.
+        status = mcp_server_module.server_status()
+        active = mcp_server_module.get_server() if status.get("port") else None
         try:
-            settings = load_settings()
+            saved = load_settings()
         except SettingsError as exc:
             _report_error(f"[MCP] Cannot load settings: {exc}")
-            _warn(f"Loading the saved settings failed:\n{exc}")
-            return
-        saved = settings
-
-        status = mcp_server_module.server_status()
-        # The ACTIVE server's settings hold the running token; it is used
-        # only inside this dialog and never enters status snapshots.
-        active_server = mcp_server_module.get_server()
-        active_settings = dict(active_server.settings) if active_server is not None else None
-        local_only = not bool((status.get("connection") or {}).get("remote_enabled"))
-        if active_settings is not None and not local_only and status.get("running"):
-            token = str(active_settings.get("token") or "")
-        else:
-            token = str(settings.get("token") or "")
+            if active is None:
+                _warn(f"Loading the saved settings failed:\n{exc}")
+                return
+            saved = None
 
         model = _connection_details(status, saved)
+        saved_token = ""
+        if saved is not None:
+            key = "token" if saved.get("remote_enabled") else "local_token"
+            saved_token = saved.get(key, "")
+        token = active.connection_token() if active is not None else saved_token
+        if saved_token and token != saved_token and not model["restart_required"]:
+            model["restart_required"].append("authentication")
 
         parent = _main_window()
         dialog = QtWidgets.QDialog(parent)
@@ -576,13 +583,13 @@ class ConnectionDetailsCommand:
         token_field = QtWidgets.QLineEdit(dialog)
         token_field.setReadOnly(True)
         token_field.setEchoMode(QtWidgets.QLineEdit.Password)
-        if local_only:
-            token_field.setText(_tr("(not required - Local only)"))
-        else:
-            token_field.setText(token)
+        token_field.setText(token)
+        if not token:
+            token_field.setPlaceholderText(_tr("Available after the server starts"))
 
         reveal = QtWidgets.QCheckBox(_tr("Reveal"), dialog)
         reveal.setChecked(False)
+        reveal.setEnabled(bool(token))
 
         def _set_reveal(checked: bool) -> None:
             """Show the token in plain text only while Reveal is checked."""
@@ -603,7 +610,7 @@ class ConnectionDetailsCommand:
         copy_endpoint.clicked.connect(_copy_endpoint)
 
         copy_token = QtWidgets.QPushButton(_tr("Copy Token"), dialog)
-        copy_token.setEnabled(bool(token) and not local_only)
+        copy_token.setEnabled(bool(token))
 
         def _copy_token():
             """Copy the token field to the clipboard and confirm."""
@@ -625,7 +632,7 @@ class ConnectionDetailsCommand:
         layout.addRow(_tr("Endpoint:"), endpoint_field)
         layout.addRow(_tr("Bind address:"), bind_field)
         layout.addRow(_tr("Allowed IPs:"), allowed_field)
-        layout.addRow(_tr("Token:"), token_field)
+        layout.addRow(_tr("Bearer token:"), token_field)
         layout.addRow("", reveal)
         buttons_row = QtWidgets.QHBoxLayout()
         buttons_row.addWidget(copy_endpoint)
@@ -695,7 +702,7 @@ class MCPSettingsCommand:
         )
         network.setChecked(bool(settings.get("remote_enabled", False)))
         network_note = QtWidgets.QLabel(
-            _tr("Network clients must present the bearer token shown in Connection Details."),
+            _tr("All clients must present the bearer token shown in Connection Details."),
             dialog,
         )
         network_note.setWordWrap(True)

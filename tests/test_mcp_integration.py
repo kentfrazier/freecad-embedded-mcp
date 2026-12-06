@@ -38,6 +38,7 @@ from mcp_server.protocol import (
     META_PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSION,
 )
+from mcp_server.settings import load_settings
 
 TOKEN = "integration-token"
 
@@ -58,7 +59,6 @@ def wired_server():
         token=TOKEN,
         host="127.0.0.1",
         port=0,
-        remote_enabled=True,
         service_hook=server._service_actions,
     )
     http.start()
@@ -125,6 +125,35 @@ def _modern(method: str, rpc_id: int, params: dict | None = None) -> tuple[dict,
     message = {"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params}
     headers = {"MCP-Protocol-Version": SUPPORTED_PROTOCOL_VERSION, "Mcp-Method": method}
     return message, headers
+
+
+def test_migrated_loopback_token_gates_both_protocol_eras(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"port": 0, "token": TOKEN}), encoding="utf-8")
+    server = ts.server_module.Server(settings_path=path)
+    server.bind()
+    try:
+        local_token = load_settings(path)["local_token"]
+        http = server._http
+        assert http.bound_host == "127.0.0.1"
+        assert local_token not in repr(server.status())
+
+        modern = _modern("server/discover", 1)
+        legacy = (_initialize(LEGACY_PROTOCOL_VERSIONS[-1]), {})
+        for body, headers in (modern, legacy):
+            # The saved network credential must not grant access in local mode.
+            status, result, received = _read_json(_post(http, body, headers))
+            assert status == 401
+            assert received["www-authenticate"].startswith("Bearer")
+            assert TOKEN not in repr(result)
+
+            status, result, _ = _read_json(
+                _post(http, body, {**headers, "Authorization": f"Bearer {local_token}"})
+            )
+            assert status == 200
+            assert local_token not in repr(result)
+    finally:
+        server.stop()
 
 
 def test_legacy_initialize_negotiates_every_revision_over_real_http(wired_server):
