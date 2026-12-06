@@ -137,7 +137,7 @@ Expensive feature operations first write a verified recovery copy (`checkpoint`)
 
 Some operations touch the world outside the document graph. Reading an untrusted file, overwriting a file, and discarding unsaved work require approval in FreeCAD.
 
-- FCStd open, STEP/STL import, overwrite-style save, dirty or unsaved nonempty close, dirty reload, and export overwrite require **Allow Once** in FreeCAD. The approval belongs to the operation and the preflight target. Recheck the target before applying the effect.
+- FCStd open, STEP/STL import, overwrite-style save, dirty or unsaved nonempty close, FCStd reload, and export overwrite require **Allow Once** in FreeCAD. The approval belongs to the operation and the preflight target. Recheck the target before applying the effect.
 - With `elicitation.form`, the server first returns `InputRequired`. The client answers and retries with an HMAC-signed single-use `requestState` that binds principal, method, arguments, and target fingerprints. All clients need FreeCAD approval for the effect.
 - `allowed_roots` contains every file-touching tool and the FEM working directory. A path outside containment fails in preflight, before any file effect. `run_script` is the documented exception: it is full local code execution with the user's privileges, which is why it is opt-in, hidden by default, and answered with `METHOD_NOT_FOUND` before schema validation when disabled.
 - Discovery reports `scriptingEnabled` and `recoveryEnabled`, so a model reads the active policy instead of probing for it.

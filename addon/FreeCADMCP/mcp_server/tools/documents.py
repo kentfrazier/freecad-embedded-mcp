@@ -346,26 +346,26 @@ def _close_target(ctx: Any, doc: Any) -> dict[str, Any]:
     return _document_consent_target(ctx, doc, purpose="close-discard", message=message)
 
 
-def _reload_preflight(ctx: Any, args: dict[str, Any]) -> dict[str, Any] | None:
-    """Return the dirty-reload consent target, or None for a clean document."""
+def _reload_preflight(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+    """Return the consent target for reopening a document's saved file."""
     doc = ctx.require_document(args["document"])
-    path = _reload_path(ctx, doc)
-    if not _is_dirty(ctx, doc):
-        return None
-    return _reload_target(ctx, doc, path)
+    return _reload_target(ctx, doc, _reload_path(ctx, doc))
 
 
 def _reload_target(ctx: Any, doc: Any, path: str) -> dict[str, Any]:
-    """Bind dirty-reload approval to the document and the file it will load."""
+    """Bind reload approval to the document and the file it will load."""
+    discard_changes = _is_dirty(ctx, doc)
     message = (
-        f"Reload document '{doc.Name}' from '{path}'? The document has "
-        "unsaved changes that will be discarded. Loading an FCStd file can execute "
-        "embedded Python with your full user privileges."
+        f"Reload document '{doc.Name}' from '{path}'? Loading an FCStd file can "
+        "execute embedded Python with your full user privileges."
     )
+    if discard_changes:
+        message += " Unsaved changes will be discarded."
     return {
-        **_document_consent_target(ctx, doc, purpose="reload-discard", message=message),
+        **_document_consent_target(ctx, doc, purpose="reload", message=message),
         "path": path,
         "fingerprint": ctx.file_fingerprint(path),
+        "discardChanges": discard_changes,
     }
 
 
@@ -499,9 +499,8 @@ TOOL_DEFINITIONS = [
     ),
     _definition(
         "reload_document",
-        "Reload a document from its saved .FCStd file: requires a saved "
-        "existing path, asks for approval in FreeCAD when the document is "
-        "dirty, then closes and reopens it. Returns the actual reopened "
+        "Reload a document from its saved .FCStd file. FreeCAD asks for approval "
+        "before closing the current document and opening the file. Returns the actual reopened "
         "Name, Label, object count, file path and generation. If reopening "
         "fails after the close, the error says so truthfully; no rollback is "
         "claimed because the old in-memory document is already gone.",
@@ -662,11 +661,8 @@ def _reload_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     doc = ctx.require_document(arguments["document"])
     ctx.check_document_idle(doc)
     path = _reload_path(ctx, doc)
-    approved_file = None
-    if _is_dirty(ctx, doc):
-        target = _reload_target(ctx, doc, path)
-        _require_approved(ctx, target)
-        approved_file = target["fingerprint"]
+    target = _reload_target(ctx, doc, path)
+    _require_approved(ctx, target)
     name = str(doc.Name)
     try:
         ctx.App.closeDocument(name)
@@ -677,7 +673,7 @@ def _reload_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         ) from exc
     # Closing can trigger native observers. Recheck the approved file
     # again before the load, and report the close if the file changed.
-    if approved_file is not None and ctx.file_fingerprint(path) != approved_file:
+    if ctx.file_fingerprint(path) != target["fingerprint"]:
         raise ToolError(
             CONSENT_DENIED,
             f"document '{name}' was closed, but its saved file changed before reopening",

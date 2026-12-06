@@ -377,7 +377,7 @@ def test_reload_preflight_requires_saved_existing_path(tmp_path):
     assert excinfo.value.code == VALIDATION_FAILED
 
 
-def test_reload_preflight_dirty_consent_clean_none(tmp_path):
+def test_reload_preflight_warns_only_dirty_documents_about_losing_changes(tmp_path):
     ctx = FakeCtx(tmp_path)
     dirty_path = ctx.write_file(ctx.allowed_root / "d.FCStd")
     clean_path = ctx.write_file(ctx.allowed_root / "c.FCStd")
@@ -385,8 +385,12 @@ def test_reload_preflight_dirty_consent_clean_none(tmp_path):
     clean = FakeDoc("clean", file_name=clean_path, modified=False)
     ctx.add_document(dirty)
     ctx.add_document(clean)
-    assert documents.preflight(ctx, "reload_document", {"document": "dirty"}) is not None
-    assert documents.preflight(ctx, "reload_document", {"document": "clean"}) is None
+    dirty_target = documents.preflight(ctx, "reload_document", {"document": "dirty"})
+    clean_target = documents.preflight(ctx, "reload_document", {"document": "clean"})
+    assert dirty_target["requires_consent"] is True
+    assert clean_target["requires_consent"] is True
+    assert dirty_target["discardChanges"] is True
+    assert clean_target["discardChanges"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -661,10 +665,11 @@ def test_close_document_checks_idle_gate(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_reload_document_dirty_with_consent_reopens(tmp_path):
+@pytest.mark.parametrize("modified", [False, True])
+def test_reload_document_with_consent_reopens(tmp_path, modified):
     ctx = FakeCtx(tmp_path)
     path = ctx.write_file(ctx.allowed_root / "Existing.FCStd")
-    doc = FakeDoc("d", file_name=path, modified=True)
+    doc = FakeDoc("d", file_name=path, modified=modified)
     ctx.add_document(doc)
     target = documents.preflight(ctx, "reload_document", {"document": "d"})
     ctx.approved_target = target
@@ -674,9 +679,10 @@ def test_reload_document_dirty_with_consent_reopens(tmp_path):
     assert ("closeDocument", "d") in ctx.App.calls
 
 
-def test_reload_document_dirty_without_consent_refuses(tmp_path):
+@pytest.mark.parametrize("modified", [False, True])
+def test_reload_document_without_consent_refuses(tmp_path, modified):
     ctx = FakeCtx(tmp_path)
-    doc = FakeDoc("d", file_name=ctx.write_file(ctx.allowed_root / "d.FCStd"), modified=True)
+    doc = FakeDoc("d", file_name=ctx.write_file(ctx.allowed_root / "d.FCStd"), modified=modified)
     ctx.add_document(doc)
     with pytest.raises(ToolError) as excinfo:
         documents.HANDLERS["reload_document"](ctx, {"document": "d"})
