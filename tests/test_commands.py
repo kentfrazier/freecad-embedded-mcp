@@ -122,6 +122,7 @@ class FakeAction:
         self._enabled = True
         self._text = ""
         self._tooltip = ""
+        self._status_tip = ""
         self._icon = None
         self.set_enabled_calls: list[bool] = []
 
@@ -146,6 +147,12 @@ class FakeAction:
 
     def setToolTip(self, value: str) -> None:
         self._tooltip = value
+
+    def statusTip(self) -> str:
+        return self._status_tip
+
+    def setStatusTip(self, value: str) -> None:
+        self._status_tip = value
 
     def setIcon(self, value) -> None:
         self._icon = value
@@ -477,12 +484,10 @@ def _make_window(monkeypatch, actions):
 
 def test_controller_refresh_updates_indicator_and_shared_action(monkeypatch):
     action = FakeAction("Toggle_MCP_Server")
+    action.setStatusTip("Start the embedded MCP server")
     window = _make_window(monkeypatch, [action])
-    monkeypatch.setattr(
-        server_module,
-        "server_status",
-        lambda: _status(state="running", pendingOperations=0),
-    )
+    status = _status(state="running", pendingOperations=0)
+    monkeypatch.setattr(server_module, "server_status", lambda: status)
     controller = commands.McpUiController(window)
 
     assert controller._button.text() == "MCP: Running (Local only)"
@@ -490,10 +495,17 @@ def test_controller_refresh_updates_indicator_and_shared_action(monkeypatch):
     assert action.text() == "Stop MCP Server"
     assert action._icon["icon"].endswith("mcp-stop.svg")
     assert action.toolTip() == "Stop the embedded MCP server"
+    assert action.statusTip() == action.toolTip()
     assert action.isEnabled() is True
     assert controller._timer.interval == 500
     assert "Dispatch health" in controller._button.toolTip()
     assert SAVED_SETTINGS["token"] not in controller._button.toolTip()
+
+    status["state"] = "stopped"
+    controller.refresh()
+    assert action.toolTip() == "Start the embedded MCP server"
+    assert action.statusTip() == action.toolTip()
+
     controller.shutdown()
     assert controller._timer.running is False
 

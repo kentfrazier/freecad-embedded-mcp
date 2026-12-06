@@ -263,7 +263,7 @@ class McpUiController(QtCore.QObject):
         """One bounded pass: poll state, then sync indicator and action.
 
         QAction handles are resolved fresh every pass (no caching of
-        destroyed widgets); the toggle action's text, icon, tooltip and
+        destroyed widgets); the toggle action's text, icon, hover text and
         availability are re-derived from the pure mapping every time.
         """
 
@@ -289,6 +289,8 @@ class McpUiController(QtCore.QObject):
                 self._toggle_icon = state_map["action_icon"]
             if action.toolTip() != state_map["action_tooltip"]:
                 action.setToolTip(state_map["action_tooltip"])
+            if action.statusTip() != state_map["action_tooltip"]:
+                action.setStatusTip(state_map["action_tooltip"])
             if action.isEnabled() != state_map["action_enabled"]:
                 action.setEnabled(state_map["action_enabled"])
 
