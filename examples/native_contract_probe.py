@@ -36,7 +36,7 @@ Isolation
 
 Environment
     FREECAD_MCP_URL    Server URL; default http://127.0.0.1:9876/mcp.
-    FREECAD_MCP_TOKEN  Bearer token for remote mode. Never printed.
+    FREECAD_MCP_TOKEN  Bearer token from Connection Details. Never printed.
 """
 
 from __future__ import annotations
@@ -140,8 +140,7 @@ class FreeCadMcpClient:
         }
         if name is not None:
             headers["Mcp-Name"] = name
-        if self._token:
-            headers["Authorization"] = f"Bearer {self._token}"
+        headers["Authorization"] = f"Bearer {self._token}"
         return headers
 
     def _meta(self) -> dict:
@@ -2405,7 +2404,9 @@ def main() -> int:
     sweep = args.sweep
     dev = args.dev or sweep
 
-    token = os.environ.get("FREECAD_MCP_TOKEN") or ""
+    token = os.environ.get("FREECAD_MCP_TOKEN")
+    if not token:
+        parser.error("set FREECAD_MCP_TOKEN from the FreeCAD Connection Details dialog")
     url = os.environ.get("FREECAD_MCP_URL") or "http://127.0.0.1:9876/mcp"
     os.makedirs(CONTRACT_DIR, exist_ok=True)
     os.makedirs(TMP_DIR, exist_ok=True)

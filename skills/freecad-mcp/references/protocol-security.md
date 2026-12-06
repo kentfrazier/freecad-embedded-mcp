@@ -23,9 +23,9 @@ HTTP worker threads never touch FreeCAD. The server sends every document and GUI
 
 ## Security modes
 
-Use local mode by default. It binds loopback, accepts loopback peers, checks Host and Origin, and needs no token.
+Use local mode by default. It binds loopback, accepts loopback peers, and checks Host and Origin. Copy the bearer token from **Connection Details…** and configure the client to send it in the Authorization header on every request.
 
-Use network mode only when the task requires it. It binds `0.0.0.0` and requires the bearer token on every request. An empty `allowed_ips` list accepts any peer with the token.
+Use network mode only when the task requires it. It binds `0.0.0.0` and uses a separate network token. An empty `allowed_ips` list accepts any peer with that token.
 
 The server does not provide TLS or CORS. Never forward, proxy, or tunnel the endpoint to an untrusted network.
 
@@ -36,7 +36,8 @@ Treat the token as full local code-execution authority. Never log or print it. `
 The settings file accepts:
 
 - `port`
-- `token`
+- `local_token` (Local only)
+- `token` (Network access)
 - `auto_start`
 - `remote_enabled`
 - `allowed_ips`
@@ -45,7 +46,7 @@ The settings file accepts:
 - `recovery_directory`
 - `allow_scripts`
 
-Invalid settings fail closed. Network mode without a token creates and stores one before startup.
+Invalid settings fail closed. The settings loader generates and stores a loopback token on first use or upgrade. Network mode without a network token creates and stores one before startup.
 
 Use absolute paths under `allowed_roots` for document, import, export, and FEM file operations. The absolute `recovery_directory` is allowed automatically. `allowed_roots` does not restrict `run_script`.
 

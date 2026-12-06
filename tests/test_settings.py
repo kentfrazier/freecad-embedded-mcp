@@ -10,6 +10,8 @@ import json
 import os
 import stat
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -28,11 +30,13 @@ from mcp_server.settings import (
 )
 
 POSIX = os.name == "posix"
+LOCAL_TOKEN = "a" * 43
 
 
 def valid_settings(**overrides):
     settings = {
         "port": 9876,
+        "local_token": LOCAL_TOKEN,
         "token": "unit-test-token",
         "auto_start": False,
         "allowed_ips": "127.0.0.1",
@@ -59,7 +63,7 @@ def test_missing_file_bootstraps_local_defaults(tmp_path):
     assert settings["remote_enabled"] is False
     assert settings["allowed_ips"] == DEFAULT_ALLOWED_IPS == ""
     assert settings["allowed_roots"] == [os.path.abspath(os.path.expanduser("~"))]
-    # Local-only mode needs no token.
+    assert len(settings["local_token"]) == 43
     assert settings["token"] == ""
 
     on_disk = json.loads(path.read_text(encoding="utf-8"))
@@ -70,7 +74,26 @@ def test_second_load_returns_same_generated_token(tmp_path):
     path = tmp_path / "settings.json"
     first = load_settings(str(path))
     second = load_settings(str(path))
-    assert first["token"] == second["token"]
+    other = load_settings(tmp_path / "other-profile" / "settings.json")
+    assert first["local_token"] == second["local_token"]
+    assert first["local_token"] != other["local_token"]
+
+
+@pytest.mark.parametrize("legacy_file", [False, True])
+def test_concurrent_loads_provision_one_credential(tmp_path, legacy_file):
+    path = tmp_path / "settings.json"
+    if legacy_file:
+        path.write_text("{}", encoding="utf-8")
+    barrier = threading.Barrier(4, timeout=5)
+
+    def load():
+        barrier.wait()
+        return load_settings(path)["local_token"]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(load) for _ in range(4)]
+        tokens = {future.result(timeout=5) for future in futures}
+    assert tokens == {json.loads(path.read_text(encoding="utf-8"))["local_token"]}
 
 
 def test_save_then_load_roundtrip(tmp_path):
@@ -86,6 +109,7 @@ def test_save_then_load_roundtrip(tmp_path):
     )
     loaded = load_settings(str(path))
     assert loaded["port"] == 12345
+    assert loaded["local_token"] == LOCAL_TOKEN
     assert loaded["token"] == "unit-test-token"
     assert loaded["auto_start"] is True
     assert loaded["allowed_ips"] == "127.0.0.1, 10.0.0.0/8"
@@ -95,16 +119,33 @@ def test_save_then_load_roundtrip(tmp_path):
     ]
 
 
-def test_missing_token_in_local_file_stays_empty(tmp_path):
+def test_legacy_local_file_gets_a_persistent_token(tmp_path):
     path = tmp_path / "settings.json"
-    path.write_text(json.dumps({"port": 9999}), encoding="utf-8")
+    path.write_text(json.dumps({"port": 9999, "auto_start_rpc": True}), encoding="utf-8")
 
     settings = load_settings(str(path))
 
     assert settings["port"] == 9999
     assert settings["remote_enabled"] is False
+    assert settings["auto_start"] is False
     assert settings["token"] == ""
-    assert json.loads(path.read_text(encoding="utf-8"))["token"] == ""
+    assert len(settings["local_token"]) == 43
+    assert json.loads(path.read_text(encoding="utf-8")) == settings
+
+
+def test_existing_network_token_is_preserved_separately(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(
+        json.dumps({"remote_enabled": True, "token": "custom-network-token"}),
+        encoding="utf-8",
+    )
+
+    settings = load_settings(path)
+
+    assert settings["remote_enabled"] is True
+    assert settings["token"] == "custom-network-token"
+    assert len(settings["local_token"]) == 43
+    assert load_settings(path) == settings
 
 
 def test_remote_without_token_is_generated_and_persisted(tmp_path):
@@ -143,6 +184,44 @@ def test_replacement_file_restores_user_only_permissions(tmp_path):
     save_settings(valid_settings(port=1), str(path))
     mode = stat.S_IMODE(os.stat(str(path)).st_mode)
     assert mode == 0o600
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX permission bits")
+def test_load_replaces_group_readable_settings_and_rotates_loopback_secret(tmp_path):
+    path = tmp_path / "settings.json"
+    save_settings(valid_settings(), path)
+    path.chmod(0o640)
+
+    loaded = load_settings(path)
+
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert loaded["local_token"] != LOCAL_TOKEN
+    assert len(loaded["local_token"]) == 43
+    assert loaded["token"] == "unit-test-token"
+    assert load_settings(path) == loaded
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX permission bits")
+def test_group_writable_settings_fail_closed(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text("{}", encoding="utf-8")
+    path.chmod(0o660)
+    with pytest.raises(SettingsError, match="writable only by its owner"):
+        load_settings(path)
+
+
+def test_failed_migration_exposes_no_ephemeral_credential(tmp_path, monkeypatch):
+    path = tmp_path / "settings.json"
+    path.write_text("{}", encoding="utf-8")
+
+    def fail_replace(_src, _dst):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(SettingsError, match="disk unavailable"):
+        load_settings(path)
+    assert path.read_text(encoding="utf-8") == "{}"
+    assert list(tmp_path.glob(".freecad_mcp_settings-*")) == []
 
 
 # --------------------------------------------------------------------------
@@ -189,10 +268,20 @@ def test_invalid_token_fails_closed(tmp_path, token):
 
 
 @pytest.mark.parametrize("token", ["", "   ", None])
-def test_blank_token_is_valid_in_local_mode(tmp_path, token):
+def test_blank_network_token_is_valid_in_local_mode(tmp_path, token):
     path = tmp_path / "settings.json"
     save_settings(valid_settings(token=token), str(path))
     assert load_settings(str(path))["token"] == ""
+
+
+@pytest.mark.parametrize("key", ["local_token", "token"])
+@pytest.mark.parametrize("value", [["sensitive-credential"], "sensitive-credential\ninvalid"])
+def test_invalid_credentials_do_not_appear_in_settings_errors(tmp_path, key, value):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(valid_settings(**{key: value})), encoding="utf-8")
+    with pytest.raises(SettingsError, match=key) as exc:
+        load_settings(path)
+    assert "sensitive-credential" not in str(exc.value)
 
 
 def test_token_with_surrounding_whitespace_is_stored_trimmed(tmp_path):

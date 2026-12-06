@@ -197,7 +197,7 @@ _LIVE_SETTINGS_KEYS = (
 
 #: Settings captured once at bind; a saved change needs a server restart,
 #: so the active settings keep the bind-time value until then.
-_RESTART_SETTINGS_KEYS = ("port", "remote_enabled", "allowed_ips", "token")
+_RESTART_SETTINGS_KEYS = ("port", "remote_enabled", "allowed_ips", "local_token", "token")
 
 
 def _tool_annotations(name: str) -> dict[str, bool]:
@@ -2577,18 +2577,19 @@ class Server:
                 raise RuntimeError(f"server is {self._state}, not stopped")
             self._state = "starting"
         try:
+            settings = self.settings
+            remote = bool(settings.get("remote_enabled", False))
+            token = self.connection_token()
+            if not token:
+                raise RuntimeError("MCP HTTP requires a bearer token")
             self._capture_static_capabilities()
             gui_dispatch.initialize()
-            remote = bool(self.settings.get("remote_enabled", False))
-            token = self.settings.get("token", "")
-            if remote and not token:
-                raise RuntimeError("remote_enabled requires a token")
             self._http = McpHTTPServer(
                 self.dispatch,
-                token=token if remote else None,
+                token=token,
                 host="0.0.0.0" if remote else "127.0.0.1",
-                port=self.settings["port"],
-                allowed_ips=self.settings.get("allowed_ips", ""),
+                port=settings["port"],
+                allowed_ips=settings.get("allowed_ips", ""),
                 remote_enabled=remote,
                 service_hook=self._service_actions,
             )
@@ -2703,6 +2704,12 @@ class Server:
                 "recovery_directory": str(self.settings.get("recovery_directory", "")),
             },
         }
+
+    def connection_token(self) -> str:
+        """Return the active credential for the native Connection Details dialog."""
+        settings = self.settings
+        key = "token" if settings.get("remote_enabled") else "local_token"
+        return settings.get(key, "")
 
     def _enabled_tool_names(self) -> frozenset[str]:
         """Return the tools currently exposed on the wire."""

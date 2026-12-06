@@ -425,31 +425,30 @@ def test_remote_mode_still_requires_bearer_token():
         assert server.dispatch_calls() == []
 
 
-def test_local_mode_without_token_accepts_request():
-    with running_server(echo_dispatch, token=None) as server:
-        status, _, _ = server.post(
-            valid_request(),
-            {**routing_headers(), "Authorization": None},
-        )
-        assert status == 200
-        assert len(server.dispatch_calls()) == 1
-        assert server.dispatch_calls()[0][1] == "local"
+@pytest.mark.parametrize("remote_enabled", [False, True])
+@pytest.mark.parametrize("token", [None, "", "   "])
+def test_construction_fails_closed_without_bearer_token(remote_enabled, token):
+    with pytest.raises(ValueError, match="non-empty bearer token"):
+        McpHTTPServer(echo_dispatch, token=token, port=0, remote_enabled=remote_enabled)
 
 
-def test_local_mode_without_token_still_rejects_browser_host():
-    with running_server(echo_dispatch, token=None) as server:
+@pytest.mark.parametrize(
+    "header", [{"Host": "foreign.example:1"}, {"Origin": "http://foreign.example"}]
+)
+def test_local_host_and_origin_checks_precede_authentication(header):
+    with running_server(echo_dispatch) as server:
         status, _, _ = server.post(
             valid_request(),
-            {**routing_headers(), "Host": "evil.example:1"},
+            {**routing_headers(), **header, "Authorization": None},
         )
         assert status == 403
         assert server.dispatch_calls() == []
 
 
-def test_local_mode_without_token_still_rejects_peer_outside_loopback():
+def test_local_mode_still_rejects_peer_outside_loopback():
     # Local mode consults loopback membership, not allowed_ips: even an
     # open remote-style list must not widen a loopback-bound server.
-    with running_server(echo_dispatch, token=None, allowed_ips="") as server:
+    with running_server(echo_dispatch, allowed_ips="") as server:
         assert server.server.peer_allowed("127.0.0.1") is True
         assert server.server.peer_allowed("192.168.1.5") is False
         assert server.server.peer_allowed("::1") is True
@@ -507,7 +506,7 @@ def test_accept_quality_zero_media_returns_406():
 
 def test_every_verb_is_authenticated_before_routing():
     with running_server(echo_dispatch) as server:
-        for method in ("OPTIONS", "HEAD", "PROPFIND"):
+        for method in ("GET", "DELETE", "OPTIONS", "HEAD", "PROPFIND"):
             status, headers, _ = server.post(
                 None,
                 {**routing_headers(), "Authorization": None},

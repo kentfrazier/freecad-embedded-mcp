@@ -1,7 +1,7 @@
 """Persistence of embedded MCP server settings.
 
-Schema (v2): ``port``, ``token``, ``auto_start``, ``remote_enabled``,
-``allowed_ips``, ``allowed_roots`` stored as JSON under FreeCAD's user app
+Schema (v2): includes ``local_token`` for loopback mode and ``token`` for
+network mode. Settings are stored as JSON under FreeCAD's user app
 data dir using the same filename as the legacy RPC server. FreeCAD is
 imported lazily inside :func:`default_settings_path` so this module stays
 GUI-independent until the default path is actually resolved; tests pass an
@@ -16,8 +16,10 @@ never interpreted as v2 auto-start consent. Secrets are written atomically
 
 import json
 import os
+import re
 import secrets
 import tempfile
+from contextlib import contextmanager
 
 from .ip_parse import validate_allowed_ips
 
@@ -27,9 +29,12 @@ DEFAULT_PORT = 9876
 DEFAULT_ALLOWED_IPS = ""
 
 LEGACY_KEYS = frozenset({"auto_start_rpc"})
+_LOCAL_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+_HTTP_TOKEN_RE = re.compile(r"[\t\x20-\x7e\x80-\xff]*")
 _SETTINGS_KEYS = frozenset(
     {
         "port",
+        "local_token",
         "token",
         "auto_start",
         "remote_enabled",
@@ -64,9 +69,9 @@ def _default_allowed_roots():
 def _normalize_settings(raw, *, generate_token):
     """Validate a raw settings mapping and return the normalized dict.
 
-    ``token`` is optional: local-only mode needs none. When
-    ``remote_enabled`` is set and the token is missing, a missing token is
-    generated (``generate_token=True``) or rejected (``False``).
+    The loopback token is always provisioned. The network token is required
+    when network access is enabled. Loading provisions missing credentials.
+    Saving requires the caller to provide them.
     """
     if not isinstance(raw, dict):
         raise SettingsError("Settings must be a JSON object.")
@@ -83,15 +88,13 @@ def _normalize_settings(raw, *, generate_token):
     if not isinstance(remote_enabled, bool):
         raise SettingsError(f"Invalid remote_enabled: {remote_enabled!r}")
 
-    token = raw.get("token")
-    if token is None:
-        token = ""
-    if not isinstance(token, str):
-        raise SettingsError(f"Invalid token: {token!r}")
-    # The HTTP layer strips the credentials before its constant-time
-    # compare, so a token stored with surrounding whitespace could never
-    # authenticate; store the exact form a client must send.
-    token = token.strip()
+    local_token = _read_token(raw, "local_token")
+    if not local_token and generate_token:
+        local_token = secrets.token_urlsafe(32)
+    if not _LOCAL_TOKEN_RE.fullmatch(local_token):
+        raise SettingsError("local_token must be a 43-character URL-safe token.")
+
+    token = _read_token(raw, "token")
     if remote_enabled and not token:
         if generate_token:
             token = secrets.token_urlsafe(32)
@@ -143,6 +146,7 @@ def _normalize_settings(raw, *, generate_token):
 
     return {
         "port": port,
+        "local_token": local_token,
         "token": token,
         "auto_start": auto_start,
         "remote_enabled": remote_enabled,
@@ -154,32 +158,75 @@ def _normalize_settings(raw, *, generate_token):
     }
 
 
+def _read_token(raw, key):
+    """Match the HTTP credential's normalized form without echoing invalid values."""
+    token = raw.get(key)
+    if token is None:
+        return ""
+    if not isinstance(token, str):
+        raise SettingsError(f"Invalid {key}: expected a string.")
+    token = token.strip()
+    if not _HTTP_TOKEN_RE.fullmatch(token):
+        raise SettingsError(f"Invalid {key}: expected a single HTTP header value.")
+    return token
+
+
+@contextmanager
+def _settings_lock(path):
+    """Serialize provisioning and writes across FreeCAD instances."""
+    directory = os.path.dirname(os.path.abspath(path))
+    try:
+        os.makedirs(directory, exist_ok=True)
+        fd = os.open(f"{os.fspath(path)}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if os.name == "nt":
+                from msvcrt import LK_LOCK, locking
+
+                locking(fd, LK_LOCK, 1)
+            else:
+                from fcntl import LOCK_EX, flock
+
+                flock(fd, LOCK_EX)
+            yield directory
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise SettingsError(f"Cannot access settings file {path!r}: {exc}") from exc
+
+
 def load_settings(path=None):
-    """Load settings from ``path`` (default: FreeCAD user app data dir).
-    A missing file is bootstrapped: defaults (local-only, no token) are
-    persisted atomically. When loaded settings enable remote access without
-    a token, one is generated and persisted. Unreadable or invalid content
-    raises :class:`SettingsError`. Legacy keys are dropped and defaults are
-    filled in; the rewritten file is persisted so restarts observe a stable
-    schema.
+    """Load, migrate and privately persist settings before returning them.
+
+    A fresh loopback token is generated for a missing or pre-authentication
+    file. Existing network settings and credentials are retained.
     """
     if path is None:
         path = default_settings_path()
-    try:
-        with open(path, encoding="utf-8") as handle:
-            raw = json.load(handle)
-    except FileNotFoundError:
-        settings = _normalize_settings({}, generate_token=True)
-        save_settings(settings, path)
-        return settings
-    except (OSError, ValueError) as exc:
-        raise SettingsError(f"Cannot read settings file {path!r}: {exc}") from exc
+    with _settings_lock(path) as directory:
+        shared = False
+        try:
+            with open(path, encoding="utf-8") as handle:
+                if os.name == "posix":
+                    info = os.fstat(handle.fileno())
+                    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                        raise SettingsError(
+                            "Settings file must be owned by the current user and "
+                            "writable only by its owner."
+                        )
+                    shared = bool(info.st_mode & 0o077)
+                raw = json.load(handle)
+        except FileNotFoundError:
+            raw = {}
+        except (ValueError, RecursionError):
+            raise SettingsError(f"Invalid JSON in settings file {path!r}.") from None
 
-    settings = _normalize_settings(raw, generate_token=True)
-    if raw != settings:
-        # Persist added defaults / dropped legacy keys for restart stability.
-        save_settings(settings, path)
-    return settings
+        settings = _normalize_settings(raw, generate_token=True)
+        if shared and raw.get("local_token"):
+            # Restricting access to the file cannot undo prior disclosure.
+            settings["local_token"] = secrets.token_urlsafe(32)
+        if raw != settings or shared:
+            _write_settings(settings, path, directory)
+        return settings
 
 
 def save_settings(settings, path=None):
@@ -187,11 +234,13 @@ def save_settings(settings, path=None):
     if path is None:
         path = default_settings_path()
     normalized = _normalize_settings(settings, generate_token=False)
+    with _settings_lock(path) as directory:
+        _write_settings(normalized, path, directory)
 
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    payload = json.dumps(normalized, indent=2)
 
+def _write_settings(settings, path, directory):
+    """Replace the settings file atomically while holding the settings lock."""
+    payload = json.dumps(settings, indent=2)
     fd, tmp_path = tempfile.mkstemp(prefix=".freecad_mcp_settings-", dir=directory)
     fd_open = True
     try:
