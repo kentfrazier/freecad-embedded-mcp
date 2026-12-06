@@ -1854,6 +1854,31 @@ def _stream_has_event(stream) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def test_native_object_and_save_callbacks_bump_document_generation(monkeypatch):
+    server = make_server()
+    observer = server_module._DocumentObserver(server)
+    doc = FakeDoc("Observed")
+    FC_STATE["documents"][doc.Name] = doc
+    obj = types.SimpleNamespace(Document=doc)
+    updates = []
+    monkeypatch.setattr(server._registry, "publish_resource_updated", updates.append)
+
+    for callback, args, publish in (
+        (observer.slotCreatedObject, (obj,), True),
+        (observer.slotBeforeChangeObject, (obj, "Length"), False),
+        (observer.slotChangedObject, (obj, "Length"), True),
+        (observer.slotRecomputedObject, (obj,), False),
+        (observer.slotDeletedObject, (obj,), True),
+        (observer.slotStartSaveDocument, (doc, "/scratch/Observed.FCStd"), False),
+        (observer.slotFinishSaveDocument, (doc, "/scratch/Observed.FCStd"), True),
+    ):
+        generation = server.document_generation(doc)
+        callback(*args)
+        assert server.document_generation(doc) == generation + 1
+        assert updates == (["freecad://documents"] if publish else [])
+        updates.clear()
+
+
 def test_resources_list_and_read_with_event_publication():
     import json as _json
 
@@ -2103,19 +2128,57 @@ def lifecycle(monkeypatch):
     return FakeHTTP
 
 
-def test_version_guard_fails_before_any_binding(monkeypatch):
-    FC_STATE["version"] = ["1", "1", "2", "dev"]
-    try:
-        with pytest.raises(RuntimeError) as exc:
-            server_module.start_server()
-        assert "1.1.3" in str(exc.value)
-        assert server_module.get_server() is None
-        assert FC_STATE["observers"] == []
-        FC_STATE["version"] = ["1", "2", "0"]
-        with pytest.raises(RuntimeError):
-            server_module.start_server()
-    finally:
-        FC_STATE["version"] = ["1", "1", "3", "dev"]
+@pytest.mark.parametrize(
+    "version",
+    [
+        ["1", "1", "3"],
+        ["1", "1", "4"],
+        ["26", "3", "0", "20261203 (Git shallow)"],
+        ["26", "3", "1"],
+    ],
+)
+def test_version_guard_starts_supported_releases(version, lifecycle, monkeypatch):
+    monkeypatch.setitem(FC_STATE, "version", version)
+
+    assert server_module.start_server()["running"] is True
+    assert len(lifecycle.instances) == 1
+
+
+@pytest.mark.parametrize(
+    ("version", "suffix", "diagnostic"),
+    [
+        (["1", "1", "2"], "", "found 1.1.2"),
+        (["1", "2", "0"], "", "found 1.2.0"),
+        (["26", "2", "0"], "", "found 26.2.0"),
+        (["26", "3", "-1"], "", "found 26.3.-1"),
+        (["26", "3", "0"], "RC3", "found 26.3.0RC3"),
+        (["26", "3", "0"], "dev", "found 26.3.0dev"),
+        (["26", "4", "0"], "", "found 26.4.0"),
+        (["27", "1", "0"], "dev", "found 27.1.0"),
+        (["26", "3"], "", "could not parse version"),
+        (["26", "3", "bad"], "", "could not parse version"),
+        ("113", "", "could not parse version"),
+    ],
+)
+def test_version_guard_fails_before_any_binding(
+    version, suffix, diagnostic, lifecycle, monkeypatch
+):
+    def unexpected_settings():
+        pytest.fail("unsupported FreeCAD version reached settings loading")
+
+    monkeypatch.setattr(server_module.FreeCAD, "Version", lambda: version)
+    monkeypatch.setattr(
+        server_module.FreeCAD, "ConfigGet", {"BuildVersionSuffix": suffix}.__getitem__
+    )
+    monkeypatch.setattr(server_module, "load_settings", unexpected_settings)
+
+    with pytest.raises(RuntimeError) as exc:
+        server_module.start_server()
+    assert "1.1.3+ within 1.1.x and stable 26.3.x" in str(exc.value)
+    assert diagnostic in str(exc.value)
+    assert server_module.get_server() is None
+    assert FC_STATE["observers"] == []
+    assert lifecycle.instances == []
 
 
 def test_bind_failure_unwinds_and_never_reports_running(lifecycle, monkeypatch):
@@ -2935,7 +2998,7 @@ def test_stop_retains_solve_observer_and_retries_failed_cleanup(lifecycle, monke
     doc = FakeDoc("Solve")
     FC_STATE["documents"]["Solve"] = doc
     before = server.document_generation(doc)
-    server._observer.slotChangedObject(doc, object())
+    server._observer.slotChangedObject(types.SimpleNamespace(Document=doc), "Length")
     assert server.document_generation(doc) == before + 1
 
     real_remove = server_module.FreeCAD.removeDocumentObserver

@@ -2,11 +2,11 @@
 
 ## Project Overview
 
-FreeCAD add-on that embeds a Model Context Protocol (MCP) server inside FreeCAD's GUI. MCP clients drive FreeCAD over streamable HTTP (JSON-RPC + SSE) at `POST http://127.0.0.1:9876/mcp`, protocol version `2026-07-28`; a legacy adapter (`legacy_protocol.py`) also accepts Streamable HTTP revisions `2025-03-26` (batches), `2025-06-18`, and `2025-11-25`. Security model: local-only mode (default) binds loopback and needs no token; `remote_enabled` rebinds `0.0.0.0` and makes a bearer token mandatory on every request (`allowed_ips` defaults to empty = any peer; a populated list restricts peers further). The add-on runs inside FreeCAD's bundled Python (3.11+) and requires FreeCAD 1.1.3 or later; startup fails closed outside `1.1.3 <= v < 1.2`. MIT licensed.
+FreeCAD add-on that embeds a Model Context Protocol (MCP) server inside FreeCAD's GUI. MCP clients drive FreeCAD over streamable HTTP (JSON-RPC + SSE) at `POST http://127.0.0.1:9876/mcp`, protocol version `2026-07-28`; a legacy adapter (`legacy_protocol.py`) also accepts Streamable HTTP revisions `2025-03-26` (batches), `2025-06-18`, and `2025-11-25`. Security model: local-only mode (default) binds loopback and needs no token; `remote_enabled` rebinds `0.0.0.0` and makes a bearer token mandatory on every request (`allowed_ips` defaults to empty = any peer; a populated list restricts peers further). The add-on runs inside FreeCAD's bundled Python (3.11+). Startup allows FreeCAD 1.1.3 and later 1.1.x releases, plus stable 26.3.x releases. MIT licensed.
 
 The server builds its tool surface from the registered definitions. `run_script` is registered but appears in `tools/list` only when the `allow_scripts` setting is enabled; a disabled call answers `METHOD_NOT_FOUND` before schema validation or dispatch.
 
-The repository also ships an installable agent skill (`skills/freecad-mcp/`) that teaches the tool contract, and a native-contract probe (`examples/native_contract_probe.py`) that records live FreeCAD behavior into `tests/native_contract.json`.
+The repository also ships an installable agent skill (`skills/freecad-mcp/`) that teaches the tool contract, and a native-contract probe (`examples/native_contract_probe.py`) that records live FreeCAD behavior.
 
 ## Architecture & Data Flow
 
@@ -38,7 +38,7 @@ The repository also ships an installable agent skill (`skills/freecad-mcp/`) tha
 - `addon/FreeCADMCP/` — the shipped add-on. `mcp_server/` holds the core server; `mcp_server/tools/` holds one module per tool domain, including `recovery.py` for verified FCStd checkpoints.
 - `tests/` — pytest suite mirroring the source; runs headless with stubs (no FreeCAD install needed).
 - `examples/cantilever_fem.py` — manual, stdlib-only MCP client demo (not a test).
-- `examples/native_contract_probe.py` — stdlib-only probe client that drives a live FreeCAD through the server and rewrites `tests/native_contract.json` (modes: default verification, `--dev` resume-past-crashes, `--sweep` constraint-forms merge).
+- `examples/native_contract_probe.py` — stdlib-only probe client that drives live FreeCAD through the server. Default mode verifies the native contract. `--dev` and `--sweep` use macOS crash recovery for development and constraint-form sweeps.
 - `skills/freecad-mcp/` — the agent skill (`SKILL.md` + 16 `references/` files); distributed from the repo via `npx skills add bradsjm/freecad-embedded-mcp`, not packaged with the add-on.
 - `.native-contract/` — generated probe journal and artifacts; gitignored, never commit.
 - `.github/workflows/test.yml` — CI gate.
@@ -59,11 +59,12 @@ uv run python -m compileall addon                        # CI syntax gate
 uv lock --check                                          # lockfile sync gate
 ```
 
-Live-server tools (need FreeCAD 1.1.3+ with the add-on running):
+Live-server tools (need a supported FreeCAD release with the add-on running):
 
 ```bash
 FREECAD_MCP_TOKEN=... python3 examples/cantilever_fem.py
-python3 examples/native_contract_probe.py [--dev] [--sweep]   # FREECAD_MCP_URL/FREECAD_MCP_TOKEN optional
+python3 examples/native_contract_probe.py                   # FreeCAD 1.1.x
+python3 examples/native_contract_probe.py --record tests/native_contract_26_3.json  # FreeCAD 26.3.x
 ```
 
 Manual run: symlink `addon/FreeCADMCP` into FreeCAD's `Mod/` directory (per-OS paths in README), start FreeCAD, select the "MCP Addon" workbench, then use the **Start MCP Server** toolbar action. The token is shown in **Connection Details…** or stored in `freecad_mcp_settings.json` under FreeCAD's user app-data directory.
@@ -107,7 +108,7 @@ Every completion MUST pass both ruff gates. Run `uv run ruff check .` and `uv ru
 - `mcp_server/input_aliases.py` — liberal-input normalization: closed alias tables (`build_table`) and the request walker (`normalize_arguments`) that tool normalizers run at dispatch, before schema validation, consent, and task storage (see `TOOL_DESIGN.md`).
 - `mcp_server/object_validation.py` — mutation gate and geometry reports. `mcp_server/tasks.py` — task store. `mcp_server/subscriptions.py` — connection-scoped bounded queues. `mcp_server/settings.py` — atomic, fail-closed settings (`port`, `token`, `auto_start`, `remote_enabled`, `allowed_ips`, `allowed_roots`, `recovery_enabled`, `recovery_directory`, `allow_scripts`). `mcp_server/ip_parse.py` — strict `allowed_ips` parsing.
 - `mcp_server/tools/` — `documents`, `import_model`, `objects`, `geometry`, `sketch`, `features`, `parameters`, `export`, `view`, `fem`, `script`, and `recovery`.
-- `pyproject.toml` — pytest config plus the ruff lint/format rules. `package.xml` — Addon Manager manifest (repo `bradsjm/freecad-embedded-mcp`, branch `embedded-mcp`, freecad 1.1.3–1.1.99). `README.md` — install, handshake, and tool docs. `skills/freecad-mcp/SKILL.md` — agent-skill entry point.
+- `pyproject.toml` — pytest config plus the ruff lint/format rules. `package.xml` — Addon Manager manifest (repo `bradsjm/freecad-embedded-mcp`, branch `embedded-mcp`, FreeCAD range 1.1.3–26.3.99). `README.md` — install, handshake, and tool docs. `skills/freecad-mcp/SKILL.md` — agent-skill entry point.
 
 ## Runtime/Tooling Preferences
 
@@ -123,6 +124,6 @@ Every completion MUST pass both ruff gates. Run `uv run ruff check .` and `uv ru
   - `tests/test_server.py` doubles as the shared harness, imported as `ts` by `test_commands.py`, `test_legacy_protocol.py`, and `test_mcp_integration.py`, because `mcp_server.server` binds one set of stub tool modules at first import; `test_mcp_integration.py` removes the fake tool package from `sys.modules` afterward.
 - Tests never import real FreeCAD. Stubbing tiers: pure modules imported directly with `FakeClock`; lazy-import tool modules exercised through `FakeCtx`/`FakeDoc` doubles; FreeCAD/Qt-importing modules loaded via `importlib` under unique names with `sys.modules` stubs (`load_*` context managers); `test_http_server.py` runs a real HTTP server on port 0 through `http.client`/raw sockets; `test_server.py` drives the real `Server.dispatch` over contract-shaped fake tool modules.
 - Zero-sleep discipline: use `FakeClock` and `threading.Event` barriers, never `time.sleep`. One sanctioned exception: the shared `wait_until` predicate poll in `test_server.py`, a bounded condition-variable wait for cross-thread completion that has no event surface.
-- Native contract: after FreeCAD version or native-behavior changes, run `examples/native_contract_probe.py` against a live FreeCAD to regenerate `tests/native_contract.json`; a crash in default mode is terminal evidence (journal + `.ips` copy under gitignored `.native-contract/`). `tests/test_native_contract.py` validates the committed record, its required probes, schema, and FreeCAD version headlessly with no skips.
+- Native contract: after FreeCAD version or native-behavior changes, run `examples/native_contract_probe.py` against live FreeCAD. Preserve `tests/native_contract.json` for 1.1.x and use `--record tests/native_contract_26_3.json` for 26.3.x. A crash in default mode is terminal evidence (journal and available `.ips` copy under gitignored `.native-contract/`). `tests/test_native_contract.py` validates the required probes, schema, and FreeCAD version for both records headlessly with no skips.
 - Real sockets appear only in `test_http_server.py` and `test_mcp_integration.py`, both on OS-assigned port 0. No external binaries are required (the CalculiX path is stubbed to `sys.executable`).
 - CI gates to keep green (`.github/workflows/test.yml`, single job, Python 3.11): `uv lock --check`; `uv run ruff check .`; `uv run ruff format --check .`; `uv run python -m compileall addon`; `uv run pytest -q`.

@@ -1,0 +1,1230 @@
+{
+  "captured": "2026-12-06T05:44:08.764+00:00",
+  "freecad": "26.3.0",
+  "probes": {
+    "attachment.properties": {
+      "outcome": "ok",
+      "types": {
+        "Part::Box": {
+          "outcome": "ok",
+          "properties": {
+            "AttachmentSupport": true,
+            "MapMode": true,
+            "Support": false
+          },
+          "route": "doc.addObject"
+        },
+        "PartDesign::Pad": {
+          "outcome": "ok",
+          "properties": {
+            "AttachmentSupport": false,
+            "MapMode": false,
+            "Support": false
+          },
+          "route": "body.newObject"
+        },
+        "PartDesign::Plane": {
+          "outcome": "ok",
+          "properties": {
+            "AttachmentSupport": true,
+            "MapMode": true,
+            "Support": false
+          },
+          "route": "body.newObject"
+        },
+        "Sketcher::SketchObject": {
+          "outcome": "ok",
+          "properties": {
+            "AttachmentSupport": true,
+            "MapMode": true,
+            "Support": false
+          },
+          "route": "body.newObject"
+        },
+        "outcome": "ok"
+      }
+    },
+    "constraint.attributes": {
+      "constraint": {
+        "Driving": {
+          "present": true,
+          "result": "True"
+        },
+        "IsActive": {
+          "present": true,
+          "result": "True"
+        },
+        "IsDriving": {
+          "present": false
+        },
+        "Name": {
+          "present": true,
+          "result": "''"
+        },
+        "Type": {
+          "present": true,
+          "result": "'Coincident'"
+        },
+        "Value": {
+          "present": true,
+          "result": "0.0"
+        }
+      },
+      "outcome": "ok"
+    },
+    "constraint.forms": {
+      "forms": {
+        "Angle:[0, 1, 0, 2]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Angle:[0, 1]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Block:[2]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Coincident:[0, 1, -1, 0]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Coincident:[0, 1, -1, 1]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Coincident:[0, 2, 1, 1]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Diameter:[2]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Distance:[0, 1, 1, 2]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Distance:[0, 1, 2]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Distance:[2, 0]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "DistanceX:[0, 1, 1, 2]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "DistanceX:[0, 1, 2]": {
+          "constructor": "TypeError: Invalid parameters: ('DistanceX', 0, 1, 2, 10.0 mm)\nConstraint constructor accepts:\n-- empty parameter list\n-- Constraint type and index\n",
+          "outcome": "rejected"
+        },
+        "DistanceY:[1, 1, 0, 2]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "DistanceY:[1, 1, 2]": {
+          "constructor": "TypeError: Invalid parameters: ('DistanceY', 1, 1, 2, 10.0 mm)\nConstraint constructor accepts:\n-- empty parameter list\n-- Constraint type and index\n",
+          "outcome": "rejected"
+        },
+        "Equal:[2, 3]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Horizontal:[0]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Parallel:[0, 1]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Perpendicular:[0, 1]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "PointOnObject:[4, 1, 0]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Radius:[2]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Symmetric:[0, 1, 1, 2, -1]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Symmetric:[0, 1, 1, 2, 0, 2]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Tangent:[0, 2, 1, 1]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Tangent:[0, 2]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Vertical:[1]": {
+          "addConstraint": "ok",
+          "constructor": "ok",
+          "index": 0,
+          "outcome": "accepted"
+        },
+        "Weight:[5, 1]": {
+          "constructor": "TypeError: Invalid parameters: ('Weight', 5, 1, 1.0)\nConstraint constructor accepts:\n-- empty parameter list\n-- Constraint type and index\n",
+          "outcome": "rejected"
+        }
+      },
+      "outcome": "ok"
+    },
+    "doc.lifecycle": {
+      "doc_isTouched_after_commit": true,
+      "doc_isTouched_after_recompute": false,
+      "doc_isTouched_present": true,
+      "outcome": "ok",
+      "reopened": {
+        "file_name": "lifecycle.FCStd",
+        "label": "lifecycle",
+        "name": "lifecycle",
+        "object_count": 195
+      },
+      "reopened_isTouched": false,
+      "saved_path_exists": true,
+      "undo_mode": "1",
+      "undo_mode_present": true
+    },
+    "feature.datum_point": {
+      "datumPoint": {
+        "attachmentOffsetBase": "Vector (0.0, 0.0, 0.0)",
+        "state": [
+          "Up-to-date"
+        ],
+        "tipAdvance": false
+      },
+      "outcome": "ok"
+    },
+    "feature.delete_reroute": {
+      "body": "ContractRerouteBody",
+      "bodyVolumeAfter": 3000.0,
+      "bodyVolumeBefore": 3000.0,
+      "body_solid_count": 1,
+      "body_valid": true,
+      "checks": {
+        "body_solid_count_1": true,
+        "body_valid": true,
+        "body_volume_unchanged": true,
+        "dependent_was_linked": true,
+        "link_cleared_or_repointed": true,
+        "one_reroute_named": true
+      },
+      "deleted": "ContractReroute2",
+      "dependentBaseFeatureBefore": {
+        "object": "ContractReroute2"
+      },
+      "dependentLinkedTo": "ContractReroute2",
+      "features": [
+        "ContractReroute1",
+        "ContractReroute2",
+        "ContractReroute3"
+      ],
+      "outcome": "ok",
+      "rerouted": [
+        {
+          "baseFeature": null,
+          "feature": "ContractReroute3"
+        }
+      ]
+    },
+    "feature.helix": {
+      "additive": {
+        "modeEnumerations": [
+          "pitch-height-angle",
+          "pitch-turns-angle",
+          "height-turns-angle",
+          "height-turns-growth"
+        ],
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "78.95687970690382"
+      },
+      "outcome": "ok",
+      "subtractive": {
+        "state": [
+          "Up-to-date"
+        ],
+        "valid": true,
+        "volume": "764.8226060899847"
+      }
+    },
+    "feature.multi_transform": {
+      "multiTransform": {
+        "state": [
+          "Up-to-date"
+        ],
+        "tipName": "MtPad",
+        "valid": true,
+        "volume": "19999.999999999996"
+      },
+      "outcome": "ok"
+    },
+    "feature.primitives": {
+      "box.additive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "1330.9999999999998"
+      },
+      "box.subtractive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "331.00000000000006"
+      },
+      "cone.additive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "167.55160819145564"
+      },
+      "cone.subtractive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "73.3038285837618"
+      },
+      "cylinder.additive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "3801.3271108436497"
+      },
+      "cylinder.subtractive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "659.7344572538573"
+      },
+      "ellipsoid.additive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "133.9826640573845"
+      },
+      "ellipsoid.subtractive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "77.45872765817543"
+      },
+      "outcome": "ok",
+      "prism.additive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "415.6921938165306"
+      },
+      "prism.subtractive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "181.86533479473212"
+      },
+      "sphere.additive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "904.7786842338604"
+      },
+      "sphere.subtractive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "381.17990863556156"
+      },
+      "torus.additive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "3158.2734083485943"
+      },
+      "torus.subtractive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "1381.74461615251"
+      },
+      "wedge.additive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "500.0"
+      },
+      "wedge.subtractive": {
+        "tipAdvance": true,
+        "valid": true,
+        "volume": "139.99999999999994"
+      }
+    },
+    "feature.scaled": {
+      "outcome": "ok",
+      "scaled": {
+        "state": [
+          "Up-to-date"
+        ],
+        "tipName": "ScaledPad",
+        "valid": true,
+        "volume": "7999.999999999998"
+      }
+    },
+    "feature.subshape_binder": {
+      "binder": {
+        "state": [
+          "Up-to-date"
+        ],
+        "tipAdvance": false,
+        "valid": true,
+        "volume": "0.0"
+      },
+      "outcome": "ok"
+    },
+    "feature.write_expectations": {
+      "checks": {
+        "cleanup": true,
+        "material_added_empty": true,
+        "material_removed_bounds": true,
+        "material_removed_volume": true,
+        "material_status_ok": true,
+        "reversed_four_cylinders": true,
+        "reversed_volume_in_range": true,
+        "setup_volume_12000": true,
+        "wrong_way_left_no_object": true,
+        "wrong_way_measured_12000": true,
+        "wrong_way_refused": true,
+        "wrong_way_rolled_back": true
+      },
+      "expectationResults": [
+        {
+          "object": "ContractExpBody",
+          "topologyCounts": [
+            {
+              "max": 4,
+              "measured": 4,
+              "min": 4,
+              "query": [
+                {
+                  "role": "face",
+                  "selector": "%CYLINDER"
+                }
+              ]
+            }
+          ],
+          "volume": {
+            "max": 10880,
+            "measured": 10869.026644707676,
+            "min": 10860
+          }
+        }
+      ],
+      "leftover": [],
+      "materialChanges": [
+        {
+          "added": {
+            "bounds": null,
+            "volume": 0.0
+          },
+          "object": "ContractExpBody",
+          "reason": null,
+          "removed": {
+            "bounds": [
+              7.0,
+              7.0,
+              0.0,
+              33.0,
+              23.0,
+              10.0
+            ],
+            "volume": 1130.9733552923253
+          },
+          "status": "ok"
+        }
+      ],
+      "outcome": "ok",
+      "refusal": {
+        "code": "VALIDATION_FAILED",
+        "measured": 12000.0,
+        "operationState": "rolled_back",
+        "reason": "expected_volume"
+      }
+    },
+    "fem.objects": {
+      "factories": [
+        "makeAnalysis",
+        "makeConstantVacuumPermittivity",
+        "makeConstraintBearing",
+        "makeConstraintBodyHeatSource",
+        "makeConstraintCentrif",
+        "makeConstraintContact",
+        "makeConstraintCurrentDensity",
+        "makeConstraintDisplacement",
+        "makeConstraintElectricChargeDensity",
+        "makeConstraintElectromagnetic",
+        "makeConstraintFixed",
+        "makeConstraintFlowVelocity",
+        "makeConstraintFluidBoundary",
+        "makeConstraintForce",
+        "makeConstraintGear",
+        "makeConstraintHeatflux",
+        "makeConstraintInitialFlowVelocity",
+        "makeConstraintInitialPressure",
+        "makeConstraintInitialTemperature",
+        "makeConstraintMagnetization",
+        "makeConstraintPlaneRotation",
+        "makeConstraintPressure",
+        "makeConstraintPulley",
+        "makeConstraintRigidBody",
+        "makeConstraintSectionPrint",
+        "makeConstraintSelfWeight",
+        "makeConstraintSpring",
+        "makeConstraintTemperature",
+        "makeConstraintTie",
+        "makeConstraintTransform",
+        "makeElementFluid1D",
+        "makeElementGeometry1D",
+        "makeElementGeometry2D",
+        "makeElementRotation1D",
+        "makeEquationDeformation",
+        "makeEquationElasticity",
+        "makeEquationElectricforce",
+        "makeEquationElectrostatic",
+        "makeEquationFlow",
+        "makeEquationFlux",
+        "makeEquationHeat",
+        "makeEquationMagnetodynamic",
+        "makeEquationMagnetodynamic2D",
+        "makeEquationStaticCurrent",
+        "makeMaterialFluid",
+        "makeMaterialMechanicalNonlinear",
+        "makeMaterialReinforced",
+        "makeMaterialSolid",
+        "makeMeshAdvanced",
+        "makeMeshBoundaryLayer",
+        "makeMeshDistance",
+        "makeMeshGmsh",
+        "makeMeshGroup",
+        "makeMeshManipulate",
+        "makeMeshNetgen",
+        "makeMeshNetgenLegacy",
+        "makeMeshRegion",
+        "makeMeshResult",
+        "makeMeshShape",
+        "makeMeshTransfiniteCurve",
+        "makeMeshTransfiniteSurface",
+        "makeMeshTransfiniteVolume",
+        "makePostFilterGlyph",
+        "makePostHistogram",
+        "makePostHistogramFieldData",
+        "makePostHistogramIndexOverFrames",
+        "makePostLineplot",
+        "makePostLineplotFieldData",
+        "makePostLineplotIndexOverFrames",
+        "makePostTable",
+        "makePostTableFieldData",
+        "makePostTableIndexOverFrames",
+        "makePostVtkFilterClipRegion",
+        "makePostVtkFilterClipScalar",
+        "makePostVtkFilterContours",
+        "makePostVtkFilterCutFunction",
+        "makePostVtkFilterWarp",
+        "makePostVtkResult",
+        "makeResultMechanical",
+        "makeSolverCalculiX",
+        "makeSolverCalculiXCcxTools",
+        "makeSolverElmer",
+        "makeSolverMystran",
+        "makeSolverZ88"
+      ],
+      "outcome": "ok"
+    },
+    "geometry.attributes": {
+      "elements": {
+        "0": {
+          "attributes": {
+            "Center": {
+              "present": false
+            },
+            "Circle": {
+              "present": false
+            },
+            "Construction": {
+              "present": false
+            },
+            "EndPoint": {
+              "present": true,
+              "result": "Vector (10.0, 0.0, 0.0)"
+            },
+            "FirstParameter": {
+              "present": true,
+              "result": "0.0"
+            },
+            "LastParameter": {
+              "present": true,
+              "result": "10.0"
+            },
+            "Radius": {
+              "present": false
+            },
+            "StartPoint": {
+              "present": true,
+              "result": "Vector (0.0, 0.0, 0.0)"
+            },
+            "x": {
+              "present": false
+            },
+            "y": {
+              "present": false
+            }
+          },
+          "native": "LineSegment"
+        },
+        "1": {
+          "attributes": {
+            "Center": {
+              "present": true,
+              "result": "Vector (0.0, 0.0, 0.0)"
+            },
+            "Circle": {
+              "present": false
+            },
+            "Construction": {
+              "present": false
+            },
+            "EndPoint": {
+              "present": false
+            },
+            "FirstParameter": {
+              "present": true,
+              "result": "0.0"
+            },
+            "LastParameter": {
+              "present": true,
+              "result": "6.283185307179586"
+            },
+            "Radius": {
+              "present": true,
+              "result": "5.0"
+            },
+            "StartPoint": {
+              "present": false
+            },
+            "x": {
+              "present": false
+            },
+            "y": {
+              "present": false
+            }
+          },
+          "native": "Circle"
+        },
+        "2": {
+          "attributes": {
+            "Center": {
+              "present": true,
+              "result": "Vector (0.0, 0.0, 0.0)"
+            },
+            "Circle": {
+              "present": true,
+              "result": "Circle (Radius : 5, Position : (0, 0, 0), Direction : (0, 0, 1))"
+            },
+            "Construction": {
+              "present": false
+            },
+            "EndPoint": {
+              "present": true,
+              "result": "Vector (2.701511529340699, 4.207354924039483, 0.0)"
+            },
+            "FirstParameter": {
+              "present": true,
+              "result": "0.0"
+            },
+            "LastParameter": {
+              "present": true,
+              "result": "1.0"
+            },
+            "Radius": {
+              "present": true,
+              "result": "5.0"
+            },
+            "StartPoint": {
+              "present": true,
+              "result": "Vector (5.0, 0.0, 0.0)"
+            },
+            "x": {
+              "present": false
+            },
+            "y": {
+              "present": false
+            }
+          },
+          "native": "ArcOfCircle"
+        },
+        "3": {
+          "attributes": {
+            "Center": {
+              "present": false
+            },
+            "Circle": {
+              "present": false
+            },
+            "Construction": {
+              "present": false
+            },
+            "EndPoint": {
+              "present": false
+            },
+            "FirstParameter": {
+              "present": false
+            },
+            "LastParameter": {
+              "present": false
+            },
+            "Radius": {
+              "present": false
+            },
+            "StartPoint": {
+              "present": false
+            },
+            "x": {
+              "present": false
+            },
+            "y": {
+              "present": false
+            }
+          },
+          "native": "Point"
+        }
+      },
+      "outcome": "ok"
+    },
+    "geometry.getConstruction": {
+      "elements_have_Construction": [
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "getConstruction": {
+        "callable": true,
+        "index0": "False",
+        "index1": "False",
+        "present": true
+      },
+      "outcome": "ok"
+    },
+    "gui.edit_session": {
+      "checks": {
+        "active_object_is_created_feature": true,
+        "document_listed": true,
+        "gui_active_object_matches": true,
+        "no_edit_session": true
+      },
+      "createdFeature": "ContractEditBox",
+      "document": "MCP_NativeContract_72",
+      "editObject": "ContractEditBox",
+      "guiActiveObject": "ContractEditBox",
+      "inEditName": null,
+      "outcome": "ok"
+    },
+    "gui.selection": {
+      "addSelection_doc_sub_xyz": "ok",
+      "addSelection_obj": "ok",
+      "getSelectionEx": {
+        "count": 1,
+        "first_has_shape": null,
+        "first_object": "'SelProbe'",
+        "first_subelements": [
+          "Face3"
+        ]
+      },
+      "outcome": "ok",
+      "saveImage": {
+        "arity": "path, width, height, style",
+        "file_exists": true
+      },
+      "sendMsgToActiveView": "None"
+    },
+    "hole.thread_enums": {
+      "enumerations": {
+        "DepthType": [
+          "Dimension",
+          "ThroughAll"
+        ],
+        "DrillPoint": [
+          "Flat",
+          "Angled"
+        ],
+        "HoleCutType": [
+          "None",
+          "Counterbore",
+          "Countersink",
+          "Counterdrill"
+        ],
+        "ThreadSize": [
+          "---"
+        ],
+        "ThreadType": [
+          "None",
+          "ISOMetricProfile",
+          "ISOMetricFineProfile",
+          "UNC",
+          "UNF",
+          "UNEF",
+          "NPT",
+          "BSP",
+          "BSW",
+          "BSF",
+          "ISOTyre"
+        ]
+      },
+      "firstSizeAssign": {
+        "ok": true,
+        "size": "M1x0.25"
+      },
+      "holeState": [
+        "Touched"
+      ],
+      "outcome": "ok",
+      "threadSizeAfter": [
+        "M1x0.25",
+        "M1.1x0.25",
+        "M1.2x0.25",
+        "M1.4x0.3",
+        "M1.6x0.35",
+        "M1.8x0.35",
+        "M2x0.4",
+        "M2.2x0.45",
+        "M2.5x0.45",
+        "M3x0.5",
+        "M3.5x0.6",
+        "M4x0.7",
+        "M4.5x0.75",
+        "M5x0.8",
+        "M6x1.0",
+        "M7x1.0",
+        "M8x1.25",
+        "M9x1.25",
+        "M10x1.5",
+        "M11x1.5",
+        "M12x1.75",
+        "M14x2.0",
+        "M16x2.0",
+        "M18x2.5",
+        "M20x2.5",
+        "M22x2.5",
+        "M24x3.0",
+        "M27x3.0",
+        "M30x3.5",
+        "M33x3.5",
+        "M36x4.0",
+        "M39x4.0",
+        "M42x4.5",
+        "M45x4.5",
+        "M48x5.0",
+        "M52x5.0",
+        "M56x5.5",
+        "M60x5.5",
+        "M64x6.0",
+        "M68x6.0"
+      ]
+    },
+    "measure.difference": {
+      "a": "ContractDiffBig",
+      "b": "ContractDiffSmall",
+      "bounds": [
+        0.0,
+        0.0,
+        0.0,
+        10.0,
+        10.0,
+        10.0
+      ],
+      "checks": {
+        "cleanup": true,
+        "forward_bounds_present": true,
+        "forward_solid_count_1": true,
+        "forward_volume_875": true,
+        "reverse_bounds_null": true,
+        "reverse_volume_0": true
+      },
+      "cleanup_failures": [],
+      "difference_volume": 874.9999999999999,
+      "outcome": "ok",
+      "reverse_bounds": null,
+      "reverse_difference_volume": 0.0,
+      "solid_count": 1
+    },
+    "mesh.pipeline": {
+      "addon_kwargs": {
+        "accepted": true,
+        "countFacets": 12
+      },
+      "defaults": {
+        "unavailable": "SMESH was built without NETGEN support"
+      },
+      "outcome": "ok",
+      "signature_error": "Wrong arguments",
+      "stl_readback": {
+        "boundBox": "BoundBox (0, 0, 0, 10, 10, 10)",
+        "countFacets": 12,
+        "isSolid": "True"
+      },
+      "threemf_readback": {
+        "countFacets": 12,
+        "isSolid": "True"
+      },
+      "write_3mf_format_kwarg": "ok",
+      "write_3mf_plain": "ok"
+    },
+    "object.property_status": {
+      "import_insert_signature": "function missing required argument 'name' (pos 1)",
+      "outcome": "ok",
+      "properties": {
+        "Height": {
+          "status": [],
+          "typeId": "'App::PropertyLength'"
+        },
+        "Length": {
+          "status": [],
+          "typeId": "'App::PropertyLength'"
+        },
+        "Missing": {
+          "status_error": "AttributeError: Property container has no property 'Missing'",
+          "typeId_error": "AttributeError: Property container has no property 'Missing'"
+        },
+        "PropertiesList": {
+          "present": true,
+          "result": [
+            "AttacherEngine",
+            "AttacherType",
+            "AttachmentOffset",
+            "AttachmentSupport",
+            "ExpressionEngine",
+            "Height",
+            "Label",
+            "Label2",
+            "Length",
+            "MapMode",
+            "MapPathParameter",
+            "MapReversed",
+            "Placement",
+            "Shape",
+            "ShapeMaterial",
+            "Visibility",
+            "Width",
+            "_ElementMapVersion"
+          ]
+        },
+        "Width": {
+          "status": [],
+          "typeId": "'App::PropertyLength'"
+        },
+        "supportedTypes": {
+          "present": true,
+          "result": "['App::DocumentObject', 'App::GeoFeature', 'App::FeatureTest', 'App::FeatureTestException', 'App::FeatureTestColumn', 'App::FeatureTestRow', 'App::FeatureTestAbsAddress', 'App::FeatureTestPlacement', 'App::FeatureTestAttribute', 'App::FeatureTestAsyncBlocker', 'App::FeaturePython', 'App::GeometryPython', 'App::DocumentObjectGroup', 'App::DocumentObjectGroupPython', 'App::DocumentObjectFileIncluded', 'Image::ImagePlane', 'App::InventorObject', 'App::VRMLObject', 'App::Annotation', 'App::AnnotationLabel', 'App::MaterialObject', 'App::MaterialObjectPython', 'App::TextDocument', 'App::Placement', 'App::PlacementPython', 'App::DatumElement', 'App::Plane', 'App::Line', 'App::Point', 'App::LocalCoordinateSystem', 'App::Part', 'App::Origin', 'App::Link', 'App::LinkPython', 'App::LinkElement', 'App::LinkElementPython', 'App::LinkGroup', 'App::LinkGroupPython', 'App::VarSet', 'Part::LinkArray', 'Part::LinkArrayCircular', 'Part::LinkArrayLinear', 'Part::LinkArrayPath', 'Part::LinkArrayPolar', 'Part::LinkArrayPoint', 'Part::Feature', 'Part::FeatureExt', 'Part::BodyBase', 'Part::FeaturePython', 'Part::FeatureGeometrySet', 'Part::CustomFeature', 'Part::CustomFeaturePython', 'Part::Primitive', 'Part::Box', 'Part::Spline', 'Part::Boolean', 'Part::Common', 'Part::MultiCommon', 'Part::Cut', 'Part::Fuse', 'Part::MultiFuse', 'Part::Section', 'Part::FilletBase', 'Part::Fillet', 'Part::Chamfer', 'Part::Compound', 'Part::Compound2', 'Part::Extrusion', 'Part::Scale', 'Part::Revolution', 'Part::ProjectOnSurface', 'Part::Mirroring', 'Part::ImportStep', 'Part::ImportIges', 'Part::ImportBrep', 'Part::CurveNet', 'Part::Polygon', 'Part::Circle', 'Part::Ellipse', 'Part::Vertex', 'Part::Line', 'Part::Ellipsoid', 'Part::Plane', 'Part::Sphere', 'Part::Cylinder', 'Part::Prism', 'Part::RegularPolygon', 'Part::Cone', 'Part::Torus', 'Part::Helix', 'Part::Spiral', 'Part::Wedge', 'Part::Part2DObject', 'Part::Part2DObjectPython', 'Part::Face', 'Part::RuledSurface', 'Part::Loft', 'Part::Sweep', 'Part::Offset', 'Part::Offset2D', 'Part::Thickness', 'Part::Refine', 'Part::Reverse', 'Part::Datum', 'Part::DatumPlane', 'Part::DatumLine', 'Part::DatumPoint', 'Part::LocalCoordinateSystem', 'App::MeasureDistance', 'Measure::MeasureBase', 'Measure::MeasurePython', 'Measure::MeasureAngle', 'Measure::MeasureCOM', 'Measure::MeasureDistance', 'Measure::MeasureDistanceDetached', 'Measure::MeasurePosition', 'Measure::MeasureLength', 'Measure::MeasureArea', 'Measure::MeasureDiameter', 'Measure::MeasureRadius', 'Measure::Result', 'Mesh::Feature', 'Mesh::FeatureCustom', 'Mesh::FeaturePython', 'Mesh::Import', 'Mesh::Export', 'Mesh::Transform', 'Mesh::TransformDemolding', 'Mesh::Curvature', 'Mesh::SegmentByMesh', 'Mesh::SetOperations', 'Mesh::FixDefects', 'Mesh::HarmonizeNormals', 'Mesh::FlipNormals', 'Mesh::FixNonManifolds', 'Mesh::FixDuplicatedFaces', 'Mesh::FixDuplicatedPoints', 'Mesh::FixDegenerations', 'Mesh::FixDeformations', 'Mesh::FixIndices', 'Mesh::FillHoles', 'Mesh::RemoveComponents', 'Mesh::Sphere', 'Mesh::Ellipsoid', 'Mesh::Cylinder', 'Mesh::Cone', 'Mesh::Torus', 'Mesh::Cube', 'Sketcher::SketchObjectSF', 'Sketcher::SketchObject', 'Sketcher::SketchObjectPython', 'PartDesign::Feature', 'PartDesign::FeaturePython', 'PartDesign::FeatureRefine', 'PartDesign::FeatureRefinePython', 'PartDesign::Solid', 'PartDesign::FeatureAddSub', 'PartDesign::FeatureAddSubPython', 'PartDesign::FeatureAdditivePython', 'PartDesign::FeatureSubtractivePython', 'PartDesign::DressUp', 'PartDesign::ProfileBased', 'PartDesign::Transformed', 'PartDesign::Mirrored', 'PartDesign::CircularPattern', 'PartDesign::LinearPattern', 'PartDesign::PathPattern', 'PartDesign::PointPattern', 'PartDesign::PolarPattern', 'PartDesign::Scaled', 'PartDesign::MultiTransform', 'PartDesign::Hole', 'PartDesign::Body', 'PartDesign::FeatureExtrude', 'PartDesign::Pad', 'PartDesign::Pocket', 'PartDesign::Fillet', 'PartDesign::Revolved', 'PartDesign::Revolution', 'PartDesign::Groove', 'PartDesign::Chamfer', 'PartDesign::Draft', 'PartDesign::Thickness', 'PartDesign::Defeaturing', 'PartDesign::Pipe', 'PartDesign::AdditivePipe', 'PartDesign::SubtractivePipe', 'PartDesign::Loft', 'PartDesign::AdditiveLoft', 'PartDesign::SubtractiveLoft', 'PartDesign::Helix', 'PartDesign::AdditiveHelix', 'PartDesign::SubtractiveHelix', 'PartDesign::ShapeBinder', 'PartDesign::SubShapeBinder', 'PartDesign::SubShapeBinderPython', 'PartDesign::Plane', 'PartDesign::Line', 'PartDesign::Point', 'PartDesign::CoordinateSystem', 'PartDesign::Boolean', 'PartDesign::FeaturePrimitive', 'PartDesign::Box', 'PartDesign::AdditiveBox', 'PartDesign::SubtractiveBox', 'PartDesign::Cylinder', 'PartDesign::AdditiveCylinder', 'PartDesign::SubtractiveCylinder', 'PartDesign::Sphere', 'PartDesign::AdditiveSphere', 'PartDesign::SubtractiveSphere', 'PartDesign::Cone', 'PartDesign::AdditiveCone', 'PartDesign::SubtractiveCone', 'PartDesign::Ellipsoid', 'PartDesign::AdditiveEllipsoid', 'PartDesign::SubtractiveEllipsoid', 'PartDesign::Torus', 'PartDesign::AdditiveTorus', 'PartDesign::SubtractiveTorus', 'PartDesign::Prism', 'PartDesign::AdditivePrism', 'PartDesign::SubtractivePrism', 'PartDesign::Wedge', 'PartDesign::AdditiveWedge', 'PartDesign::SubtractiveWedge', 'PartDesign::FeatureBase', 'Fem::DocumentObject', 'Fem::FeaturePython', 'Fem::FemAnalysis', 'Fem::FemAnalysisPython', 'Fem::Constraint', 'Fem::ConstraintPython', 'Fem::ConstraintBearing', 'Fem::ConstraintContact', 'Fem::ConstraintDisplacement', 'Fem::ConstraintFixed', 'Fem::ConstraintRigidBody', 'Fem::ConstraintFluidBoundary', 'Fem::ConstraintForce', 'Fem::ConstraintGear', 'Fem::ConstraintHeatflux', 'Fem::ConstraintInitialTemperature', 'Fem::ConstraintPlaneRotation', 'Fem::ConstraintPressure', 'Fem::ConstraintPulley', 'Fem::ConstraintTemperature', 'Fem::ConstraintTransform', 'Fem::ConstraintSpring', 'Fem::FemMeshObject', 'Fem::FemMeshObjectPython', 'Fem::FemMeshShapeBaseObject', 'Fem::FemMeshShapeBaseObjectPython', 'Fem::FemMeshShapeObject', 'Fem::FemMeshShapeNetgenObject', 'Fem::FemResultObject', 'Fem::FemResultObjectPython', 'Fem::FemSetObject', 'Fem::FemSetElementNodesObject', 'Fem::FemSetElementsObject', 'Fem::FemSetFacesObject', 'Fem::FemSetGeometryObject', 'Fem::FemSetNodesObject', 'Fem::FemSolverObject', 'Fem::FemSolverObjectPython', 'Fem::FemPostObject', 'Fem::FemPostPipeline', 'Fem::FemPostFilter', 'Fem::FemPostBranchFilter', 'Fem::FemPostCalculatorFilter', 'Fem::FemPostClipFilter', 'Fem::FemPostContoursFilter', 'Fem::FemPostCutFilter', 'Fem::FemPostDataAlongLineFilter', 'Fem::FemPostDataAtPointFilter', 'Fem::FemPostScalarClipFilter', 'Fem::FemPostWarpVectorFilter', 'Fem::FemPostFunction', 'Fem::FemPostFunctionProvider', 'Fem::FemPostBoxFunction', 'Fem::FemPostCylinderFunction', 'Fem::FemPostPlaneFunction', 'Fem::FemPostSphereFunction', 'Fem::PostFilterPython']"
+        }
+      }
+    },
+    "part.read": {
+      "outcome": "ok",
+      "part_write": "AttributeError: module 'Part' has no attribute 'write'",
+      "readback": {
+        "boundBox": "BoundBox (0, 0, 0, 10, 10, 10)",
+        "isValid": "True",
+        "solidCount": 1,
+        "type": "Shape",
+        "volume": "999.9999999999998"
+      },
+      "shape_exportStep": "ok"
+    },
+    "qt.signals": {
+      "outcome": "ok",
+      "qt_thread_is_app_thread": true,
+      "stage": "collected",
+      "timer_fired": true,
+      "timer_thread_is_app_thread": true
+    },
+    "server.version": {
+      "full": [
+        "26",
+        "3",
+        "0",
+        "49480 (Git)",
+        "Unknown",
+        "2026/12/03 15:07:02",
+        "makepkg",
+        "bdfd04f951df2520c80ef7229a83e37b1d89d4a2"
+      ],
+      "outcome": "ok",
+      "version": "26.3.0"
+    },
+    "setDatum.quantity": {
+      "constraint_index": 0,
+      "edit": "ok",
+      "outcome": "ok",
+      "value_after": "12.0"
+    },
+    "setDatum.string": {
+      "constraint_index": 0,
+      "edit": "TypeError: Wrong arguments",
+      "outcome": "rejected",
+      "value_after": "10.0"
+    },
+    "shape.check": {
+      "bowtie_face": {
+        "check": {
+          "lines": [
+            "Self-intersecting wire",
+            "Unorientable shape"
+          ],
+          "raised": "ValueError"
+        },
+        "isValid": false
+      },
+      "checks": {
+        "invalid_raises_value_error": true,
+        "valid_returns_none": true
+      },
+      "outcome": "ok",
+      "valid_box": {
+        "check": {
+          "returned": "None"
+        },
+        "isValid": true
+      }
+    },
+    "shape.null_attributes": {
+      "Area": {
+        "present": true,
+        "raised": "RuntimeError: shape is invalid"
+      },
+      "BoundBox": {
+        "present": true,
+        "result": "BoundBox (1.79769e+308, 1.79769e+308, 1.79769e+308, -1.79769e+308, -1.79769e+308, -1.79769e+308)"
+      },
+      "ShapeType": {
+        "present": true,
+        "raised": "FreeCADError: cannot determine type of null shape"
+      },
+      "Solids": {
+        "present": true,
+        "result": "0"
+      },
+      "Volume": {
+        "present": true,
+        "raised": "RuntimeError: shape is invalid"
+      },
+      "check": {
+        "present": true,
+        "result": "None"
+      },
+      "getTolerance": {
+        "present": true,
+        "raised": "TypeError: function takes at least 1 argument (0 given)"
+      },
+      "isNull": {
+        "present": true,
+        "result": "True"
+      },
+      "isValid": {
+        "present": true,
+        "raised": "OCCError: 19Standard_NullObject BRepCheck_Analyzer::Init() - NULL shape"
+      },
+      "outcome": "ok",
+      "shape_access": "ok"
+    },
+    "solver.attributes": {
+      "attributes": {
+        "DoF": {
+          "present": true,
+          "value": "4"
+        },
+        "FullyConstrained": {
+          "present": true,
+          "value": "False"
+        },
+        "getSolverDoF": {
+          "callable": false,
+          "present": false
+        },
+        "getSolverMessages": {
+          "callable": false,
+          "present": false
+        }
+      },
+      "outcome": "ok",
+      "solve": "0",
+      "solve_error": null
+    },
+    "view.camera": {
+      "orientations": {
+        "Back": {
+          "direction": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "up": [
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "Bottom": {
+          "direction": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "up": [
+            0.0,
+            -1.0,
+            0.0
+          ]
+        },
+        "Dimetric": {
+          "direction": [
+            -0.333333,
+            0.881917,
+            -0.333333
+          ],
+          "up": [
+            -0.117851,
+            0.311805,
+            0.942809
+          ]
+        },
+        "Front": {
+          "direction": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "up": [
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "Isometric": {
+          "direction": [
+            -0.57735,
+            0.57735,
+            -0.57735
+          ],
+          "up": [
+            -0.408248,
+            0.408249,
+            0.816497
+          ]
+        },
+        "Left": {
+          "direction": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "up": [
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "Right": {
+          "direction": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "up": [
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "Top": {
+          "direction": [
+            0.0,
+            0.0,
+            -1.0
+          ],
+          "up": [
+            0.0,
+            1.0,
+            0.0
+          ]
+        },
+        "Trimetric": {
+          "direction": [
+            -0.409575,
+            0.709407,
+            -0.573577
+          ],
+          "up": [
+            -0.286788,
+            0.496732,
+            0.819152
+          ]
+        }
+      },
+      "outcome": "ok",
+      "roundtrip": true
+    },
+    "view.clipping": {
+      "after_disable": false,
+      "after_enable": true,
+      "before": false,
+      "outcome": "ok",
+      "transparency": [
+        0,
+        75,
+        0
+      ]
+    }
+  },
+  "schema": 1
+}

@@ -343,19 +343,26 @@ def _deadline_for(name: str, arguments: Mapping[str, Any]) -> float:
 
 
 def _check_freecad_version() -> None:
-    """Startup version guard: FreeCAD 1.1.3 <= version < 1.2 required."""
+    """Allow FreeCAD 1.1.3 and later 1.1 patches, or stable 26.3 patches."""
 
+    requirement = "MCP server supports FreeCAD 1.1.3+ within 1.1.x and stable 26.3.x"
     raw = FreeCAD.Version()
+    if not isinstance(raw, (list, tuple)):
+        raise RuntimeError(f"{requirement}; could not parse version {raw!r}")
     try:
-        major, minor, patch = (int(raw[0]), int(raw[1]), int(raw[2]))
-    except (IndexError, TypeError, ValueError):
-        raise RuntimeError(
-            f"MCP server requires FreeCAD 1.1.3+ but could not parse version {raw!r}"
-        ) from None
-    if (major, minor, patch) < (1, 1, 3):
-        raise RuntimeError(f"MCP server requires FreeCAD 1.1.3+; found {major}.{minor}.{patch}")
-    if (major, minor) >= (1, 2):
-        raise RuntimeError(f"MCP server supports FreeCAD < 1.2; found {major}.{minor}.{patch}")
+        major, minor, patch = (int(part) for part in raw[:3])
+    except (TypeError, ValueError):
+        raise RuntimeError(f"{requirement}; could not parse version {raw!r}") from None
+    if (major, minor) == (1, 1) and patch >= 3:
+        return
+    found = f"{major}.{minor}.{patch}"
+    if (major, minor) == (26, 3) and patch >= 0:
+        # Version()[3] is a build revision. The suffix is a separate config field.
+        suffix = FreeCAD.ConfigGet("BuildVersionSuffix")
+        if suffix == "":
+            return
+        found = f"{found}{suffix}"
+    raise RuntimeError(f"{requirement}; found {found}")
 
 
 class _DocumentObserver:
@@ -401,31 +408,38 @@ class _DocumentObserver:
         """Bump the generation after a document recompute without publishing."""
         self._server._on_document_event(doc, bump=True, publish=False)
 
-    def slotCreatedObject(self, doc, obj) -> None:
-        """Bump the document's generation and publish a resource update."""
-        self._server._on_document_event(doc, bump=True, publish=True)
+    def _on_object_event(self, obj, *, publish: bool) -> None:
+        try:
+            doc = obj.Document
+        except Exception:
+            return  # a dying object may no longer answer
+        self._server._on_document_event(doc, bump=True, publish=publish)
 
-    def slotDeletedObject(self, doc, obj) -> None:
+    def slotCreatedObject(self, obj) -> None:
         """Bump the document's generation and publish a resource update."""
-        self._server._on_document_event(doc, bump=True, publish=True)
+        self._on_object_event(obj, publish=True)
 
-    def slotBeforeChangeObject(self, doc, obj) -> None:
+    def slotDeletedObject(self, obj) -> None:
+        """Bump the document's generation and publish a resource update."""
+        self._on_object_event(obj, publish=True)
+
+    def slotBeforeChangeObject(self, obj, _property_name) -> None:
         """Bump the generation before an object change without publishing."""
-        self._server._on_document_event(doc, bump=True, publish=False)
+        self._on_object_event(obj, publish=False)
 
-    def slotChangedObject(self, doc, obj) -> None:
+    def slotChangedObject(self, obj, _property_name) -> None:
         """Bump the document's generation and publish a resource update."""
-        self._server._on_document_event(doc, bump=True, publish=True)
+        self._on_object_event(obj, publish=True)
 
-    def slotRecomputedObject(self, doc, obj) -> None:
+    def slotRecomputedObject(self, obj) -> None:
         """Bump the generation after an object recompute without publishing."""
-        self._server._on_document_event(doc, bump=True, publish=False)
+        self._on_object_event(obj, publish=False)
 
-    def slotStartSaveDocument(self, doc) -> None:
+    def slotStartSaveDocument(self, doc, _filename) -> None:
         """Bump the generation when a document save starts without publishing."""
         self._server._on_document_event(doc, bump=True, publish=False)
 
-    def slotFinishSaveDocument(self, doc) -> None:
+    def slotFinishSaveDocument(self, doc, _filename) -> None:
         """Bump the generation and publish a resource update after a save."""
         self._server._on_document_event(doc, bump=True, publish=True)
 
@@ -3399,7 +3413,7 @@ def get_server() -> Server | None:
 def start_server() -> dict:
     """Start the embedded MCP server. GUI thread only.
 
-    Version guard (1.1.3 <= v < 1.2) runs before any binding or observer
+    The FreeCAD version guard runs before any binding or observer
     registration; invalid settings fail closed. A duplicate start of an
     already-running server returns its existing state. A start refused
     while a previous server's GUI work is still active raises an actionable

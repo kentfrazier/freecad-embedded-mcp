@@ -20,6 +20,7 @@ Modes
                 abort is recorded as an observation and recovered through
                 a restart. Merges only probes["constraint.forms"] into
                 tests/native_contract.json.
+    --record    Read and write a different contract record.
 
 Crash handling
     A transport failure is only a crash candidate. The failure is
@@ -953,12 +954,18 @@ except TypeError as exc:
     result["signature_error"] = str(exc)
 except Exception as exc:
     result["signature_error"] = type(exc).__name__ + ": " + str(exc)
-mesh = MeshPart.meshFromShape(Shape=box)
-result["defaults"] = {
-    "countFacets": int(mesh.CountFacets),
-    "isSolid": _solid(mesh),
-    "boundBox": repr(mesh.BoundBox),
-}
+try:
+    mesh = MeshPart.meshFromShape(Shape=box)
+except RuntimeError as exc:
+    if "SMESH was built without NETGEN support" not in str(exc):
+        raise
+    result["defaults"] = {"unavailable": str(exc)}
+else:
+    result["defaults"] = {
+        "countFacets": int(mesh.CountFacets),
+        "isSolid": _solid(mesh),
+        "boundBox": repr(mesh.BoundBox),
+    }
 tuned = MeshPart.meshFromShape(
     Shape=box, LinearDeflection=0.03, AngularDeflection=0.12, Relative=False
 )
@@ -1494,7 +1501,7 @@ result["reopened"] = {
     "name": reopened.Name,
     "label": reopened.Label,
     "object_count": len(reopened.Objects),
-    "file_name": str(reopened.FileName),
+    "file_name": os.path.relpath(reopened.FileName, "@TMP@"),
 }
 if hasattr(reopened, "isTouched"):
     try:
@@ -2028,7 +2035,7 @@ def write_expectations_payload(runner: Runner) -> dict:
     }
 
 
-def run_constraint_forms_default(runner: Runner) -> tuple[dict, bool, dict]:
+def run_constraint_forms_default(runner: Runner, record_path: str) -> tuple[dict, bool, dict]:
     """One verification step over the documented candidates."""
     program = DEFAULT_FORMS_PROGRAM.replace(
         "@CANDIDATES@",
@@ -2043,7 +2050,7 @@ def run_constraint_forms_default(runner: Runner) -> tuple[dict, bool, dict]:
     forms: dict = {}
     if isinstance(payload.get("forms"), dict):
         forms = dict(payload["forms"])
-    stale = load_record().get("probes", {}).get("constraint.forms") or {}
+    stale = load_record(record_path).get("probes", {}).get("constraint.forms") or {}
     stale_forms = stale.get("forms") if isinstance(stale, dict) else None
     if isinstance(stale_forms, dict):
         for key, entry in stale_forms.items():
@@ -2208,7 +2215,7 @@ def run_constraint_forms_sweep(runner: Runner, payloads: dict) -> None:
         payloads["constraint.forms"] = {"outcome": "ok", "forms": dict(matrix)}
 
 
-def run_probe_sequence(runner: Runner, payloads: dict, sweep: bool) -> None:
+def run_probe_sequence(runner: Runner, payloads: dict, sweep: bool, record_path: str) -> None:
     """Execute every probe into ``payloads`` keyed by probe name."""
     runner.ensure_document()
 
@@ -2316,7 +2323,7 @@ def run_probe_sequence(runner: Runner, payloads: dict, sweep: bool) -> None:
         run_constraint_forms_sweep(runner, payloads)
         payloads["doc.lifecycle"] = runner.script_step("doc.lifecycle", PROGRAM_DOC_LIFECYCLE)[0]
     else:
-        payloads["constraint.forms"], _, _ = run_constraint_forms_default(runner)
+        payloads["constraint.forms"], _, _ = run_constraint_forms_default(runner, record_path)
         payloads["doc.lifecycle"] = runner.script_step("doc.lifecycle", PROGRAM_DOC_LIFECYCLE)[0]
 
 
@@ -2325,16 +2332,16 @@ def run_probe_sequence(runner: Runner, payloads: dict, sweep: bool) -> None:
 # ---------------------------------------------------------------------------
 
 
-def load_record() -> dict:
+def load_record(record_path: str) -> dict:
     try:
-        with open(RECORD_PATH, encoding="utf-8") as fh:
+        with open(record_path, encoding="utf-8") as fh:
             return json.load(fh)
     except (OSError, ValueError):
         return {}
 
 
-def write_record(record: dict) -> None:
-    with open(RECORD_PATH, "w", encoding="utf-8") as fh:
+def write_record(record: dict, record_path: str) -> None:
+    with open(record_path, "w", encoding="utf-8") as fh:
         json.dump(record, fh, sort_keys=True, indent=2)
         fh.write("\n")
 
@@ -2348,8 +2355,8 @@ def build_default_record(payloads: dict, version: str) -> dict:
     }
 
 
-def build_sweep_record(payloads: dict, version: str) -> dict:
-    existing = load_record()
+def build_sweep_record(payloads: dict, version: str, record_path: str) -> dict:
+    existing = load_record(record_path)
     if not existing:
         existing = {"schema": 1, "freecad": version, "captured": now_iso(), "probes": {}}
     probes = dict(existing.get("probes") or {})
@@ -2375,21 +2382,21 @@ def print_summary(steps: list[tuple[str, str, bool]]) -> None:
         print(f"{name:<52} {outcome:<18} {'YES' if crashed else 'no'}")
 
 
-def finish(runner: Runner, payloads: dict, sweep: bool) -> int:
+def finish(runner: Runner, payloads: dict, sweep: bool, record_path: str) -> int:
     version = "?"
     raw_version = payloads.get("server.version", {}).get("version")
     if isinstance(raw_version, str):
         version = raw_version
     if sweep:
-        write_record(build_sweep_record(payloads, version))
+        write_record(build_sweep_record(payloads, version, record_path), record_path)
     else:
         crashed = any(flag for _, _, flag in runner.steps)
         if crashed:
             print("a step crashed; the record was not rewritten")
         else:
-            write_record(build_default_record(payloads, version))
+            write_record(build_default_record(payloads, version), record_path)
     print_summary(runner.steps)
-    print(f"record:  {RECORD_PATH}")
+    print(f"record:  {record_path}")
     return 0
 
 
@@ -2401,6 +2408,7 @@ def main() -> int:
     parser.add_argument(
         "--sweep", action="store_true", help="imply --dev and add the invalid D1 constructions"
     )
+    parser.add_argument("--record", default=RECORD_PATH, help="path to the contract JSON")
     args = parser.parse_args()
     sweep = args.sweep
     dev = args.dev or sweep
@@ -2415,10 +2423,10 @@ def main() -> int:
     runner = Runner(client, journal, dev, token)
     payloads: dict = {}
     print(f"journal: {JOURNAL_PATH}")
-    print(f"record:  {RECORD_PATH}")
+    print(f"record:  {args.record}")
     try:
         try:
-            run_probe_sequence(runner, payloads, sweep)
+            run_probe_sequence(runner, payloads, sweep, args.record)
         except VerificationCrash as exc:
             print()
             print(f"VERIFICATION RUN STOPPED: FreeCAD crashed at step {exc.step!r}.")
@@ -2431,11 +2439,11 @@ def main() -> int:
             print(f"FATAL: {exc}")
             if sweep and "constraint.forms" in payloads:
                 version = str(payloads.get("server.version", {}).get("version") or "?")
-                write_record(build_sweep_record(payloads, version))
+                write_record(build_sweep_record(payloads, version, args.record), args.record)
                 print("partial constraint.forms matrix was merged into the record")
             print_summary(runner.steps)
             return 3
-        return finish(runner, payloads, sweep)
+        return finish(runner, payloads, sweep, args.record)
     finally:
         runner.close_document()
         journal.close()

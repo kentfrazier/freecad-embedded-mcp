@@ -10,8 +10,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-_PATH = Path(__file__).resolve().parent / "native_contract.json"
-CONTRACT: dict = json.loads(_PATH.read_text(encoding="utf-8"))
+_DIR = Path(__file__).resolve().parent
+CONTRACT: dict = json.loads((_DIR / "native_contract.json").read_text(encoding="utf-8"))
+CONTRACT_26_3: dict = json.loads((_DIR / "native_contract_26_3.json").read_text(encoding="utf-8"))
 
 #: Every probe name the verification run must capture (Phase 3 list).
 REQUIRED: tuple[str, ...] = (

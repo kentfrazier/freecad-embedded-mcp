@@ -11,8 +11,9 @@
   <url type="repository" branch="embedded-mcp">https://github.com/bradsjm/freecad-embedded-mcp</url>
   <url type="readme">https://github.com/bradsjm/freecad-embedded-mcp/blob/embedded-mcp/README.md</url>
   <icon>addon/FreeCADMCP/Resources/icons/mcp-workbench.svg</icon>
+  <!-- Addon Manager accepts one range. The server checks the two supported release families. -->
   <freecadmin>1.1.3</freecadmin>
-  <freecadmax>1.1.99</freecadmax>
+  <freecadmax>26.3.99</freecadmax>
   <pythonmin>3.11</pythonmin>
   <tag>mcp</tag>
   <tag>automation</tag>
@@ -29,7 +30,7 @@
       <icon>Resources/icons/mcp-workbench.svg</icon>
       <version>2.0.1</version>
       <freecadmin>1.1.3</freecadmin>
-      <freecadmax>1.1.99</freecadmax>
+      <freecadmax>26.3.99</freecadmax>
     </workbench>
   </content>
 </package>

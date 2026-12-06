@@ -12,7 +12,7 @@ consent elicitation round trip (used here only to close the example's own
 document at the end).
 
 Prerequisites:
-- FreeCAD 1.1.3+ running with the FreeCADMCP add-on installed.
+- FreeCAD 1.1.3 or a later 1.1.x release, or stable FreeCAD 26.3.x, with the add-on installed.
 - "Start MCP Server" clicked (or Auto-Start Server enabled).
 
 Configuration:

@@ -44,7 +44,7 @@ This rewrite **embeds the MCP server in FreeCAD's own process**, so clients conn
 
 ## Install the add-on
 
-Install through FreeCAD's Add-on Manager (recommended), or copy the add-on folder into FreeCAD's `Mod` directory. The add-on runs inside FreeCAD's bundled Python (3.11 or newer); it does not use a separate Python environment.
+Install through FreeCAD's Add-on Manager (recommended), or copy the add-on folder into FreeCAD's `Mod` directory. The server supports FreeCAD 1.1.3 and later 1.1.x releases, plus stable FreeCAD 26.3.x releases. It runs inside FreeCAD's bundled Python 3.11 or newer.
 
 ### Install with the Add-on Manager
 
@@ -76,6 +76,7 @@ FreeCAD user add-on directories:
 | Ubuntu snap | `~/snap/freecad/common/Mod/` |
 | Debian | `~/.local/share/FreeCAD/Mod` |
 | Arch / CachyOS (FreeCAD 1.1 from `extra/freecad`) | `~/.local/share/FreeCAD/v1-1/Mod/` |
+| Arch / CachyOS (FreeCAD 26.3 from `extra/freecad`) | `~/.local/share/FreeCAD/v26-3/Mod/` |
 | Flatpak | `~/.var/app/org.freecad.FreeCAD/data/FreeCAD/v1-1/Mod/` |
 
 Packaging and preferences can alter these paths. To confirm the directory on your installation, open FreeCAD's Python console and run:
@@ -102,7 +103,7 @@ mkdir -p ~/Library/Application\ Support/FreeCAD/v1-1/Mod/
 ln -s "$(pwd)/addon/FreeCADMCP" ~/Library/Application\ Support/FreeCAD/v1-1/Mod/FreeCADMCP
 ```
 
-Restart FreeCAD after installing. The server supports `1.1.3 <= version < 1.2` and bundled Python 3.11 or newer.
+Restart FreeCAD after installing. The Add-on Manager represents compatibility as a single range, so the server checks the supported release families at startup.
 
 Select **MCP Addon** from the workbench list to see the add-on UI.
 
@@ -432,7 +433,7 @@ The CI workflow runs the lock check, Ruff lint, Ruff format check, add-on compil
 
 [`examples/cantilever_fem.py`](examples/cantilever_fem.py) is a dependency-free client example for this handshake and a full FEM run.
 
-[`examples/native_contract_probe.py`](examples/native_contract_probe.py) requires a live FreeCAD server and rewrites `tests/native_contract.json`. Run it without flags for the default verification, with `--dev` to resume after recorded crashes, or with `--sweep` to merge the full constraint-form sweep.
+[`examples/native_contract_probe.py`](examples/native_contract_probe.py) verifies native behavior against a live FreeCAD server. It writes `tests/native_contract.json` by default for FreeCAD 1.1.x. To refresh the FreeCAD 26.3.x record, run `python3 examples/native_contract_probe.py --record tests/native_contract_26_3.json` against that release family. The `--dev` and `--sweep` modes use macOS crash recovery. `--dev` resumes after recorded crashes, and `--sweep` also records deliberately invalid constraint forms.
 
 ### What was carried over
 
