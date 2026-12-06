@@ -867,6 +867,143 @@ def test_read_only_property_is_rejected_before_transaction() -> None:
     assert doc.calls == []
 
 
+def _file_property_object(property_type: str, *, in_view: bool) -> tuple[FakeObj, FakeObj, dict]:
+    """Return an object, its file property holder, and the corresponding property map."""
+    if in_view:
+        obj = box("Target")
+        holder = FakeObj("View", properties=("Asset",), prop_types={"Asset": property_type})
+        obj.ViewObject = holder
+        return obj, holder, {"ViewObject": {"Asset": "sample.dat"}}
+    obj = box("Target", properties=("Length", "Asset"), prop_types={"Asset": property_type})
+    return obj, obj, {"Asset": "sample.dat"}
+
+
+@pytest.mark.parametrize("in_view", [False, True], ids=["document", "view"])
+@pytest.mark.parametrize(
+    "property_type",
+    [
+        "App::PropertyFile",
+        "App::PropertyFileIncluded",
+        "App::PropertyPath",
+        "App::PropertyDir",
+        "Gui::PropertyFile",
+    ],
+)
+def test_edit_object_refuses_file_backed_properties(property_type: str, in_view: bool) -> None:
+    obj, holder, properties = _file_property_object(property_type, in_view=in_view)
+    doc = FakeDoc(objects=[obj])
+
+    with pytest.raises(ToolError) as exc_info:
+        objects_mod.edit_object(
+            FakeCtx(doc),
+            {
+                "document": doc.Name,
+                "object": obj.Name,
+                "properties": {"Length": 5, **properties},
+            },
+        )
+
+    error = expect_tool_error(exc_info, VALIDATION_FAILED)
+    assert error.details == {
+        "reason": "file_backed_property",
+        "object": obj.Name,
+        "property": "ViewObject.Asset" if in_view else "Asset",
+        "propertyType": property_type,
+    }
+    assert doc.calls == []
+    assert obj.history == holder.history == []
+    assert obj.Length == 0
+
+
+@pytest.mark.parametrize(
+    ("type_id", "property_name", "property_type"),
+    [
+        ("App::InventorObject", "FileName", "App::PropertyString"),
+        ("App::InventorObject", "Buffer", "App::PropertyString"),
+        ("App::VRMLObject", "Urls", "App::PropertyStringList"),
+        ("App::VRMLObject", "Resources", "App::PropertyStringList"),
+        ("Mesh::Export", "FileName", "App::PropertyString"),
+        ("Part::CurveNet", "FileName", "App::PropertyString"),
+        ("Part::ImportBrep", "FileName", "App::PropertyString"),
+        ("Part::ImportIges", "FileName", "App::PropertyString"),
+        ("Part::ImportStep", "FileName", "App::PropertyString"),
+    ],
+)
+def test_edit_object_refuses_native_file_io_properties(
+    type_id: str, property_name: str, property_type: str
+) -> None:
+    obj = FakeObj(
+        "Target",
+        TypeId=type_id,
+        properties=(property_name,),
+        prop_types={property_name: property_type},
+    )
+    doc = FakeDoc(objects=[obj])
+    value = ["sample.dat"] if property_type == "App::PropertyStringList" else "sample.dat"
+
+    with pytest.raises(ToolError) as exc_info:
+        objects_mod.edit_object(
+            FakeCtx(doc),
+            {"document": doc.Name, "object": obj.Name, "properties": {property_name: value}},
+        )
+
+    error = expect_tool_error(exc_info, VALIDATION_FAILED)
+    assert error.details["reason"] == "file_backed_property"
+    assert error.details["property"] == property_name
+    assert error.details["propertyType"] == property_type
+    assert doc.calls == []
+    assert obj.history == []
+
+
+def test_edit_object_refuses_view_properties_without_native_type_metadata() -> None:
+    obj, holder, properties = _file_property_object("App::PropertyFileIncluded", in_view=True)
+    holder.getTypeIdOfProperty = None
+    doc = FakeDoc(objects=[obj])
+
+    with pytest.raises(ToolError) as exc_info:
+        objects_mod.edit_object(
+            FakeCtx(doc), {"document": doc.Name, "object": obj.Name, "properties": properties}
+        )
+
+    error = expect_tool_error(exc_info, VALIDATION_FAILED)
+    assert error.details["reason"] == "property_type_unavailable"
+    assert error.details["property"] == "ViewObject.Asset"
+    assert doc.calls == []
+    assert holder.history == []
+
+
+def test_edit_object_preserves_geometry_view_and_ordinary_string_properties() -> None:
+    obj = box(properties=("Length", "FileName"), prop_types={"FileName": "App::PropertyString"})
+    view = FakeObj(
+        "View",
+        properties=("Visibility", "ShapeColor"),
+        prop_types={"Visibility": "App::PropertyBool", "ShapeColor": "App::PropertyColor"},
+    )
+    obj.ViewObject = view
+    doc = FakeDoc(objects=[obj])
+
+    result = objects_mod.edit_object(
+        FakeCtx(doc),
+        {
+            "document": doc.Name,
+            "object": obj.Name,
+            "properties": {
+                "Length": 5,
+                "FileName": "sample.dat",
+                "ViewObject": {"Visibility": True},
+                "ShapeColor": [0.0, 0.5, 1.0],
+            },
+        },
+    )
+
+    validate_schema(result, _output_schema("edit_object"))
+    assert obj.Length == 5.0
+    assert obj.FileName == "sample.dat"
+    assert view.Visibility is True
+    assert view.ShapeColor == (0.0, 0.5, 1.0, 1.0)
+    assert [call[0] for call in doc.calls] == ["open", "commit"]
+
+
 def test_missing_reference_makes_no_mutation() -> None:
     doc = FakeDoc(objects=[box()])
     obj = doc.getObject("Box")
@@ -2929,6 +3066,29 @@ def test_edit_objects_rejects_duplicate_object_names_before_transaction() -> Non
     assert doc.calls == []
 
 
+def test_edit_objects_refuses_file_backed_property_before_any_edit() -> None:
+    first = box("First")
+    target, holder, properties = _file_property_object("App::PropertyFileIncluded", in_view=True)
+    doc = FakeDoc(objects=[first, target])
+
+    with pytest.raises(ToolError) as exc_info:
+        objects_mod.edit_objects(
+            FakeCtx(doc),
+            {
+                "document": doc.Name,
+                "edits": [
+                    {"object": first.Name, "properties": {"Length": 5}},
+                    {"object": target.Name, "properties": properties},
+                ],
+            },
+        )
+
+    error = expect_tool_error(exc_info, VALIDATION_FAILED)
+    assert error.details["reason"] == "file_backed_property"
+    assert doc.calls == []
+    assert first.history == holder.history == []
+
+
 def test_edit_objects_rejects_unknown_expectation_names() -> None:
     doc, ctx, _first, _second = _batch_doc()
 
@@ -3105,6 +3265,44 @@ def test_create_objects_invalid_second_entry_rolls_back_the_batch() -> None:
     assert ("abort", None) in doc.calls
     assert ("commit", None) not in doc.calls
     assert doc.Objects == []
+
+
+@pytest.mark.parametrize("tool", ["create_object", "create_objects"])
+@pytest.mark.parametrize("in_view", [False, True], ids=["document", "view"])
+def test_create_tools_refuse_file_backed_properties(
+    tool: str, in_view: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, holder, properties = _file_property_object("App::PropertyFileIncluded", in_view=in_view)
+    doc = _BoxDoc()
+    add_box = doc.addObject
+
+    def add_object(type_id: str, name: str) -> FakeObj:
+        if name != target.Name:
+            return add_box(type_id, name)
+        target.Document = doc
+        doc.Objects.append(target)
+        doc._by_name[name] = target
+        return target
+
+    monkeypatch.setattr(doc, "addObject", add_object)
+    entry = {"type": "Part::Box", "name": target.Name, "properties": properties}
+    if tool == "create_objects":
+        args = {
+            "document": doc.Name,
+            "entries": [{"type": "Part::Box", "name": "First", "properties": {"Length": 5}}, entry],
+        }
+    else:
+        args = {"document": doc.Name, **entry}
+
+    with pytest.raises(ToolError) as exc_info:
+        objects_mod.HANDLERS[tool](FakeCtx(doc), args)
+
+    error = expect_tool_error(exc_info, VALIDATION_FAILED)
+    assert error.details["reason"] == "file_backed_property"
+    assert error.details["operationState"] == "rolled_back"
+    assert holder.history == []
+    assert doc.Objects == []
+    assert [call[0] for call in doc.calls] == ["open", "abort"]
 
 
 def test_create_objects_mapped_type_refusal_takes_effect_before_any_entry() -> None:
