@@ -5,8 +5,8 @@ every default themselves, return actual sanitized FreeCAD names, and mutate
 only inside the shared ``object_validation.mutation`` transaction gate.
 Property values use canonical links (``{"object": <Name>, "subelement":
 <token>}`` resolved through ``geometry.resolve_reference``) and native
-property-type prevalidation; unknown or read-only properties are rejected
-before anything is assigned.
+property-type prevalidation. Unknown, read-only and file-backed properties
+are rejected before their setters run.
 """
 
 from __future__ import annotations
@@ -198,13 +198,24 @@ _FLOAT_TYPES = {
     "App::PropertyPercent",
 }
 _BOOL_TYPES = {"App::PropertyBool"}
-_STRING_TYPES = {
-    "App::PropertyString",
-    "App::PropertyFile",
-    "App::PropertyFileIncluded",
-    "App::PropertyPath",
-    "App::PropertyDir",
-    "App::PropertyUUID",
+_STRING_TYPES = {"App::PropertyString", "App::PropertyUUID"}
+_FILE_PROPERTY_TYPES = {"PropertyFile", "PropertyFileIncluded", "PropertyPath", "PropertyDir"}
+# Native string properties used for file I/O by FreeCAD 1.1:
+# Part import features and Mesh::Export in execute(), Inventor in
+# ViewProviderInventorObject::updateData(), and VRML in SaveDocFile().
+_NATIVE_FILE_PROPERTIES = {
+    "FileName": (
+        "App::InventorObject",
+        "Mesh::Export",
+        "Part::CurveNet",
+        "Part::ImportBrep",
+        "Part::ImportIges",
+        "Part::ImportStep",
+    ),
+    # The Inventor scene parser can load external files referenced by the buffer.
+    "Buffer": ("App::InventorObject",),
+    "Urls": ("App::VRMLObject",),
+    "Resources": ("App::VRMLObject",),
 }
 
 # ---------------------------------------------------------------------------
@@ -1058,7 +1069,8 @@ TOOL_DEFINITIONS = [
             "Create an object of a supported type in a document. Generic "
             "Part/App types use doc.addObject; FEM types use an explicit "
             "factory mapping (modern analysis/solver/material plus "
-            "constraints and elements). Optional expected_bounds (six "
+            "constraints and elements). File-backed properties are refused. "
+            "Optional expected_bounds (six "
             "document-space mm coordinates in xmin, ymin, zmin, xmax, ymax, "
             "zmax order plus bounds_tolerance) gate the "
             "commit; expected_volume (inclusive mm3 range) and "
@@ -1083,8 +1095,8 @@ TOOL_DEFINITIONS = [
             "(expected_solids, expected_bounds, bounds_tolerance, "
             "expected_volume, expected_topology_counts) keyed by "
             "the requested name and enforced against the actual sanitized "
-            "object before commit. Every type and property is prevalidated "
-            "before the transaction opens. A requested name that collides "
+            "object before commit. File-backed properties are refused before "
+            "assignment. A requested name that collides "
             "with an existing object or an earlier entry dedupes natively "
             "(Box001) and nameMapping reports the actual name. A failing "
             "expectation or recompute rolls back the whole batch; the result "
@@ -1107,7 +1119,8 @@ TOOL_DEFINITIONS = [
             "prevalidated (existence, read-only, native type, canonical "
             "links) before the transaction opens, so a later invalid "
             "property leaves earlier ones unchanged. Preserves vector, "
-            "placement, color, ViewObject and link conversions; "
+            "placement, color, ViewObject and link conversions. "
+            "File-backed properties are refused. "
             "Spreadsheet::Sheet cell contents use properties.cells with "
             "address or alias keys and persist through the native sheet API; "
             "a cellContentsPersisted flag is returned after recompute readback. "
@@ -1142,7 +1155,8 @@ TOOL_DEFINITIONS = [
             "expected_generation refuses the whole batch when the document "
             "changed since inspection. Duplicate object "
             "names are rejected and every property is prevalidated before "
-            "the transaction opens. A failing expectation or recompute "
+            "the transaction opens. File-backed properties are refused. "
+            "A failing expectation or recompute "
             "rolls back the whole batch; the result reports actual "
             "identities, per-object change summaries and applied names."
             'response_detail: "compact" omits before-state geometry '
@@ -2043,13 +2057,13 @@ def _convert_value(
     doc: Any,
     obj: Any,
     prop: str,
+    ptype: str,
     value: Any,
     prepared: _PreparedQueries | None = None,
     owner: str = "",
 ) -> Any:
     """Convert one JSON value to the property's native FreeCAD value."""
 
-    ptype = str(obj.getTypeIdOfProperty(prop))
     if ptype in _PLACEMENT_TYPES:
         return _placement_value(value, prop)
     if ptype in _VECTOR_TYPES:
@@ -2319,13 +2333,52 @@ def _view_value(prop: str, value: Any) -> Any:
     )
 
 
+def _check_file_property(obj: Any, holder: Any, prop: str) -> str:
+    """Require native type metadata and refuse properties that drive file I/O."""
+    field = prop if holder is obj else f"ViewObject.{prop}"
+    name = str(getattr(obj, "Name", "<unknown>"))
+    try:
+        ptype = holder.getTypeIdOfProperty(prop)
+    except Exception:
+        ptype = None
+    if not isinstance(ptype, str) or not ptype:
+        raise ToolError(
+            VALIDATION_FAILED,
+            f"cannot verify the native type of property '{field}' on object '{name}'",
+            {"reason": "property_type_unavailable", "object": name, "property": field},
+        )
+
+    # Path::PropertyPath holds a CAM toolpath. App::PropertyPath is a filesystem path.
+    namespace, _, kind = ptype.rpartition("::")
+    file_type = namespace in ("App", "Gui") and kind in _FILE_PROPERTY_TYPES
+    native_types = _NATIVE_FILE_PROPERTIES.get(prop, ()) if holder is obj else ()
+    if file_type or (
+        native_types
+        and (
+            obj.TypeId in native_types or any(obj.isDerivedFrom(native) for native in native_types)
+        )
+    ):
+        raise ToolError(
+            VALIDATION_FAILED,
+            f"file-backed property '{field}' on object '{name}' cannot be assigned by this tool",
+            {
+                "reason": "file_backed_property",
+                "object": name,
+                "property": field,
+                "propertyType": ptype,
+            },
+        )
+    return ptype
+
+
 def _check_view_property(obj: Any, view: Any, prop: str) -> None:
-    """Refuse unknown or read-only ViewObject properties before assignment."""
+    """Check that a ViewObject property is writable through the tool."""
     if not _property_exists(view, prop):
         raise ToolError(
             VALIDATION_FAILED,
             f"ViewObject of '{getattr(obj, 'Name', '<unknown>')}' has no property '{prop}'",
         )
+    _check_file_property(obj, view, prop)
     if _is_read_only(view, prop):
         raise ToolError(
             VALIDATION_FAILED,
@@ -2333,8 +2386,8 @@ def _check_view_property(obj: Any, view: Any, prop: str) -> None:
         )
 
 
-def _check_document_property(obj: Any, prop: str) -> None:
-    """Refuse read-only, unknown, or cell-addressed document property writes."""
+def _check_document_property(obj: Any, prop: str) -> str:
+    """Check that a document property is writable and return its native type."""
     name = str(getattr(obj, "Name", "<unknown>"))
     if _is_spreadsheet(obj):
         try:
@@ -2358,8 +2411,10 @@ def _check_document_property(obj: Any, prop: str) -> None:
                 "nextTool": "inspect_objects",
             },
         )
+    ptype = _check_file_property(obj, obj, prop)
     if _is_read_only(obj, prop):
         raise ToolError(VALIDATION_FAILED, f"property '{prop}' of object '{name}' is read-only")
+    return ptype
 
 
 def _assign_converted(
@@ -2373,11 +2428,11 @@ def _assign_converted(
 ) -> None:
     """Convert and assign one document property (live path for create)."""
 
-    _check_document_property(obj, prop)
+    ptype = _check_document_property(obj, prop)
     setattr(
         obj,
         prop,
-        _convert_value(ctx, doc, obj, prop, value, prepared=queries, owner=owner),
+        _convert_value(ctx, doc, obj, prop, ptype, value, prepared=queries, owner=owner),
     )
 
 
@@ -2444,12 +2499,14 @@ def _prepare_properties(
             _check_view_property(obj, view, "ShapeColor")
             prepared.append(("view", "ShapeColor", _color_value(value, "ShapeColor")))
         else:
-            _check_document_property(obj, prop)
+            ptype = _check_document_property(obj, prop)
             prepared.append(
                 (
                     "doc",
                     prop,
-                    _convert_value(ctx, doc, obj, prop, value, prepared=queries, owner=owner),
+                    _convert_value(
+                        ctx, doc, obj, prop, ptype, value, prepared=queries, owner=owner
+                    ),
                 )
             )
     return prepared
