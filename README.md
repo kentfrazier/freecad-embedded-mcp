@@ -146,7 +146,7 @@ Settings live in `freecad_mcp_settings.json` inside FreeCAD's user application d
 - `recovery_directory`
 - `allow_scripts`
 
-When `remote_enabled` is true and no token exists, the server generates and persists one before it starts. **Security warning:** The bearer token grants full local code-execution authority. The `run_script` tool executes arbitrary Python with the FreeCAD user's privileges and is deliberately not restricted by `allowed_roots`.
+When `remote_enabled` is true and no token exists, the server generates and persists one before it starts. Each `run_script` call requires approval in FreeCAD. Approved code executes with the FreeCAD user's privileges and can access files outside `allowed_roots`.
 
 `allowed_roots` defaults to the user's home directory. It contains document paths, export destinations, and FEM working directories; it is not a sandbox for `run_script`.
 
@@ -307,7 +307,7 @@ surface. `run_script` is hidden unless the `allow_scripts` setting is enabled.
 | `export` | Write STL, STEP, 3MF, or a native FCStd copy, verifying every file by reading it back. |
 | `capture_view` | Capture exactly one labeled PNG per inspection intent: `overview` (default) is a labeled 4x2 sheet of the seven named orientations plus a legend, `detail` is one enlarged view of a focus target, `interior` is mid-plane sections plus an x-ray panel, and `fit` is two objects uncut plus a section through their mating axis. The caller's selection, active document, camera, clipping plane, and focus transparency are restored. The PNG is published once in the image content block; structuredContent carries metadata only. |
 | `run_fem` | Run a FEM analysis through the modern `Fem::SolverCalculiX` pipeline and return the loaded VTK result summary (`.vtm` and `.vtu` blocks, point/cell counts, and finite result ranges). |
-| `run_script` (opt-in) | Execute arbitrary FreeCAD Python code in a persistent per-session namespace. This is the escape hatch for workflows that structured tools do not cover, such as meshing or the parts library. |
+| `run_script` (opt-in) | Execute approved FreeCAD Python code in a persistent per-session namespace. Review the submitted source under **Show Details** before choosing **Allow Once** in FreeCAD. |
 
 `inspect_user_context` reports selection rows in native order (not click chronology) with explicit targets — whole-object targets or signed face/edge references — that the shared target positions of `measure`, `inspect_topology`, `capture_view`, and the edit tools accept directly; an observation that cannot become a safe target keeps a diagnostic reason and its readable facts instead of a guessed target. `include_image: true` adds one unchanged PNG of the current active 3D viewport, published once in the image content block while `structuredContent` keeps `mimeType`, `width`, and `height` metadata. A failed native read becomes an entry in `unavailable` (`activeDocument`, `activeObject`, `editObject`, `workbench`, `activeView`, `camera`, `viewport`, `selection`, `image`) while verified facts stay usable; the result describes state at call time, not at message time.
 

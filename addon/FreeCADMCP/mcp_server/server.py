@@ -149,6 +149,9 @@ from mcp_server.tools.script import (
 from mcp_server.tools.script import (
     TOOL_DEFINITIONS as _SCRIPT_DEFS,
 )
+from mcp_server.tools.script import (
+    preflight as _script_preflight,
+)
 from mcp_server.tools.sketch import (
     HANDLERS as _SKETCH_HANDLERS,
 )
@@ -310,15 +313,16 @@ def _stuck_tool_error(outcome: gui_dispatch.Outcome) -> ToolError:
 def _target_identity(target: Mapping[str, Any] | None) -> dict | None:
     """Consent-identity of a preflight target.
 
-    ``requires_consent`` and ``message`` are advisory server state, not
-    identity: they are excluded so a consent granted for a target stays
-    valid when only the advisory fields flip between challenge and retry.
+    Exclude the presentation fields so only changes to the target itself
+    invalidate a pending approval.
     """
 
     if target is None:
         return None
     return {
-        key: value for key, value in target.items() if key not in ("requires_consent", "message")
+        key: value
+        for key, value in target.items()
+        if key not in ("requires_consent", "message", "details_text")
     }
 
 
@@ -730,7 +734,7 @@ class Server:
             (_EXPORT_DEFS, _EXPORT_HANDLERS, _export_preflight),
             (_VIEW_DEFS, _VIEW_HANDLERS, None),
             (_FEM_DEFS, _FEM_HANDLERS, None),
-            (_SCRIPT_DEFS, _SCRIPT_HANDLERS, None),
+            (_SCRIPT_DEFS, _SCRIPT_HANDLERS, _script_preflight),
             (_SKETCH_DEFS, _SKETCH_HANDLERS, None),
             (_FEATURES_DEFS, _FEATURES_HANDLERS, None),
             (_IMPORT_DEFS, _IMPORT_HANDLERS, _import_preflight),
@@ -1639,6 +1643,7 @@ class Server:
             message,
             cancel_event=ctx.cancel_event,
             timeout_s=min(_APPROVAL_TIMEOUT_S, ctx.deadline_mono - self._clock()),
+            details_text=current.get("details_text"),
         )
         if approved is not True:
             raise ToolError(CONSENT_DENIED, "FreeCAD approval declined", {"reason": "declined"})

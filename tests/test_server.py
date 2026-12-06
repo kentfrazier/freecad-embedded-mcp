@@ -331,6 +331,7 @@ def _install_tool_modules() -> None:
     sys.modules["mcp_server.tools.fem"].bounded_reason = _stub_bounded_reason
     sys.modules["mcp_server.tools.fem"].bounded_exception_reason = _stub_bounded_exception_reason
     _module("script", _OTHER_TOOLS["script"], None)
+    sys.modules["mcp_server.tools.script"].preflight = None
 
 
 _install_tool_modules()
