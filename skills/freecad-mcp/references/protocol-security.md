@@ -71,6 +71,8 @@ The operator selects **Allow Once** in FreeCAD. The local prompt expires after 3
 
 The operator can use **Manage Project Folders…** in the workbench to approve or revoke directory trees and choose a working folder. `inspect_documents` returns `projectRoot`, `projectFolders`, and the scoped document inventory. Grants cover opening and importing files, reloading clean documents, and overwrites in approved trees. Discarding unsaved changes and executing Python still need individual approval. Stopping the server clears all grants.
 
+If the user asks for a folder grant, call `request_project_folder` with the absolute folder path and a short reason for the operator. Local approval in FreeCAD creates the grant. Use the returned `projectRoot` and `projectFolders` before proceeding. A path covered by an existing grant returns `alreadyApproved: true` without a prompt.
+
 ## Tasks and cancellation
 
 The server can detach `measure`, `export`, `run_fem`, and `run_script` when the client declares Tasks support.

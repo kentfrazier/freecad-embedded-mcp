@@ -33,6 +33,7 @@ setting is enabled. Document tools return the actual sanitized
 |---|---|---|
 | `discover_capabilities` | Versions, workbenches, supported types, exporter and FEM availability, GUI dispatch health | optional `refresh` (default `false`; `true` re-captures through the GUI path) and `detail` (`compact` default or `full`); GUI-independent without `refresh`. Use `tools/list` for exact tool schemas. |
 | `inspect_documents` | Open-document inventory with generation, dirty/active flags, and transaction state | none |
+| `request_project_folder` | Ask for session approval of a folder and its subfolders when the user asks for project-level access | absolute `path`, short `reason` |
 | `new_document` | Create an empty document and return its generation | `name` |
 | `open_document` | Open an `.FCStd` after approval in FreeCAD. Returns `alreadyOpen: true` when that file is already live, plus its generation | `path` |
 | `import_model` | Import STEP or STL behind file consent | `document`, `path`, `format`; optional `name` (STL mesh feature) |

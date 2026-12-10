@@ -130,6 +130,8 @@ A status-bar indicator shows the confirmed state, such as **MCP: Running (Local 
 
 With the server running, choose **FreeCAD MCP → Manage Project Folders…**. Use **Add Folder…** and confirm in FreeCAD to approve a directory within `allowed_roots` and its subfolders. Repeat for each folder you want to grant. Use **Use as Working Folder** to choose the base for relative paths. The status indicator shows the working folder.
 
+When you ask an agent to stop requesting individual approvals for a project, it can call `request_project_folder` with an absolute path and a short reason. FreeCAD shows the proposed folder and reason in the approval dialog. An approved request adds the folder to the current session. A folder already covered by a grant is reported without another prompt.
+
 Authenticated MCP clients can open, import, edit, save, and export within any approved tree without a prompt for each file. The grants cover overwriting files and reloading clean documents. Discarding unsaved changes and running submitted Python each require separate approval.
 
 The document inventory exposes `projectRoot` for the working folder and `projectFolders` for all approved directories. The agent can access saved documents in those trees and untitled documents created in one of the approved folders. Relative paths keep the same working folder for the lifetime of a request.
@@ -283,6 +285,7 @@ surface. `run_script` is hidden unless the `allow_scripts` setting is enabled.
 | --- | --- |
 | `discover_capabilities` | Report FreeCAD/OCC versions, workbenches, supported types, exporter and FEM availability, and GUI dispatch health. |
 | `inspect_documents` | List open documents with `name`, `label`, `fileName`, `objectCount`, `generation`, `dirty`, `active`, `transactionOpen`, and `editObject`, plus the `activeDocument`. |
+| `request_project_folder` | Ask for approval of a project folder in FreeCAD. Returns the approved folder and the session's active folder grants. |
 | `new_document` | Create an empty document and return its actual sanitized `Name`, `Label`, and object count. |
 | `open_document` | Open an FCStd file. |
 | `import_model` | Import a STEP or STL file behind file consent, reporting created objects, bounds, validity, and units. |

@@ -1339,6 +1339,115 @@ def test_revoking_nested_folder_preserves_access_through_approved_parent(project
     assert ctx.canonical_path("part.step") == path == str(nested / "part.step")
 
 
+def test_agent_request_can_approve_first_folder_and_return_its_grant(tmp_path, monkeypatch):
+    server = make_server()
+    server._state = "running"
+    server.settings["allowed_roots"] = [str(tmp_path)]
+    _reset_dispatcher_for_tests()
+    monkeypatch.setattr(
+        server_module, "load_settings", lambda: {"show_project_trust_warning": True}
+    )
+    prompts = []
+
+    def confirm(_gui, folder, **kwargs):
+        assert server.project_root is None
+        prompts.append((folder, kwargs["reason"], kwargs["cancel_event"]))
+        return True, False
+
+    monkeypatch.setattr(server_module.gui_approval, "confirm_project_folder", confirm)
+    arguments = {"path": str(tmp_path), "reason": "Work across\nassembly files"}
+    stream = dispatch(
+        server, "tools/call", {"name": "request_project_folder", "arguments": arguments}
+    )
+    result = drain_stream(stream, 2)[0]["result"]
+    assert result["structuredContent"] == {
+        "folder": str(tmp_path),
+        "alreadyApproved": False,
+        "projectRoot": str(tmp_path),
+        "projectFolders": [str(tmp_path)],
+    }
+    assert len(prompts) == 1
+    assert prompts[0][:2] == (str(tmp_path), "Work across assembly files")
+    assert not prompts[0][2].is_set()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_denied_or_cancelled_agent_request_leaves_grants_unchanged(
+    project_server, monkeypatch, cancel
+):
+    server, project = project_server
+    another = project.parent / "other"
+    another.mkdir()
+    _reset_dispatcher_for_tests()
+    monkeypatch.setattr(
+        server_module, "load_settings", lambda: {"show_project_trust_warning": True}
+    )
+
+    def confirm(_gui, _folder, **kwargs):
+        if cancel:
+            kwargs["cancel_event"].set()
+        return cancel, False
+
+    monkeypatch.setattr(server_module.gui_approval, "confirm_project_folder", confirm)
+    arguments = {"path": str(another), "reason": "Work across assembly files"}
+    stream = dispatch(
+        server, "tools/call", {"name": "request_project_folder", "arguments": arguments}
+    )
+    result = drain_stream(stream, 2)[0]["result"]
+    error = result["structuredContent"]["error"]
+    assert error["code"] == protocol.CONSENT_DENIED
+    assert error["details"]["reason"] == ("cancelled" if cancel else "declined")
+    assert server.status()["projectFolders"] == [str(project)]
+
+
+def test_agent_request_reuses_parent_grant_without_prompt(project_server, monkeypatch):
+    server, project = project_server
+    nested = project / "nested"
+    nested.mkdir()
+    _reset_dispatcher_for_tests()
+    monkeypatch.setattr(
+        server_module.gui_approval,
+        "confirm_project_folder",
+        lambda *_a, **_kw: pytest.fail("prompted"),
+    )
+    arguments = {"path": str(nested), "reason": "Work on this assembly"}
+    stream = dispatch(
+        server, "tools/call", {"name": "request_project_folder", "arguments": arguments}
+    )
+    result = drain_stream(stream, 2)[0]["result"]
+    assert result["structuredContent"]["alreadyApproved"] is True
+    assert result["structuredContent"]["projectFolders"] == [str(project)]
+
+
+def test_stale_folder_approval_cannot_change_the_current_grants(project_server, monkeypatch):
+    server, project = project_server
+    requested = project.parent / "requested"
+    manually_approved = project.parent / "manual"
+    requested.mkdir()
+    manually_approved.mkdir()
+    _reset_dispatcher_for_tests()
+    monkeypatch.setattr(
+        server_module, "load_settings", lambda: {"show_project_trust_warning": True}
+    )
+
+    def confirm(*_args, **_kwargs):
+        server.approve_project_folder(str(manually_approved))
+        return True, False
+
+    monkeypatch.setattr(server_module.gui_approval, "confirm_project_folder", confirm)
+    stream = dispatch(
+        server,
+        "tools/call",
+        {
+            "name": "request_project_folder",
+            "arguments": {"path": str(requested), "reason": "Edit the assembly"},
+        },
+    )
+    error = drain_stream(stream, 2)[0]["result"]["structuredContent"]["error"]
+    assert error["details"] == {"reason": "project_changed"}
+    assert server.status()["projectFolders"] == [str(project), str(manually_approved)]
+
+
 def test_consent_without_form_capability_requires_local_approval(monkeypatch):
     prompts = []
 

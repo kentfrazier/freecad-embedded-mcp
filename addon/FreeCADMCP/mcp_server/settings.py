@@ -244,6 +244,13 @@ def save_settings(settings, path=None):
         _write_settings(normalized, path, directory)
 
 
+def suppress_project_trust_warning() -> None:
+    """Persist the warning choice after a locally approved project grant."""
+    settings = load_settings()
+    settings["show_project_trust_warning"] = False
+    save_settings(settings)
+
+
 def _write_settings(settings, path, directory):
     """Replace the settings file atomically while holding the settings lock."""
     payload = json.dumps(settings, indent=2)

@@ -19,10 +19,16 @@ import FreeCAD
 import FreeCADGui
 from PySide import QtCore, QtGui, QtWidgets
 
+from mcp_server import gui_approval
 from mcp_server import server as mcp_server_module
 from mcp_server.ip_parse import validate_allowed_ips
 from mcp_server.protocol import ToolError
-from mcp_server.settings import SettingsError, load_settings, save_settings
+from mcp_server.settings import (
+    SettingsError,
+    load_settings,
+    save_settings,
+    suppress_project_trust_warning,
+)
 
 _TOGGLE_COMMAND = "Toggle_MCP_Server"
 _DETAILS_COMMAND = "Connection_Details"
@@ -699,36 +705,13 @@ def _approve_project_folder(server, window) -> None:
     try:
         directory = server.project_folder(folder)
         show_warning = load_settings()["show_project_trust_warning"]
+        approved, suppress_warning = gui_approval.confirm_project_folder(
+            FreeCADGui, directory, show_warning=show_warning, parent=window
+        )
     except (SettingsError, ToolError) as exc:
         _warn(str(exc))
         return
-
-    dialog = QtWidgets.QMessageBox(window)
-    dialog.setWindowTitle(_tr("Approve Project Folder"))
-    dialog.setTextFormat(QtCore.Qt.PlainText)
-    dialog.setIcon(
-        QtWidgets.QMessageBox.Warning if show_warning else QtWidgets.QMessageBox.Question
-    )
-    explanation = _tr(
-        "Approve this folder and its subfolders for the current MCP session?\n\n{folder}\n\n"
-        "The agent can load, edit, save and export models, including overwriting files. "
-        "Discarding unsaved changes and running submitted Python still require approval."
-    ).format(folder=directory)
-    suppress = None
-    if show_warning:
-        explanation += "\n\n" + _tr(
-            "Only approve folders you trust. Opening an .FCStd file can execute "
-            "embedded Python with your user permissions."
-        )
-        suppress = QtWidgets.QCheckBox(_tr("Don't show this warning again"), dialog)
-        dialog.setCheckBox(suppress)
-    dialog.setText(explanation)
-    approve = dialog.addButton(_tr("Approve Project Folder"), QtWidgets.QMessageBox.AcceptRole)
-    cancel = dialog.addButton(QtWidgets.QMessageBox.Cancel)
-    dialog.setDefaultButton(cancel)
-    dialog.setEscapeButton(cancel)
-    dialog.exec()
-    if dialog.clickedButton() is not approve:
+    if not approved:
         return
 
     try:
@@ -738,11 +721,9 @@ def _approve_project_folder(server, window) -> None:
         return
     _controller_refresh()
     _show_status_bar(_tr("MCP project folder approved: {folder}").format(folder=directory))
-    if suppress is not None and suppress.isChecked():
+    if suppress_warning:
         try:
-            settings = load_settings()
-            settings["show_project_trust_warning"] = False
-            save_settings(settings)
+            suppress_project_trust_warning()
         except SettingsError as exc:
             _warn(_tr("Could not save the project warning preference: {error}").format(error=exc))
 

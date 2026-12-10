@@ -72,7 +72,7 @@ from mcp_server.protocol import (
     tool_result,
     validate_schema,
 )
-from mcp_server.settings import load_settings
+from mcp_server.settings import SettingsError, load_settings, suppress_project_trust_warning
 from mcp_server.subscriptions import (
     DOCUMENTS_RESOURCE_URI,
     SubscriptionClosed,
@@ -187,6 +187,7 @@ _OPEN_WORLD_TOOLS = frozenset(
         "export",
         "run_fem",
         "run_script",
+        "request_project_folder",
     }
 )
 
@@ -838,6 +839,11 @@ class Server:
             {"inspect_documents": self._handle_inspect_documents},
             None,
         )
+        self._add_definition(
+            _request_project_folder_definition(),
+            {"request_project_folder": self._tool_request_project_folder},
+            None,
+        )
         self._tool_defs = list(self._definitions.values())
 
     def _tool_enabled(self, name: str) -> bool:
@@ -1050,7 +1056,13 @@ class Server:
             raise ToolError(VALIDATION_FAILED, f"Project folder does not exist: {directory}")
         return directory
 
-    def approve_project_folder(self, approved_directory: str) -> None:
+    def approve_project_folder(
+        self,
+        approved_directory: str,
+        *,
+        approved_operation: _Operation | None = None,
+        expected_project: _ProjectScope | None = None,
+    ) -> None:
         """Add a local GUI grant and choose the first grant as the working folder."""
         if self.project_folder(approved_directory) != approved_directory:
             raise ToolError(CONSENT_DENIED, "The project folder changed. Approve it again.")
@@ -1059,6 +1071,8 @@ class Server:
         self._change_project(
             (*self._project.folders, _FolderGrant(approved_directory)),
             self.project_root or approved_directory,
+            approved_operation=approved_operation,
+            expected_project=expected_project,
         )
 
     def revoke_project_folder(self, directory: str | None = None) -> None:
@@ -1082,13 +1096,38 @@ class Server:
         if directory != self.project_root:
             self._change_project(self._project.folders, directory)
 
-    def _change_project(self, folders: tuple[_FolderGrant, ...], root: str | None) -> None:
+    def _change_project(
+        self,
+        folders: tuple[_FolderGrant, ...],
+        root: str | None,
+        *,
+        approved_operation: _Operation | None = None,
+        expected_project: _ProjectScope | None = None,
+    ) -> None:
         """Publish the local change and cancel retained work that lost its grants."""
         with self._state_lock, self._ops_lock:
             if self._state != "running":
                 raise ToolError(SERVER_BUSY, "Start the MCP server before selecting a project.")
+            if approved_operation is not None:
+                if approved_operation.cancel_event.is_set():
+                    raise ToolError(
+                        CONSENT_DENIED, "FreeCAD approval cancelled", {"reason": "cancelled"}
+                    )
+                if self._clock() >= approved_operation.deadline_mono:
+                    raise ToolError(
+                        CONSENT_DENIED, "FreeCAD approval timed out", {"reason": "timeout"}
+                    )
+            if expected_project is not None and expected_project is not self._project:
+                raise ToolError(
+                    CONSENT_DENIED,
+                    "The project folders changed during approval. Request approval again.",
+                    {"reason": "project_changed"},
+                )
             self._project = _ProjectScope(root, self._project.revision + 1, folders)
             for op in self._ops.values():
+                # The operation that obtained local approval must return its grant receipt.
+                if op is approved_operation:
+                    continue
                 if op.project is not None and (
                     not self._request_project_is_valid(op.project)
                     or any(
@@ -1595,6 +1634,46 @@ class Server:
         if project.root is not None:
             result["projectRoot"] = project.root
             result["projectFolders"] = [grant.root for grant in project.folders]
+
+    def _tool_request_project_folder(self, ctx: _OpContext, arguments: dict) -> dict:
+        """Nominate a folder and apply the grant only after a local decision."""
+        path = os.path.expanduser(arguments["path"])
+        if not os.path.isabs(path):
+            raise ToolError(VALIDATION_FAILED, "Provide an absolute project folder path.")
+        reason = " ".join(arguments["reason"].split())
+        if not reason:
+            raise ToolError(VALIDATION_FAILED, "Explain why the project folder is needed.")
+        directory = self.project_folder(path)
+        project = self._project
+        covered = self._project_contains(directory, project)
+        if not covered:
+            try:
+                show_warning = load_settings()["show_project_trust_warning"]
+            except SettingsError as exc:
+                raise ToolError(VALIDATION_FAILED, str(exc)) from exc
+            approved, suppress_warning = gui_approval.confirm_project_folder(
+                self.Gui,
+                directory,
+                reason=reason,
+                show_warning=show_warning,
+                cancel_event=ctx.cancel_event,
+                timeout_s=min(_APPROVAL_TIMEOUT_S, ctx.deadline_mono - self._clock()),
+            )
+            if approved is not True:
+                raise ToolError(CONSENT_DENIED, "FreeCAD approval declined", {"reason": "declined"})
+            self.approve_project_folder(
+                directory, approved_operation=ctx.operation, expected_project=project
+            )
+            if suppress_warning:
+                try:
+                    suppress_project_trust_warning()
+                except SettingsError as exc:
+                    FreeCAD.Console.PrintError(
+                        f"[MCP] Could not save the project warning preference: {exc}\n"
+                    )
+        result = {"folder": directory, "alreadyApproved": covered}
+        self._add_project_metadata(result)
+        return result
 
     # -- tools/call -------------------------------------------------------
 
@@ -3707,6 +3786,40 @@ def _inspect_documents_definition() -> dict:
                 "projectFolders": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["documents", "activeDocument"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def _request_project_folder_definition() -> dict:
+    """Describe the local approval request and its session grant receipt."""
+    return {
+        "name": "request_project_folder",
+        "description": (
+            "Use when the user asks for folder-level approval, such as asking to stop "
+            "confirming individual document operations in a project. Ask FreeCAD to "
+            "show the nominated directory and reason to the user. A local approval "
+            "adds that folder and its subfolders to the current server session. Reuse "
+            "an existing grant when the folder is already covered."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+                "reason": {"type": "string", "minLength": 1, "maxLength": 400},
+            },
+            "required": ["path", "reason"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "folder": {"type": "string"},
+                "alreadyApproved": {"type": "boolean"},
+                "projectRoot": {"type": "string"},
+                "projectFolders": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["folder", "alreadyApproved", "projectRoot", "projectFolders"],
             "additionalProperties": False,
         },
     }
