@@ -1180,7 +1180,7 @@ def project_server(tmp_path):
     server._state = "running"
     project = tmp_path / "project"
     project.mkdir()
-    server.set_project_folder(server.project_folder(str(project)))
+    server.approve_project_folder(server.project_folder(str(project)))
     return server, project
 
 
@@ -1221,9 +1221,11 @@ def test_project_inventory_excludes_other_live_documents(project_server):
 
     other_project = project.parent / "other_project"
     other_project.mkdir()
-    server.set_project_folder(str(other_project))
+    server.approve_project_folder(str(other_project))
+    assert server.require_document("New") is new
+    server.revoke_project_folder(str(project))
     assert not server.document_in_scope(new)
-    server.set_project_folder(str(project))
+    server.approve_project_folder(str(project))
     assert server.require_document("New") is new
 
 
@@ -1264,13 +1266,77 @@ def test_ending_project_revokes_already_admitted_operations(project_server):
         "edit_object", kind="blocking", task_id=None, principal="test", deadline_s=10
     )
     ctx = server_module._OpContext(server, operation=op, approved_target=None)
-    server.set_project_folder(None)
+    server.revoke_project_folder()
 
     assert op.cancel_event.is_set()
     with pytest.raises(protocol.ToolError) as excinfo:
         server._approve_target(ctx, "edit_object", {}, None)
     assert excinfo.value.code == protocol.CONSENT_DENIED
     assert excinfo.value.details == {"reason": "project_changed"}
+
+
+def test_working_folder_changes_do_not_retarget_admitted_relative_paths(project_server):
+    server, project = project_server
+    other = project.parent / "other"
+    other.mkdir()
+    admitted = server._register_operation(
+        "export", kind="task", task_id=None, principal="test", deadline_s=10
+    )
+    ctx = server_module._OpContext(server, operation=admitted, approved_target=None)
+    server.approve_project_folder(str(other))
+    server.set_working_folder(str(other))
+
+    assert server.canonical_path("part.step") == str(other / "part.step")
+    assert ctx.canonical_path("part.step") == str(project / "part.step")
+    with pytest.raises(protocol.ToolError) as excinfo:
+        ctx.canonical_path(str(other / "part.step"))
+    assert excinfo.value.code == protocol.PATH_NOT_ALLOWED
+    assert not admitted.cancel_event.is_set()
+
+
+def test_revoking_one_folder_preserves_work_in_the_other(project_server):
+    server, project = project_server
+    other = project.parent / "other"
+    other.mkdir()
+    server.approve_project_folder(str(other))
+    contexts = []
+    for folder in (project, other):
+        op = server._register_operation(
+            "export", kind="task", task_id=None, principal="test", deadline_s=10
+        )
+        ctx = server_module._OpContext(server, operation=op, approved_target=None)
+        ctx.canonical_path(str(folder / "part.step"))
+        contexts.append(ctx)
+
+    server.revoke_project_folder(str(project))
+    removed, retained = contexts
+    assert removed.cancel_event.is_set()
+    assert not retained.cancel_event.is_set()
+    assert server.project_root == str(other)
+    assert retained.canonical_path(str(other / "part.step")) == str(other / "part.step")
+
+    server.approve_project_folder(str(project))
+    with pytest.raises(protocol.ToolError) as excinfo:
+        removed.canonical_path(str(project / "part.step"))
+    assert excinfo.value.code == protocol.PATH_NOT_ALLOWED
+
+
+def test_revoking_nested_folder_preserves_access_through_approved_parent(project_server):
+    server, project = project_server
+    nested = project / "nested"
+    nested.mkdir()
+    server.approve_project_folder(str(nested))
+    server.set_working_folder(str(nested))
+    op = server._register_operation(
+        "export", kind="task", task_id=None, principal="test", deadline_s=10
+    )
+    ctx = server_module._OpContext(server, operation=op, approved_target=None)
+    path = ctx.canonical_path("part.step")
+
+    server.revoke_project_folder(str(nested))
+    assert not op.cancel_event.is_set()
+    assert server.project_root == str(project)
+    assert ctx.canonical_path("part.step") == path == str(nested / "part.step")
 
 
 def test_consent_without_form_capability_requires_local_approval(monkeypatch):

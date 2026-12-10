@@ -19,6 +19,7 @@ _MENU_COMMANDS = [
     "Toggle_MCP_Server",
     "Separator",
     "Approve_Project_Folder",
+    "Manage_Project_Folders",
     "End_Project_Access",
     "Separator",
     "Connection_Details",

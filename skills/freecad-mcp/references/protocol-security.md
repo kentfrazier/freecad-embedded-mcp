@@ -49,7 +49,7 @@ The settings file accepts:
 
 Invalid settings fail closed. The settings loader generates and stores a loopback token on first use or upgrade. Network mode without a network token creates and stores one before startup.
 
-Use absolute paths under `allowed_roots` for document, import, export, and FEM file operations. With a project grant, use paths relative to `projectRoot` or absolute paths inside that tree. Keep any recovery directory inside the active project. Approved Python runs with the FreeCAD user's permissions.
+Use absolute paths under `allowed_roots` for document, import, export, and FEM file operations. With project grants, use paths relative to the working folder in `projectRoot` or absolute paths inside any of the `projectFolders` trees. Keep any recovery directory inside an approved tree. Approved Python runs with the FreeCAD user's permissions.
 
 Scripting, allowed-roots, and recovery settings take effect on a running
 server as soon as they are saved. Port, network access, and allowed-IP
@@ -69,7 +69,7 @@ Expect individual consent by default for these calls:
 
 The operator selects **Allow Once** in FreeCAD. The local prompt expires after 30 seconds or at the operation deadline, whichever comes first. The tool refuses the effect when approval is unavailable, declined, cancelled, expired, or the target changes. A form-capable client first answers the fixed confirmation form. The signed `requestState` is single-use, target-bound, and valid for 300 seconds.
 
-The operator can use **Approve Project Folder…** in the workbench. `inspect_documents` then returns the active `projectRoot` and its document inventory. The grant covers opening and importing files, reloading clean documents, and overwrites inside the tree. Discarding unsaved changes and executing Python still need individual approval. The grant ends when the operator switches or ends the project or stops the server.
+The operator can use **Manage Project Folders…** in the workbench to approve or revoke directory trees and choose a working folder. `inspect_documents` returns `projectRoot`, `projectFolders`, and the scoped document inventory. Grants cover opening and importing files, reloading clean documents, and overwrites in approved trees. Discarding unsaved changes and executing Python still need individual approval. Stopping the server clears all grants.
 
 ## Tasks and cancellation
 

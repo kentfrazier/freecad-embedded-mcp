@@ -28,6 +28,7 @@ _TOGGLE_COMMAND = "Toggle_MCP_Server"
 _DETAILS_COMMAND = "Connection_Details"
 _SETTINGS_COMMAND = "MCP_Settings"
 _PROJECT_COMMAND = "Approve_Project_Folder"
+_MANAGE_PROJECTS_COMMAND = "Manage_Project_Folders"
 _END_PROJECT_COMMAND = "End_Project_Access"
 
 _STATUSBAR_MESSAGE_MS = 5000
@@ -259,7 +260,9 @@ class McpUiController(QtCore.QObject):
             f"Pending operations: {int(status.get('pendingOperations') or 0)}",
         ]
         if project := status.get("projectRoot"):
-            lines.append(f"Approved project folder: {project}")
+            count = len(status.get("projectFolders", (project,)))
+            lines.append(f"Working folder: {project}")
+            lines.append(f"Approved project folders: {count}")
         if _restart_required(self._settings, status):
             lines.append("Restart required to apply saved connection settings")
         return "\n".join(lines)
@@ -682,65 +685,173 @@ class ApproveProjectFolderCommand:
 
     def Activated(self):
         server = mcp_server_module.get_server()
+        if server is not None and self.IsActive():
+            _approve_project_folder(server, _main_window())
+
+
+def _approve_project_folder(server, window) -> None:
+    """Show the folder picker and the one-time local trust decision."""
+    folder = QtWidgets.QFileDialog.getExistingDirectory(
+        window, _tr("Choose Project Folder"), server.project_root or os.path.expanduser("~")
+    )
+    if not folder:
+        return
+    try:
+        directory = server.project_folder(folder)
+        show_warning = load_settings()["show_project_trust_warning"]
+    except (SettingsError, ToolError) as exc:
+        _warn(str(exc))
+        return
+
+    dialog = QtWidgets.QMessageBox(window)
+    dialog.setWindowTitle(_tr("Approve Project Folder"))
+    dialog.setTextFormat(QtCore.Qt.PlainText)
+    dialog.setIcon(
+        QtWidgets.QMessageBox.Warning if show_warning else QtWidgets.QMessageBox.Question
+    )
+    explanation = _tr(
+        "Approve this folder and its subfolders for the current MCP session?\n\n{folder}\n\n"
+        "The agent can load, edit, save and export models, including overwriting files. "
+        "Discarding unsaved changes and running submitted Python still require approval."
+    ).format(folder=directory)
+    suppress = None
+    if show_warning:
+        explanation += "\n\n" + _tr(
+            "Only approve folders you trust. Opening an .FCStd file can execute "
+            "embedded Python with your user permissions."
+        )
+        suppress = QtWidgets.QCheckBox(_tr("Don't show this warning again"), dialog)
+        dialog.setCheckBox(suppress)
+    dialog.setText(explanation)
+    approve = dialog.addButton(_tr("Approve Project Folder"), QtWidgets.QMessageBox.AcceptRole)
+    cancel = dialog.addButton(QtWidgets.QMessageBox.Cancel)
+    dialog.setDefaultButton(cancel)
+    dialog.setEscapeButton(cancel)
+    dialog.exec()
+    if dialog.clickedButton() is not approve:
+        return
+
+    try:
+        server.approve_project_folder(directory)
+    except ToolError as exc:
+        _warn(str(exc))
+        return
+    _controller_refresh()
+    _show_status_bar(_tr("MCP project folder approved: {folder}").format(folder=directory))
+    if suppress is not None and suppress.isChecked():
+        try:
+            settings = load_settings()
+            settings["show_project_trust_warning"] = False
+            save_settings(settings)
+        except SettingsError as exc:
+            _warn(_tr("Could not save the project warning preference: {error}").format(error=exc))
+
+
+class ManageProjectFoldersCommand:
+    """Review the active folder grants and choose the working folder."""
+
+    def GetResources(self):
+        return {
+            "MenuText": _tr("Manage Project Folders…"),
+            "ToolTip": _tr("Add or revoke folder grants and choose the working folder"),
+        }
+
+    def IsActive(self):
+        return mcp_server_module.server_status()["state"] == "running"
+
+    def Activated(self):
+        server = mcp_server_module.get_server()
         if server is None or not self.IsActive():
             return
-        window = _main_window()
-        folder = QtWidgets.QFileDialog.getExistingDirectory(
-            window, _tr("Choose Project Folder"), server.project_root or os.path.expanduser("~")
-        )
-        if not folder:
-            return
-        try:
-            directory = server.project_folder(folder)
-            show_warning = load_settings()["show_project_trust_warning"]
-        except (SettingsError, ToolError) as exc:
-            _warn(str(exc))
-            return
+        dialog = QtWidgets.QDialog(_main_window())
+        dialog.setWindowTitle(_tr("Manage Project Folders"))
+        dialog.setMinimumWidth(560)
+        folders = QtWidgets.QListWidget(dialog)
+        folders.setAccessibleName(_tr("Approved project folders"))
+        note = QtWidgets.QLabel(dialog)
+        note.setTextFormat(QtCore.Qt.PlainText)
+        note.setWordWrap(True)
+        add = QtWidgets.QPushButton(_tr("Add Folder…"), dialog)
+        working = QtWidgets.QPushButton(_tr("Use as Working Folder"), dialog)
+        revoke = QtWidgets.QPushButton(_tr("Revoke"), dialog)
+        revoke_all = QtWidgets.QPushButton(_tr("Revoke All"), dialog)
 
-        dialog = QtWidgets.QMessageBox(window)
-        dialog.setWindowTitle(_tr("Approve Project Folder"))
-        dialog.setTextFormat(QtCore.Qt.PlainText)
-        dialog.setIcon(
-            QtWidgets.QMessageBox.Warning if show_warning else QtWidgets.QMessageBox.Question
-        )
-        explanation = _tr(
-            "Approve this folder and its subfolders for the current MCP session?\n\n{folder}\n\n"
-            "The agent can load, edit, save and export models, including overwriting files. "
-            "Discarding unsaved changes and running submitted Python still require approval."
-        ).format(folder=directory)
-        suppress = None
-        if show_warning:
-            explanation += "\n\n" + _tr(
-                "Only approve folders you trust. Opening an .FCStd file can execute "
-                "embedded Python with your user permissions."
-            )
-            suppress = QtWidgets.QCheckBox(_tr("Don't show this warning again"), dialog)
-            dialog.setCheckBox(suppress)
-        dialog.setText(explanation)
-        approve = dialog.addButton(_tr("Approve Project Folder"), QtWidgets.QMessageBox.AcceptRole)
-        cancel = dialog.addButton(QtWidgets.QMessageBox.Cancel)
-        dialog.setDefaultButton(cancel)
-        dialog.setEscapeButton(cancel)
-        dialog.exec()
-        if dialog.clickedButton() is not approve:
-            return
+        def selection():
+            item = folders.currentItem()
+            return item.data(QtCore.Qt.UserRole) if item is not None else None
 
-        try:
-            server.set_project_folder(directory)
-        except ToolError as exc:
-            _warn(str(exc))
-            return
-        _controller_refresh()
-        _show_status_bar(_tr("MCP project folder approved: {folder}").format(folder=directory))
-        if suppress is not None and suppress.isChecked():
-            try:
-                settings = load_settings()
-                settings["show_project_trust_warning"] = False
-                save_settings(settings)
-            except SettingsError as exc:
-                _warn(
-                    _tr("Could not save the project warning preference: {error}").format(error=exc)
+        def update_selection():
+            selected = selection()
+            status = server.status()
+            approved = status.get("projectFolders", ())
+            working.setEnabled(selected is not None and selected != status["projectRoot"])
+            revoke.setEnabled(selected is not None)
+            revoke_all.setEnabled(bool(approved))
+            parents = [
+                path
+                for path in approved
+                if selected is not None
+                and path != selected
+                and mcp_server_module._path_in_root(selected, path)
+            ]
+            if parents:
+                note.setText(
+                    _tr(
+                        "A parent folder also covers this directory. Revoking this entry leaves "
+                        "access through {folder}."
+                    ).format(folder=max(parents, key=len))
                 )
+            else:
+                note.setText(_tr("Relative paths use the working folder."))
+
+        def refresh():
+            selected = selection()
+            status = server.status()
+            root = status["projectRoot"]
+            approved = status.get("projectFolders", ())
+            folders.clear()
+            for directory in approved:
+                label = (
+                    _tr("{folder} (Working folder)").format(folder=directory)
+                    if directory == root
+                    else directory
+                )
+                row = QtWidgets.QListWidgetItem(label, folders)
+                row.setData(QtCore.Qt.UserRole, directory)
+                if directory == (selected if selected in approved else root):
+                    folders.setCurrentItem(row)
+            update_selection()
+
+        def change(callback):
+            try:
+                callback()
+            except ToolError as exc:
+                _warn(str(exc))
+            _controller_refresh()
+            refresh()
+
+        def change_selected(callback):
+            directory = selection()
+            if directory is not None:
+                change(lambda: callback(directory))
+
+        folders.currentItemChanged.connect(update_selection)
+        add.clicked.connect(lambda: change(lambda: _approve_project_folder(server, dialog)))
+        working.clicked.connect(lambda: change_selected(server.set_working_folder))
+        revoke.clicked.connect(lambda: change_selected(server.revoke_project_folder))
+        revoke_all.clicked.connect(lambda: change(server.revoke_project_folder))
+        close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close, parent=dialog)
+        close.rejected.connect(dialog.reject)
+        actions = QtWidgets.QHBoxLayout()
+        for button in (add, working, revoke, revoke_all):
+            actions.addWidget(button)
+        layout = QtWidgets.QVBoxLayout(dialog)
+        layout.addWidget(folders)
+        layout.addWidget(note)
+        layout.addLayout(actions)
+        layout.addWidget(close)
+        refresh()
+        dialog.exec()
 
 
 class EndProjectAccessCommand:
@@ -749,7 +860,7 @@ class EndProjectAccessCommand:
     def GetResources(self):
         return {
             "MenuText": _tr("End Project Access"),
-            "ToolTip": _tr("Revoke the current project folder grant"),
+            "ToolTip": _tr("Revoke all project folder grants"),
         }
 
     def IsActive(self):
@@ -759,7 +870,7 @@ class EndProjectAccessCommand:
         server = mcp_server_module.get_server()
         if server is not None and server.project_root is not None:
             try:
-                server.set_project_folder(None)
+                server.revoke_project_folder()
             except ToolError as exc:
                 _warn(str(exc))
                 return
@@ -982,5 +1093,6 @@ def register_commands() -> None:
     FreeCADGui.addCommand(_DETAILS_COMMAND, ConnectionDetailsCommand())
     FreeCADGui.addCommand(_SETTINGS_COMMAND, MCPSettingsCommand())
     FreeCADGui.addCommand(_PROJECT_COMMAND, ApproveProjectFolderCommand())
+    FreeCADGui.addCommand(_MANAGE_PROJECTS_COMMAND, ManageProjectFoldersCommand())
     FreeCADGui.addCommand(_END_PROJECT_COMMAND, EndProjectAccessCommand())
     _REGISTERED = True

@@ -480,14 +480,23 @@ class _Operation:
     #: error paths can still report the copy that was created.
     checkpoint: dict | None = None
     project: _ProjectScope | None = None
+    project_paths: set[str] = field(default_factory=set)
+
+
+@dataclass(frozen=True, eq=False)
+class _FolderGrant:
+    """One approval lifetime. Re-adding a revoked directory creates a new grant."""
+
+    root: str
 
 
 @dataclass(frozen=True)
 class _ProjectScope:
-    """One locally approved directory and its lifetime within this server."""
+    """Approved folders and the base for relative paths at request admission."""
 
     root: str | None = None
     revision: int = 0
+    folders: tuple[_FolderGrant, ...] = ()
 
 
 def _path_in_root(path: str, root: str) -> bool:
@@ -498,21 +507,63 @@ def _path_in_root(path: str, root: str) -> bool:
         return False
 
 
-class _OpContext:
+class _ProjectContext:
+    """Keep relative paths and permissions bound to the scope of this request."""
+
+    __slots__ = ("_server", "operation", "project")
+
+    def __init__(
+        self, server: Server, project: _ProjectScope, operation: _Operation | None = None
+    ) -> None:
+        self._server = server
+        self.project = project
+        self.operation = operation
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._server, name)
+
+    @property
+    def project_root(self) -> str | None:
+        return self.project.root
+
+    def _record_path(self, path: str) -> None:
+        if self.operation is not None and self.project_root is not None:
+            with self._server._ops_lock:
+                self.operation.project_paths.add(path)
+
+    def canonical_path(self, path: Any) -> str:
+        resolved = self._server.canonical_path(path, project=self.project)
+        self._record_path(resolved)
+        return resolved
+
+    def require_document(self, name: str) -> Any:
+        doc = self._server.require_document(name, project=self.project)
+        if self.project_root is not None:
+            path = self._server._project_document_path(doc)
+            if path is not None:
+                self._record_path(path)
+        return doc
+
+    def document_in_scope(self, doc: Any) -> bool:
+        return self._server.document_in_scope(doc, project=self.project)
+
+    def track_new_document(self, doc: Any) -> None:
+        self._server.track_new_document(doc, project=self.project)
+
+
+class _OpContext(_ProjectContext):
     """Per-operation ``ctx`` view handed to one tool handler.
 
-    Everything else delegates to the :class:`Server` instance, so the
-    server class stays the single context type (no abstraction modules).
+    Paths and documents use the request's admitted grants. The rest
+    delegates to the server.
     ``cancel_event``/``approved_target`` are operation-local and never
     shared across overlapped FEM solves.
     """
 
     __slots__ = (
-        "_server",
         "approved_target",
         "cancel_event",
         "deadline_mono",
-        "operation",
     )
 
     def __init__(
@@ -523,15 +574,10 @@ class _OpContext:
         approved_target: dict | None,
     ) -> None:
         """Bind the operation record, its cancel event, deadline and approved target."""
-        self._server = server
-        self.operation = operation
+        super().__init__(server, operation.project or server._project, operation)
         self.cancel_event = operation.cancel_event
         self.approved_target = approved_target
         self.deadline_mono = operation.deadline_mono
-
-    def __getattr__(self, name: str) -> Any:
-        """Delegate every other attribute to the owning Server (the shared ctx)."""
-        return getattr(self._server, name)
 
     def operation_finished(self, *_args: Any) -> None:
         """Hook for asynchronous handlers (FEM): stop deadline tracking.
@@ -950,23 +996,35 @@ class Server:
 
         return self._live_doc_entry(doc).generation
 
-    def require_document(self, name: str) -> Any:
+    def require_document(self, name: str, *, project: _ProjectScope | None = None) -> Any:
         """Return the named open document, raising DOCUMENT_NOT_FOUND otherwise."""
         if not isinstance(name, str) or not name:
             raise ToolError(DOCUMENT_NOT_FOUND, "document name must be a non-empty string")
         doc = FreeCAD.listDocuments().get(name)
-        if doc is None or not self.document_in_scope(doc):
+        if doc is None or not self.document_in_scope(doc, project=project):
             raise ToolError(DOCUMENT_NOT_FOUND, f"no such document: {name}", {"name": name})
         return doc
 
     @property
     def project_root(self) -> str | None:
-        """The currently approved project, exposed to structured handlers."""
+        """The working folder for new requests."""
         return self._project.root
 
+    def _retained_folders(self, project: _ProjectScope) -> tuple[_FolderGrant, ...]:
+        active = self._project.folders
+        return tuple(grant for grant in project.folders if grant in active)
+
+    def _request_project_is_valid(self, project: _ProjectScope) -> bool:
+        if project.root is None:
+            return project is self._project
+        return bool(self._retained_folders(project))
+
+    def _project_contains(self, path: str, project: _ProjectScope) -> bool:
+        return any(_path_in_root(path, grant.root) for grant in self._retained_folders(project))
+
     def _check_project(self, project: _ProjectScope) -> None:
-        """Fail a request that was admitted under an earlier project scope."""
-        if project is not self._project:
+        """Fail a request once it has lost its entire admitted scope."""
+        if not self._request_project_is_valid(project):
             raise ToolError(
                 CONSENT_DENIED,
                 "The approved project changed. Retry the request.",
@@ -992,40 +1050,79 @@ class Server:
             raise ToolError(VALIDATION_FAILED, f"Project folder does not exist: {directory}")
         return directory
 
-    def set_project_folder(self, approved_directory: str | None) -> None:
-        """Apply a local GUI decision and invalidate older queued operations."""
-        if (
-            approved_directory is not None
-            and self.project_folder(approved_directory) != approved_directory
-        ):
+    def approve_project_folder(self, approved_directory: str) -> None:
+        """Add a local GUI grant and choose the first grant as the working folder."""
+        if self.project_folder(approved_directory) != approved_directory:
             raise ToolError(CONSENT_DENIED, "The project folder changed. Approve it again.")
+        if any(grant.root == approved_directory for grant in self._project.folders):
+            return
+        self._change_project(
+            (*self._project.folders, _FolderGrant(approved_directory)),
+            self.project_root or approved_directory,
+        )
+
+    def revoke_project_folder(self, directory: str | None = None) -> None:
+        """Remove one grant, or end all project access when no folder is given."""
+        folders = tuple(
+            grant
+            for grant in self._project.folders
+            if directory is not None and grant.root != directory
+        )
+        if folders == self._project.folders:
+            return
+        root = self.project_root
+        if not any(grant.root == root for grant in folders):
+            root = folders[0].root if folders else None
+        self._change_project(folders, root)
+
+    def set_working_folder(self, directory: str) -> None:
+        """Change the relative-path base for future requests within the approved set."""
+        if not any(grant.root == directory for grant in self._project.folders):
+            raise ToolError(PATH_NOT_ALLOWED, "Select an approved project folder.")
+        if directory != self.project_root:
+            self._change_project(self._project.folders, directory)
+
+    def _change_project(self, folders: tuple[_FolderGrant, ...], root: str | None) -> None:
+        """Publish the local change and cancel retained work that lost its grants."""
         with self._state_lock, self._ops_lock:
             if self._state != "running":
                 raise ToolError(SERVER_BUSY, "Start the MCP server before selecting a project.")
-            self._project = _ProjectScope(approved_directory, self._project.revision + 1)
+            self._project = _ProjectScope(root, self._project.revision + 1, folders)
             for op in self._ops.values():
-                op.cancel_event.set()
+                if op.project is not None and (
+                    not self._request_project_is_valid(op.project)
+                    or any(
+                        not self._project_contains(path, op.project) for path in op.project_paths
+                    )
+                ):
+                    op.cancel_event.set()
         self._registry.publish_resource_updated(DOCUMENTS_RESOURCE_URI)
 
-    def track_new_document(self, doc: Any) -> None:
-        """Allow an untitled document created during the current project grant."""
-        if self.project_root is not None:
-            self._live_doc_entry(doc).project_root = self.project_root
+    def track_new_document(self, doc: Any, *, project: _ProjectScope | None = None) -> None:
+        """Assign an untitled document to the working folder that created it."""
+        root = (project or self._project).root
+        if root is not None:
+            self._live_doc_entry(doc).project_root = root
 
-    def document_in_scope(self, doc: Any) -> bool:
+    def _project_document_path(self, doc: Any) -> str | None:
+        path = str(doc.FileName or "")
+        if path:
+            return os.path.realpath(path) if os.path.isabs(path) else None
+        return self._live_doc_entry(doc).project_root
+
+    def document_in_scope(self, doc: Any, *, project: _ProjectScope | None = None) -> bool:
         """Check saved paths or the native identity of a project-created untitled document."""
-        if self.project_root is None:
+        project = project or self._project
+        if project.root is None:
             return True
         if doc is None:
             return False
         try:
-            path = str(doc.FileName or "")
-            if path:
-                if not os.path.isabs(path):
-                    return False
-                self.canonical_path(path)
-                return True
-            return self._live_doc_entry(doc).project_root == self.project_root
+            path = self._project_document_path(doc)
+            if path is None:
+                return False
+            self.canonical_path(path, project=project)
+            return True
         except (ToolError, AttributeError, ReferenceError, RuntimeError):
             return False
 
@@ -1065,7 +1162,7 @@ class Server:
                 {"reason": "document_solving", "document": identity},
             )
 
-    def canonical_path(self, path: Any) -> str:
+    def canonical_path(self, path: Any, *, project: _ProjectScope | None = None) -> str:
         """Realpath ``path`` and require containment in an allowed root.
 
         The configured ``recovery_directory`` is implicitly allowed: naming
@@ -1078,13 +1175,16 @@ class Server:
 
         if not isinstance(path, str) or not path:
             raise ToolError(VALIDATION_FAILED, "path must be a non-empty string")
-        project_root = self.project_root
+        project = project or self._project
+        project_root = project.root
         resolved = os.path.expanduser(path)
         if project_root is not None:
             resolved = os.path.join(project_root, resolved)
         real = self._allowed_path(resolved, recovery=project_root is None)
-        if project_root is not None and not _path_in_root(real, project_root):
-            raise ToolError(PATH_NOT_ALLOWED, f"path is outside the approved project: {path}")
+        if project_root is not None and not self._project_contains(real, project):
+            raise ToolError(
+                PATH_NOT_ALLOWED, f"path is outside the approved project folders: {path}"
+            )
         return real
 
     def file_fingerprint(self, path: Any) -> dict | None:
@@ -1459,7 +1559,7 @@ class Server:
         documents = []
         active_name = None
         for doc in FreeCAD.listDocuments().values():
-            if not self.document_in_scope(doc):
+            if not ctx.document_in_scope(doc):
                 continue
             try:
                 file_name = str(doc.FileName or "")
@@ -1486,9 +1586,15 @@ class Server:
                 }
             )
         result = {"documents": documents, "activeDocument": active_name}
-        if self.project_root is not None:
-            result["projectRoot"] = self.project_root
+        self._add_project_metadata(result)
         return result
+
+    def _add_project_metadata(self, result: dict) -> None:
+        """Advertise the working folder and every current folder grant."""
+        project = self._project
+        if project.root is not None:
+            result["projectRoot"] = project.root
+            result["projectFolders"] = [grant.root for grant in project.folders]
 
     # -- tools/call -------------------------------------------------------
 
@@ -1603,13 +1709,12 @@ class Server:
 
     # -- consent choreography ---------------------------------------------
 
-    @staticmethod
-    def _project_covers(project: _ProjectScope, name: str, target: dict | None) -> bool:
+    def _project_covers(self, project: _ProjectScope, name: str, target: dict | None) -> bool:
         """Only allow the directory grant to cover structured file operations."""
         if project.root is None or target is None or not target.get("requires_consent"):
             return False
         path = target.get("path")
-        if not isinstance(path, str) or not _path_in_root(path, project.root):
+        if not isinstance(path, str) or not self._project_contains(path, project):
             return False
         if name == "reload_document":
             return target.get("discardChanges") is False
@@ -1712,7 +1817,7 @@ class Server:
             """Run the preflight callable, carrying a ToolError through as the outcome value."""
             try:
                 self._check_project(project)
-                return self._preflights[name](self, name, arguments)
+                return self._preflights[name](_ProjectContext(self, project), name, arguments)
             except ToolError as exc:
                 # Preserve the domain code through the dispatcher: a refused
                 # path or a missing file is PATH_NOT_ALLOWED/VALIDATION_FAILED,
@@ -1759,8 +1864,10 @@ class Server:
         self, ctx: _OpContext, name: str, arguments: dict, target: dict | None
     ) -> None:
         """Check the active grant or GUI decision against the current target."""
-        project = ctx.operation.project or self._project
+        project = ctx.project
         self._check_project(project)
+        if name in {"new_document", "run_fem"} and project.root is not None:
+            ctx.canonical_path(project.root)
         if target is None or not target.get("requires_consent"):
             return
 
@@ -1769,7 +1876,7 @@ class Server:
 
         def check_target() -> dict:
             self._check_project(project)
-            current = self._preflights[name](self, name, arguments)
+            current = self._preflights[name](ctx, name, arguments)
             if (
                 not isinstance(current, dict)
                 or not current.get("requires_consent")
@@ -1792,7 +1899,7 @@ class Server:
             return
         document_identity = None
         if document_name is not None:
-            document_identity = self.document_identity(self.require_document(document_name))
+            document_identity = self.document_identity(ctx.require_document(document_name))
         message = current.get("message") or "Confirm this operation."
         if document_name is not None and name in {"import_model", "export"}:
             message = f"Document: {document_name}\n\n{message}"
@@ -1808,7 +1915,7 @@ class Server:
 
         current = check_target()
         if document_name is not None and document_identity != self.document_identity(
-            self.require_document(document_name)
+            ctx.require_document(document_name)
         ):
             raise ToolError(
                 CONSENT_DENIED,
@@ -2733,8 +2840,7 @@ class Server:
                 }
             )
         result = {"documents": documents}
-        if self.project_root is not None:
-            result["projectRoot"] = self.project_root
+        self._add_project_metadata(result)
         return result
 
     # ------------------------------------------------------------------
@@ -2902,7 +3008,7 @@ class Server:
         """Report run state, endpoint, pending operations, GUI health and connection settings."""
         with self._state_lock:
             state = self._state
-            project_root = self.project_root
+            project = self._project
         port = self._http.port if self._http is not None else None
         return {
             "running": state == "running",
@@ -2914,7 +3020,8 @@ class Server:
                 else None
             ),
             "pendingOperations": self.pending_operation_count(),
-            "projectRoot": project_root,
+            "projectRoot": project.root,
+            "projectFolders": [grant.root for grant in project.folders],
             # Token-free fields for the native UI: dispatch health plus the
             # ACTIVE connection settings copied from this server's settings.
             "gui": _gui_health_snapshot(),
@@ -3568,8 +3675,8 @@ def _inspect_documents_definition() -> dict:
             "Match the requested file path or use activeDocument when working on the "
             "current document. Reuse the returned internal name across turns while "
             "the document is open. Use reload_document only to refresh from disk. "
-            "With a project grant, projectRoot is the base for relative paths "
-            "and the inventory is limited to that project. "
+            "When project folders are approved, projectRoot is the base for relative paths "
+            "and projectFolders lists the approved trees. The inventory is limited to those trees. "
             "The inventory includes the Name and Label, file path, object count, live "
             "change generation, conservative dirty verdict, whether it is the "
             "active document, whether a transaction is pending, and the object "
@@ -3597,6 +3704,7 @@ def _inspect_documents_definition() -> dict:
                 },
                 "activeDocument": {"type": ["string", "null"]},
                 "projectRoot": {"type": "string"},
+                "projectFolders": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["documents", "activeDocument"],
             "additionalProperties": False,
