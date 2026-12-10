@@ -1,9 +1,8 @@
 """Native workbench commands for the embedded MCP v2 add-on.
 
-Three commands with native icons: one lifecycle toggle
-(:class:`ToggleMCPServerCommand`) whose text, icon and availability change
-with the confirmed server state, the :class:`ConnectionDetailsCommand`
-dialog, and the :class:`MCPSettingsCommand` dialog. One GUI-thread
+The lifecycle toggle (:class:`ToggleMCPServerCommand`) follows the confirmed server
+state. Project approval and revocation, connection details, and persisted settings
+run in FreeCAD's GUI. One GUI-thread
 :class:`McpUiController` owns the permanent status indicator, refreshes the
 toggle action from the shared pure mapping, and its button opens only
 Connection Details. Start and stop show transient status-bar messages plus
@@ -22,11 +21,14 @@ from PySide import QtCore, QtGui, QtWidgets
 
 from mcp_server import server as mcp_server_module
 from mcp_server.ip_parse import validate_allowed_ips
+from mcp_server.protocol import ToolError
 from mcp_server.settings import SettingsError, load_settings, save_settings
 
 _TOGGLE_COMMAND = "Toggle_MCP_Server"
 _DETAILS_COMMAND = "Connection_Details"
 _SETTINGS_COMMAND = "MCP_Settings"
+_PROJECT_COMMAND = "Approve_Project_Folder"
+_END_PROJECT_COMMAND = "End_Project_Access"
 
 _STATUSBAR_MESSAGE_MS = 5000
 
@@ -104,6 +106,8 @@ def _indicator_state(status: dict) -> dict:
             text = "MCP: Running (Network enabled)"
         else:
             text = "MCP: Running (Local only)"
+        if project := status.get("projectRoot"):
+            text += f" · {os.path.basename(project) or project}"
     elif state == "starting":
         text = "MCP: Starting"
     elif state == "draining":
@@ -254,6 +258,8 @@ class McpUiController(QtCore.QObject):
             f"Dispatch health: {gui.get('state', 'unknown')}",
             f"Pending operations: {int(status.get('pendingOperations') or 0)}",
         ]
+        if project := status.get("projectRoot"):
+            lines.append(f"Approved project folder: {project}")
         if _restart_required(self._settings, status):
             lines.append("Restart required to apply saved connection settings")
         return "\n".join(lines)
@@ -657,8 +663,108 @@ class ConnectionDetailsCommand:
 
 
 # ---------------------------------------------------------------------------
-# Settings.
+# Project approval and settings.
 # ---------------------------------------------------------------------------
+
+
+class ApproveProjectFolderCommand:
+    """Select and explicitly approve a project on the local FreeCAD desktop."""
+
+    def GetResources(self):
+        return {
+            "MenuText": _tr("Approve Project Folder…"),
+            "ToolTip": _tr("Approve one directory tree for this MCP server session"),
+            "Pixmap": _icon_path("mcp-workbench.svg"),
+        }
+
+    def IsActive(self):
+        return mcp_server_module.server_status()["state"] == "running"
+
+    def Activated(self):
+        server = mcp_server_module.get_server()
+        if server is None or not self.IsActive():
+            return
+        window = _main_window()
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            window, _tr("Choose Project Folder"), server.project_root or os.path.expanduser("~")
+        )
+        if not folder:
+            return
+        try:
+            directory = server.project_folder(folder)
+            show_warning = load_settings()["show_project_trust_warning"]
+        except (SettingsError, ToolError) as exc:
+            _warn(str(exc))
+            return
+
+        dialog = QtWidgets.QMessageBox(window)
+        dialog.setWindowTitle(_tr("Approve Project Folder"))
+        dialog.setTextFormat(QtCore.Qt.PlainText)
+        dialog.setIcon(
+            QtWidgets.QMessageBox.Warning if show_warning else QtWidgets.QMessageBox.Question
+        )
+        explanation = _tr(
+            "Approve this folder and its subfolders for the current MCP session?\n\n{folder}\n\n"
+            "The agent can load, edit, save and export models, including overwriting files. "
+            "Discarding unsaved changes and running submitted Python still require approval."
+        ).format(folder=directory)
+        suppress = None
+        if show_warning:
+            explanation += "\n\n" + _tr(
+                "Only approve folders you trust. Opening an .FCStd file can execute "
+                "embedded Python with your user permissions."
+            )
+            suppress = QtWidgets.QCheckBox(_tr("Don't show this warning again"), dialog)
+            dialog.setCheckBox(suppress)
+        dialog.setText(explanation)
+        approve = dialog.addButton(_tr("Approve Project Folder"), QtWidgets.QMessageBox.AcceptRole)
+        cancel = dialog.addButton(QtWidgets.QMessageBox.Cancel)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        if dialog.clickedButton() is not approve:
+            return
+
+        try:
+            server.set_project_folder(directory)
+        except ToolError as exc:
+            _warn(str(exc))
+            return
+        _controller_refresh()
+        _show_status_bar(_tr("MCP project folder approved: {folder}").format(folder=directory))
+        if suppress is not None and suppress.isChecked():
+            try:
+                settings = load_settings()
+                settings["show_project_trust_warning"] = False
+                save_settings(settings)
+            except SettingsError as exc:
+                _warn(
+                    _tr("Could not save the project warning preference: {error}").format(error=exc)
+                )
+
+
+class EndProjectAccessCommand:
+    """Return to individual approvals for file operations."""
+
+    def GetResources(self):
+        return {
+            "MenuText": _tr("End Project Access"),
+            "ToolTip": _tr("Revoke the current project folder grant"),
+        }
+
+    def IsActive(self):
+        return mcp_server_module.server_status().get("projectRoot") is not None
+
+    def Activated(self):
+        server = mcp_server_module.get_server()
+        if server is not None and server.project_root is not None:
+            try:
+                server.set_project_folder(None)
+            except ToolError as exc:
+                _warn(str(exc))
+                return
+            _controller_refresh()
+            _show_status_bar(_tr("MCP project folder approval ended"))
 
 
 class MCPSettingsCommand:
@@ -738,6 +844,11 @@ class MCPSettingsCommand:
         )
         allow_scripts.setChecked(bool(settings.get("allow_scripts", False)))
 
+        project_warning = QtWidgets.QCheckBox(
+            _tr("Show a warning when approving project folders"), dialog
+        )
+        project_warning.setChecked(bool(settings.get("show_project_trust_warning", True)))
+
         outcome = {}
 
         def _set_error(label, message: str) -> None:
@@ -768,6 +879,7 @@ class MCPSettingsCommand:
             saved["recovery_enabled"] = recovery_enabled.isChecked()
             saved["recovery_directory"] = recovery_field.text().strip()
             saved["allow_scripts"] = allow_scripts.isChecked()
+            saved["show_project_trust_warning"] = project_warning.isChecked()
             if saved["recovery_enabled"] and not saved["recovery_directory"]:
                 _set_error(
                     recovery_error,
@@ -811,6 +923,7 @@ class MCPSettingsCommand:
         layout.addRow(_tr("Recovery directory:"), recovery_field)
         layout.addRow("", recovery_error)
         layout.addRow("", allow_scripts)
+        layout.addRow("", project_warning)
         layout.addRow(buttons)
 
         # Keyboard tab order follows the form.
@@ -821,6 +934,7 @@ class MCPSettingsCommand:
         QtWidgets.QWidget.setTabOrder(roots_field, recovery_enabled)
         QtWidgets.QWidget.setTabOrder(recovery_enabled, recovery_field)
         QtWidgets.QWidget.setTabOrder(recovery_field, allow_scripts)
+        QtWidgets.QWidget.setTabOrder(allow_scripts, project_warning)
 
         dialog.exec()
         if "saved" not in outcome:
@@ -860,11 +974,13 @@ _REGISTERED = False
 
 
 def register_commands() -> None:
-    """Register the three workbench commands with FreeCADGui exactly once."""
+    """Register the workbench commands with FreeCADGui exactly once."""
     global _REGISTERED
     if _REGISTERED:
         return
     FreeCADGui.addCommand(_TOGGLE_COMMAND, ToggleMCPServerCommand())
     FreeCADGui.addCommand(_DETAILS_COMMAND, ConnectionDetailsCommand())
     FreeCADGui.addCommand(_SETTINGS_COMMAND, MCPSettingsCommand())
+    FreeCADGui.addCommand(_PROJECT_COMMAND, ApproveProjectFolderCommand())
+    FreeCADGui.addCommand(_END_PROJECT_COMMAND, EndProjectAccessCommand())
     _REGISTERED = True

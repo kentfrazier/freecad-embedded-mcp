@@ -220,7 +220,7 @@ def _checkpoint_file_name(document_name: str, generation: int) -> str:
 
 
 def _require_recovery_directory(ctx: Any) -> str:
-    """Return the configured recovery directory, which is implicitly allowed."""
+    """Return the configured recovery directory within any active project."""
 
     settings = getattr(ctx, "settings", None) or {}
     directory = str(settings.get("recovery_directory", "") or "")
@@ -238,6 +238,8 @@ def _require_recovery_directory(ctx: Any) -> str:
             {"path": directory},
         )
     real = os.path.realpath(expanded)
+    if getattr(ctx, "project_root", None) is not None:
+        real = ctx.canonical_path(real)
     if not os.path.isdir(real):
         raise _checkpoint_failed(
             f"recovery_directory does not exist or is not a directory: {directory}",

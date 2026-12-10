@@ -15,7 +15,15 @@ _TOOLBAR_COMMANDS = ["Toggle_MCP_Server"]
 
 # FreeCAD's appendMenu treats a literal "Separator" item as a separator:
 # the lifecycle action is grouped apart from the two dialogs.
-_MENU_COMMANDS = ["Toggle_MCP_Server", "Separator", "Connection_Details", "MCP_Settings"]
+_MENU_COMMANDS = [
+    "Toggle_MCP_Server",
+    "Separator",
+    "Approve_Project_Folder",
+    "End_Project_Access",
+    "Separator",
+    "Connection_Details",
+    "MCP_Settings",
+]
 
 
 class FreeCADMCPAddonWorkbench(Workbench):

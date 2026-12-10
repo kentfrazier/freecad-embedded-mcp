@@ -447,6 +447,8 @@ class _DocumentObserver:
     def slotFinishSaveDocument(self, doc, _filename) -> None:
         """Bump the generation and publish a resource update after a save."""
         self._server._on_document_event(doc, bump=True, publish=True)
+        if not self._server.document_in_scope(doc):
+            self._server._invalidate_capabilities_for_document(doc)
 
     def slotUndoDocument(self, doc) -> None:
         """Bump the generation and publish a resource update after an undo."""
@@ -477,6 +479,23 @@ class _Operation:
     #: Kept on the operation, not the context, so timeout and infrastructure
     #: error paths can still report the copy that was created.
     checkpoint: dict | None = None
+    project: _ProjectScope | None = None
+
+
+@dataclass(frozen=True)
+class _ProjectScope:
+    """One locally approved directory and its lifetime within this server."""
+
+    root: str | None = None
+    revision: int = 0
+
+
+def _path_in_root(path: str, root: str) -> bool:
+    """Test containment of canonical paths, including different Windows drives."""
+    try:
+        return os.path.normcase(os.path.commonpath([path, root])) == os.path.normcase(root)
+    except ValueError:
+        return False
 
 
 class _OpContext:
@@ -673,6 +692,7 @@ class _DocEntry:
     uid: str
     instance: Any
     generation: int
+    project_root: str | None = None
 
 
 class Server:
@@ -706,6 +726,7 @@ class Server:
         self._state_lock = threading.Lock()
         self._state = "stopped"  # stopped | starting | running | draining
         self._bound = False
+        self._project = _ProjectScope()
         self._settings_lock = threading.Lock()
         self._http: McpHTTPServer | None = None
         self._observer: _DocumentObserver | None = None
@@ -728,6 +749,7 @@ class Server:
         self.active_solves: dict[str, dict] = {}
 
         self._static_capabilities: dict | None = None
+        self._capabilities_project = self._project
         self._capabilities_lock = threading.Lock()
         #: Raw handler-output schemas (capture_view): the public schema
         #: publishes metadata only; the raw one still validates ``data``.
@@ -933,9 +955,79 @@ class Server:
         if not isinstance(name, str) or not name:
             raise ToolError(DOCUMENT_NOT_FOUND, "document name must be a non-empty string")
         doc = FreeCAD.listDocuments().get(name)
-        if doc is None:
+        if doc is None or not self.document_in_scope(doc):
             raise ToolError(DOCUMENT_NOT_FOUND, f"no such document: {name}", {"name": name})
         return doc
+
+    @property
+    def project_root(self) -> str | None:
+        """The currently approved project, exposed to structured handlers."""
+        return self._project.root
+
+    def _check_project(self, project: _ProjectScope) -> None:
+        """Fail a request that was admitted under an earlier project scope."""
+        if project is not self._project:
+            raise ToolError(
+                CONSENT_DENIED,
+                "The approved project changed. Retry the request.",
+                {"reason": "project_changed"},
+            )
+
+    def _allowed_path(self, path: str, *, recovery: bool) -> str:
+        real = os.path.realpath(path)
+        roots = list(self.settings.get("allowed_roots") or ())
+        recovery_directory = os.path.expanduser(str(self.settings.get("recovery_directory") or ""))
+        if recovery and os.path.isabs(recovery_directory) and os.path.isdir(recovery_directory):
+            roots.append(recovery_directory)
+        if any(_path_in_root(real, os.path.realpath(os.path.expanduser(root))) for root in roots):
+            return real
+        raise ToolError(
+            PATH_NOT_ALLOWED, f"path is outside the allowed roots: {path}", {"path": real}
+        )
+
+    def project_folder(self, path: str) -> str:
+        """Validate the directory to display in the local approval dialog."""
+        directory = self._allowed_path(os.path.expanduser(path), recovery=False)
+        if not os.path.isdir(directory):
+            raise ToolError(VALIDATION_FAILED, f"Project folder does not exist: {directory}")
+        return directory
+
+    def set_project_folder(self, approved_directory: str | None) -> None:
+        """Apply a local GUI decision and invalidate older queued operations."""
+        if (
+            approved_directory is not None
+            and self.project_folder(approved_directory) != approved_directory
+        ):
+            raise ToolError(CONSENT_DENIED, "The project folder changed. Approve it again.")
+        with self._state_lock, self._ops_lock:
+            if self._state != "running":
+                raise ToolError(SERVER_BUSY, "Start the MCP server before selecting a project.")
+            self._project = _ProjectScope(approved_directory, self._project.revision + 1)
+            for op in self._ops.values():
+                op.cancel_event.set()
+        self._registry.publish_resource_updated(DOCUMENTS_RESOURCE_URI)
+
+    def track_new_document(self, doc: Any) -> None:
+        """Allow an untitled document created during the current project grant."""
+        if self.project_root is not None:
+            self._live_doc_entry(doc).project_root = self.project_root
+
+    def document_in_scope(self, doc: Any) -> bool:
+        """Check saved paths or the native identity of a project-created untitled document."""
+        if self.project_root is None:
+            return True
+        if doc is None:
+            return False
+        try:
+            path = str(doc.FileName or "")
+            if path:
+                if not os.path.isabs(path):
+                    return False
+                self.canonical_path(path)
+                return True
+            return self._live_doc_entry(doc).project_root == self.project_root
+        except (ToolError, AttributeError, ReferenceError, RuntimeError):
+            return False
 
     def require_object(self, doc: Any, name: str) -> Any:
         """Return the named object or OBJECT_NOT_FOUND with suggestions and a nextTool hint."""
@@ -986,23 +1078,14 @@ class Server:
 
         if not isinstance(path, str) or not path:
             raise ToolError(VALIDATION_FAILED, "path must be a non-empty string")
-        real = os.path.realpath(os.path.expanduser(path))
-        roots = list(self.settings.get("allowed_roots") or ())
-        recovery_directory = os.path.expanduser(str(self.settings.get("recovery_directory") or ""))
-        if os.path.isabs(recovery_directory) and os.path.isdir(recovery_directory):
-            roots.append(recovery_directory)
-        for root in roots:
-            root_real = os.path.realpath(os.path.expanduser(root))
-            try:
-                if os.path.commonpath([real, root_real]) == root_real:
-                    return real
-            except ValueError:
-                continue  # disjoint drive letters etc.
-        raise ToolError(
-            PATH_NOT_ALLOWED,
-            f"path is outside the allowed roots: {path}",
-            {"path": real},
-        )
+        project_root = self.project_root
+        resolved = os.path.expanduser(path)
+        if project_root is not None:
+            resolved = os.path.join(project_root, resolved)
+        real = self._allowed_path(resolved, recovery=project_root is None)
+        if project_root is not None and not _path_in_root(real, project_root):
+            raise ToolError(PATH_NOT_ALLOWED, f"path is outside the approved project: {path}")
+        return real
 
     def file_fingerprint(self, path: Any) -> dict | None:
         """Stat identity of ``path``; ``None`` when it cannot be statted."""
@@ -1239,21 +1322,13 @@ class Server:
         failed refresh leaves the cache untouched.
         """
 
+        project = self._project
+
         def _candidate() -> dict:
             """Capture the snapshot for the chosen document or a structured refresh error."""
             try:
-                if document is not None:
-                    doc = FreeCAD.listDocuments().get(document)
-                    if doc is None:
-                        raise ToolError(
-                            DOCUMENT_NOT_FOUND,
-                            f"no such document: {document}",
-                            {"name": document},
-                        )
-                else:
-                    docs = FreeCAD.listDocuments()
-                    doc = docs[sorted(docs.keys())[0]] if docs else None
-                return _capture_static_capabilities(doc)
+                self._check_project(project)
+                return self._capture_scoped_capabilities(document)
             except ToolError as exc:
                 error: dict = {"code": exc.code, "message": exc.message}
                 if exc.details is not None:
@@ -1295,7 +1370,20 @@ class Server:
                 return {}, refresh_error
             with self._capabilities_lock:
                 self._static_capabilities = candidate
+                self._capabilities_project = project
             return candidate, None
+
+    def _capture_scoped_capabilities(self, document: str | None = None) -> dict:
+        """Probe types only from a document that is visible in the current scope."""
+        if document is not None:
+            return _capture_static_capabilities(self.require_document(document))
+        docs = FreeCAD.listDocuments()
+        doc = next(
+            (docs[name] for name in sorted(docs) if self.document_in_scope(docs[name])), None
+        )
+        if self.project_root is not None and doc is None:
+            return _capture_static_capabilities(fallback_document=False)
+        return _capture_static_capabilities(doc)
 
     def _capability_snapshot(self) -> dict:
         """Static startup snapshot; live GUI health is reported separately.
@@ -1306,7 +1394,12 @@ class Server:
 
         with self._capabilities_lock:
             snapshot = self._static_capabilities
-        return copy.deepcopy(snapshot) if snapshot else {}
+            project = self._capabilities_project
+        result = copy.deepcopy(snapshot) if snapshot else {}
+        if result and self.project_root is not None and project is not self._project:
+            result["supportedTypesDocument"] = None
+            result["supportedTypes"] = {"unavailable": "refresh to probe project document types"}
+        return result
 
     def _dispatch_tools_list(self, validated: dict) -> dict:
         """Return the enabled tool definitions, privately cached (ttl 0)."""
@@ -1330,9 +1423,10 @@ class Server:
 
         capabilities = self._capability_snapshot()
         if arguments.get("refresh") is True:
-            fresh = _capture_static_capabilities(None)
+            fresh = self._capture_scoped_capabilities()
             with self._capabilities_lock:
                 self._static_capabilities = fresh
+                self._capabilities_project = self._project
             capabilities = self._capability_snapshot()
         if arguments.get("detail", "compact") == "full":
             projection = capabilities
@@ -1365,6 +1459,8 @@ class Server:
         documents = []
         active_name = None
         for doc in FreeCAD.listDocuments().values():
+            if not self.document_in_scope(doc):
+                continue
             try:
                 file_name = str(doc.FileName or "")
             except Exception:
@@ -1389,7 +1485,10 @@ class Server:
                     "editObject": _active_edit_object(gui_document),
                 }
             )
-        return {"documents": documents, "activeDocument": active_name}
+        result = {"documents": documents, "activeDocument": active_name}
+        if self.project_root is not None:
+            result["projectRoot"] = self.project_root
+        return result
 
     # -- tools/call -------------------------------------------------------
 
@@ -1458,9 +1557,16 @@ class Server:
                     )
                 ),
             )
+        project = self._project
         try:
             target = self._consent_phase(
-                name, arguments, params, principal, validated["client_capabilities"], cancel_event
+                name,
+                arguments,
+                params,
+                principal,
+                validated["client_capabilities"],
+                cancel_event,
+                project=project,
             )
         except ToolError as exc:
             return _rpc_result(request_id, self._error_result(exc))
@@ -1484,14 +1590,30 @@ class Server:
         deadline_s = _deadline_for(name, arguments)
         use_task = self._client_declares_tasks(validated) and name in (TASK_ELIGIBLE_OPERATIONS)
         if use_task:
-            return self._start_task_call(validated, principal, name, arguments, target, deadline_s)
-        return self._start_blocking_call(validated, principal, name, arguments, target, deadline_s)
+            return self._start_task_call(
+                validated, principal, name, arguments, target, deadline_s, project=project
+            )
+        return self._start_blocking_call(
+            validated, principal, name, arguments, target, deadline_s, project=project
+        )
 
     def _client_declares_tasks(self, validated: dict) -> bool:
         """Return whether the calling client declared the Tasks extension capability."""
         return declares_tasks_capability(validated["client_capabilities"])
 
     # -- consent choreography ---------------------------------------------
+
+    @staticmethod
+    def _project_covers(project: _ProjectScope, name: str, target: dict | None) -> bool:
+        """Only allow the directory grant to cover structured file operations."""
+        if project.root is None or target is None or not target.get("requires_consent"):
+            return False
+        path = target.get("path")
+        if not isinstance(path, str) or not _path_in_root(path, project.root):
+            return False
+        if name == "reload_document":
+            return target.get("discardChanges") is False
+        return name in {"open_document", "import_model", "save_document", "export"}
 
     def _consent_phase(
         self,
@@ -1501,6 +1623,8 @@ class Server:
         principal: str,
         client_capabilities: Mapping[str, Any] | None,
         cancel_event: threading.Event | None,
+        *,
+        project: _ProjectScope,
     ) -> dict | None:
         """Run preflight and the client form round trip for clients that support it.
 
@@ -1524,8 +1648,11 @@ class Server:
         form_capable = _client_supports_form(client_capabilities)
         if request_state is None and input_responses is not None:
             raise ProtocolError(INVALID_PARAMS, "inputResponses requires requestState")
-        target = self._run_preflight(name, arguments, cancel_event=cancel_event)
+        target = self._run_preflight(name, arguments, cancel_event=cancel_event, project=project)
         identity = _target_identity(target)
+        if project.revision:
+            identity = {"target": identity, "projectRevision": project.revision}
+        covered = self._project_covers(project, name, target)
 
         if request_state is not None:
             try:
@@ -1544,6 +1671,7 @@ class Server:
                     and target
                     and target.get("requires_consent")
                     and form_capable
+                    and not covered
                 ):
                     message = target.get("message") or "Confirm this operation."
                     token = self.signer.challenge(
@@ -1557,7 +1685,7 @@ class Server:
                 raise
             return target
 
-        if target is not None and target.get("requires_consent") and form_capable:
+        if target is not None and target.get("requires_consent") and form_capable and not covered:
             message = target.get("message") or "Confirm this operation."
             token = self.signer.challenge(
                 principal=principal,
@@ -1570,13 +1698,20 @@ class Server:
         return target
 
     def _run_preflight(
-        self, name: str, arguments: dict, *, cancel_event: threading.Event | None = None
+        self,
+        name: str,
+        arguments: dict,
+        *,
+        cancel_event: threading.Event | None = None,
+        project: _ProjectScope | None = None,
     ) -> dict | None:
         """Run the tool's consent preflight on the GUI thread and return its target."""
+        project = project or self._project
 
         def guarded() -> Any:
             """Run the preflight callable, carrying a ToolError through as the outcome value."""
             try:
+                self._check_project(project)
                 return self._preflights[name](self, name, arguments)
             except ToolError as exc:
                 # Preserve the domain code through the dispatcher: a refused
@@ -1623,7 +1758,9 @@ class Server:
     def _approve_target(
         self, ctx: _OpContext, name: str, arguments: dict, target: dict | None
     ) -> None:
-        """Set the operation's approval only after a GUI decision and target recheck."""
+        """Check the active grant or GUI decision against the current target."""
+        project = ctx.operation.project or self._project
+        self._check_project(project)
         if target is None or not target.get("requires_consent"):
             return
 
@@ -1631,6 +1768,7 @@ class Server:
         document_name = arguments.get("document")
 
         def check_target() -> dict:
+            self._check_project(project)
             current = self._preflights[name](self, name, arguments)
             if (
                 not isinstance(current, dict)
@@ -1646,6 +1784,12 @@ class Server:
             return current
 
         current = check_target()
+        if self._project_covers(project, name, current):
+            self._check_project(project)
+            if ctx.cancel_event.is_set() or self._clock() >= ctx.deadline_mono:
+                raise ToolError(CONSENT_DENIED, "The approved operation is no longer active.")
+            ctx.approved_target = _target_identity(current)
+            return
         document_identity = None
         if document_name is not None:
             document_identity = self.document_identity(self.require_document(document_name))
@@ -1688,11 +1832,14 @@ class Server:
         principal: str | None,
         deadline_s: float,
         cancel_event: threading.Event | None = None,
+        project: _ProjectScope | None = None,
     ) -> _Operation:
         """Reserve one shared operation slot (32 cap) with its monotonic deadline."""
         # State stays locked through insertion so Stop can never observe
         # an admitted operation missing from the registry.
         with self._state_lock:
+            if project is not None:
+                self._check_project(project)
             if self._bound and self._state != "running":
                 raise ToolError(
                     SERVER_BUSY,
@@ -1715,6 +1862,7 @@ class Server:
                     deadline_mono=self._clock() + deadline_s,
                     deadline_s=deadline_s,
                     cancel_event=(cancel_event if cancel_event is not None else threading.Event()),
+                    project=project or self._project,
                 )
                 self._ops[op.op_id] = op
                 return op
@@ -1881,6 +2029,8 @@ class Server:
         arguments: dict,
         target: dict | None,
         deadline_s: float,
+        *,
+        project: _ProjectScope,
     ) -> dict | StreamResponse:
         """Blocking tools/call streamed over the request SSE.
 
@@ -1903,6 +2053,7 @@ class Server:
                 principal=principal,
                 deadline_s=deadline_s,
                 cancel_event=validated.get("cancel_event"),
+                project=project,
             )
         except ToolError as exc:
             return _rpc_result(request_id, self._error_result(exc))
@@ -2087,6 +2238,8 @@ class Server:
         arguments: dict,
         target: dict | None,
         deadline_s: float,
+        *,
+        project: _ProjectScope,
     ) -> dict:
         """Run a task-eligible call detached, answering immediately with the task record."""
         # The shared operation slot is reserved first so a full operation
@@ -2100,6 +2253,7 @@ class Server:
                 task_id=None,
                 principal=principal,
                 deadline_s=deadline_s,
+                project=project,
             )
         except ToolError as exc:
             return _rpc_result(validated["id"], self._error_result(exc))
@@ -2560,11 +2714,12 @@ class Server:
             )
             return _with_caching(_rpc_result(validated["id"], result), CACHE_PRIVATE)
 
-    @staticmethod
-    def _read_documents() -> dict:
+    def _read_documents(self) -> dict:
         """Collect name, label, file name and object count for every open document."""
         documents = []
         for doc in FreeCAD.listDocuments().values():
+            if not self.document_in_scope(doc):
+                continue
             try:
                 file_name = doc.FileName or ""
             except Exception:
@@ -2577,7 +2732,10 @@ class Server:
                     "objectCount": len(doc.Objects),
                 }
             )
-        return {"documents": documents}
+        result = {"documents": documents}
+        if self.project_root is not None:
+            result["projectRoot"] = self.project_root
+        return result
 
     # ------------------------------------------------------------------
     def _service_actions(self) -> None:
@@ -2704,6 +2862,8 @@ class Server:
                 was_running = False
             else:
                 self._state = "draining"
+                if self.project_root is not None:
+                    self._project = _ProjectScope(revision=self._project.revision + 1)
                 self._shutdown_in_progress = True
                 was_running = True
         if not was_running:
@@ -2742,6 +2902,7 @@ class Server:
         """Report run state, endpoint, pending operations, GUI health and connection settings."""
         with self._state_lock:
             state = self._state
+            project_root = self.project_root
         port = self._http.port if self._http is not None else None
         return {
             "running": state == "running",
@@ -2753,6 +2914,7 @@ class Server:
                 else None
             ),
             "pendingOperations": self.pending_operation_count(),
+            "projectRoot": project_root,
             # Token-free fields for the native UI: dispatch health plus the
             # ACTIVE connection settings copied from this server's settings.
             "gui": _gui_health_snapshot(),
@@ -2892,7 +3054,7 @@ def _supported_types_sample(document: Any = None) -> Any:
         return _bounded_unavailable(exc)
 
 
-def _capture_static_capabilities(document: Any = None) -> dict:
+def _capture_static_capabilities(document: Any = None, *, fallback_document: bool = True) -> dict:
     """Private snapshot of versions, workbenches, types, exporters, FEM and
     paths from actual FreeCAD getters. ``App.ApplicationDirectories`` is not
     a directory mapping and is never treated as one.
@@ -2903,7 +3065,7 @@ def _capture_static_capabilities(document: Any = None) -> dict:
     """
 
     docs = FreeCAD.listDocuments()
-    if document is None and docs:
+    if document is None and fallback_document and docs:
         document = docs[sorted(docs.keys())[0]]
     document_name = None
     if document is not None:
@@ -3406,6 +3568,8 @@ def _inspect_documents_definition() -> dict:
             "Match the requested file path or use activeDocument when working on the "
             "current document. Reuse the returned internal name across turns while "
             "the document is open. Use reload_document only to refresh from disk. "
+            "With a project grant, projectRoot is the base for relative paths "
+            "and the inventory is limited to that project. "
             "The inventory includes the Name and Label, file path, object count, live "
             "change generation, conservative dirty verdict, whether it is the "
             "active document, whether a transaction is pending, and the object "
@@ -3432,6 +3596,7 @@ def _inspect_documents_definition() -> dict:
                     },
                 },
                 "activeDocument": {"type": ["string", "null"]},
+                "projectRoot": {"type": "string"},
             },
             "required": ["documents", "activeDocument"],
             "additionalProperties": False,

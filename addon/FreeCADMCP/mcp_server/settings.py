@@ -43,6 +43,7 @@ _SETTINGS_KEYS = frozenset(
         "recovery_enabled",
         "recovery_directory",
         "allow_scripts",
+        "show_project_trust_warning",
     }
 )
 
@@ -144,6 +145,10 @@ def _normalize_settings(raw, *, generate_token):
     if not isinstance(allow_scripts, bool):
         raise SettingsError(f"Invalid allow_scripts: {allow_scripts!r}")
 
+    show_project_trust_warning = raw.get("show_project_trust_warning", True)
+    if not isinstance(show_project_trust_warning, bool):
+        raise SettingsError("Invalid show_project_trust_warning: must be a boolean.")
+
     return {
         "port": port,
         "local_token": local_token,
@@ -155,6 +160,7 @@ def _normalize_settings(raw, *, generate_token):
         "recovery_enabled": recovery_enabled,
         "recovery_directory": recovery_directory,
         "allow_scripts": allow_scripts,
+        "show_project_trust_warning": show_project_trust_warning,
     }
 
 

@@ -61,6 +61,7 @@ def test_missing_file_bootstraps_local_defaults(tmp_path):
     assert settings["port"] == DEFAULT_PORT
     assert settings["auto_start"] is False
     assert settings["remote_enabled"] is False
+    assert settings["show_project_trust_warning"] is True
     assert settings["allowed_ips"] == DEFAULT_ALLOWED_IPS == ""
     assert settings["allowed_roots"] == [os.path.abspath(os.path.expanduser("~"))]
     assert len(settings["local_token"]) == 43
@@ -68,6 +69,17 @@ def test_missing_file_bootstraps_local_defaults(tmp_path):
 
     on_disk = json.loads(path.read_text(encoding="utf-8"))
     assert on_disk == settings
+
+
+def test_project_warning_preference_can_be_disabled_and_restored(tmp_path):
+    path = tmp_path / "settings.json"
+    settings = load_settings(path)
+    for show_warning in (False, True):
+        settings["show_project_trust_warning"] = show_warning
+        save_settings(settings, path)
+        assert load_settings(path)["show_project_trust_warning"] is show_warning
+    with pytest.raises(SettingsError):
+        save_settings(settings | {"show_project_trust_warning": "false"}, path)
 
 
 def test_second_load_returns_same_generated_token(tmp_path):

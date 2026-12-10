@@ -1173,6 +1173,106 @@ def test_consent_challenge_precedes_any_execution():
     assert not server.has_pending_operations()
 
 
+@pytest.fixture
+def project_server(tmp_path):
+    server = make_server()
+    server.settings["allowed_roots"] = [str(tmp_path)]
+    server._state = "running"
+    project = tmp_path / "project"
+    project.mkdir()
+    server.set_project_folder(server.project_folder(str(project)))
+    return server, project
+
+
+def test_project_paths_resolve_from_root_and_refuse_escapes(project_server):
+    server, project = project_server
+    outside = project.parent / "outside"
+    outside.mkdir()
+    (project / "link").symlink_to(outside, target_is_directory=True)
+
+    assert server.canonical_path("parts/plate.FCStd") == str(project / "parts/plate.FCStd")
+    for path in ("../outside/plate.FCStd", "link/plate.FCStd", str(outside / "plate.FCStd")):
+        with pytest.raises(protocol.ToolError) as excinfo:
+            server.canonical_path(path)
+        assert excinfo.value.code == protocol.PATH_NOT_ALLOWED
+
+
+def test_project_inventory_excludes_other_live_documents(project_server):
+    server, project = project_server
+    inside = FakeDoc("Inside")
+    inside.FileName = str(project / "plate.FCStd")
+    outside = FakeDoc("Outside")
+    outside.FileName = str(project.parent / "outside.FCStd")
+    new = FakeDoc("New")
+    unowned = FakeDoc("Unowned")
+    FC_STATE["documents"] = {doc.Name: doc for doc in (inside, outside, new, unowned)}
+    FC_STATE["active_document"] = outside
+    server.track_new_document(new)
+
+    inventory = server._handle_inspect_documents(server, {})
+    assert inventory["projectRoot"] == str(project)
+    assert inventory["activeDocument"] is None
+    assert [row["name"] for row in inventory["documents"]] == ["Inside", "New"]
+    assert [row["name"] for row in server._read_documents()["documents"]] == ["Inside", "New"]
+    assert server.require_document("New") is new
+    with pytest.raises(protocol.ToolError) as excinfo:
+        server.require_document("Outside")
+    assert excinfo.value.code == protocol.DOCUMENT_NOT_FOUND
+
+    other_project = project.parent / "other_project"
+    other_project.mkdir()
+    server.set_project_folder(str(other_project))
+    assert not server.document_in_scope(new)
+    server.set_project_folder(str(project))
+    assert server.require_document("New") is new
+
+
+def test_project_grant_skips_prompt_for_in_scope_open(project_server, monkeypatch):
+    server, project = project_server
+    _reset_dispatcher_for_tests()
+    target = dict(CONSENT_TARGET, path=str(project / "part.FCStd"), fingerprint={"size": 1})
+    PREFLIGHT_RESULTS["open_document"] = target
+    prompts = []
+    monkeypatch.setattr(
+        server_module.gui_approval, "confirm_operation", lambda *_a, **_kw: prompts.append(True)
+    )
+    stream = dispatch(
+        server, "tools/call", {"name": "open_document"}, capabilities=ELICITATION_FORM_CAPS
+    )
+    result = drain_stream(stream, 2)[0]["result"]
+    assert not result.get("isError")
+    assert STUB_CALLS[0][1].approved_target == server_module._target_identity(target)
+    assert prompts == []
+
+
+def test_project_keeps_consent_for_discarding_changes(project_server):
+    server, project = project_server
+    _reset_dispatcher_for_tests()
+    PREFLIGHT_RESULTS["reload_document"] = dict(
+        CONSENT_TARGET, path=str(project / "part.FCStd"), discardChanges=True
+    )
+    response = dispatch(
+        server, "tools/call", {"name": "reload_document"}, capabilities=ELICITATION_FORM_CAPS
+    )
+    assert response["result"]["resultType"] == "input_required"
+    assert STUB_CALLS == []
+
+
+def test_ending_project_revokes_already_admitted_operations(project_server):
+    server, _ = project_server
+    op = server._register_operation(
+        "edit_object", kind="blocking", task_id=None, principal="test", deadline_s=10
+    )
+    ctx = server_module._OpContext(server, operation=op, approved_target=None)
+    server.set_project_folder(None)
+
+    assert op.cancel_event.is_set()
+    with pytest.raises(protocol.ToolError) as excinfo:
+        server._approve_target(ctx, "edit_object", {}, None)
+    assert excinfo.value.code == protocol.CONSENT_DENIED
+    assert excinfo.value.details == {"reason": "project_changed"}
+
+
 def test_consent_without_form_capability_requires_local_approval(monkeypatch):
     prompts = []
 

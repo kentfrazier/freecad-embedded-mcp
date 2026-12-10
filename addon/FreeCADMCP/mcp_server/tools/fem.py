@@ -561,7 +561,11 @@ def _create_working_directory(ctx: Any) -> str:
     mutation has committed, so a rolled-back preparation never leaves a
     directory behind.
     """
-    roots = list((getattr(ctx, "settings", None) or {}).get("allowed_roots") or [])
+    project_root = getattr(ctx, "project_root", None)
+    if project_root is not None:
+        roots = [ctx.canonical_path(project_root)]
+    else:
+        roots = list((getattr(ctx, "settings", None) or {}).get("allowed_roots") or [])
     if not roots:
         raise ToolError(
             PATH_NOT_ALLOWED,
