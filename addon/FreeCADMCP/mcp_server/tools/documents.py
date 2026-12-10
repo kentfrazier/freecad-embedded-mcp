@@ -435,6 +435,8 @@ TOOL_DEFINITIONS = [
         "open_document",
         "Open an existing .FCStd document from an allowed root and return its "
         "actual Name, Label, object count, file path and current generation. "
+        "Call inspect_documents first. For a model already open, reuse its internal "
+        "name across turns. Use reload_document when a fresh copy from disk is needed. "
         "Every open requires approval in FreeCAD because loading an FCStd "
         "file can execute embedded Python. A failed load removes only documents "
         "it newly introduced. A path that is already "
@@ -499,7 +501,9 @@ TOOL_DEFINITIONS = [
     ),
     _definition(
         "reload_document",
-        "Reload a document from its saved .FCStd file. FreeCAD asks for approval "
+        "Refresh a document from its saved .FCStd file when a fresh copy is needed. "
+        "For ordinary follow-up work, reuse the live document's internal name. "
+        "FreeCAD asks for approval "
         "before closing the current document and opening the file. Returns the actual reopened "
         "Name, Label, object count, file path and generation. If reopening "
         "fails after the close, the error says so truthfully; no rollback is "

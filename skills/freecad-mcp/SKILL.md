@@ -41,7 +41,7 @@ Read `references/mcp-tools.md` only when the active tool schema or a server edge
 1. Call `discover_capabilities`.
 2. If `gui.state` is busy, wait before dependent GUI calls.
 3. If `gui.state` is stuck, stop GUI calls.
-4. Call `inspect_documents` before you select an existing document.
+4. Use `inspect_documents` to find the requested open model. Reuse its internal `name` across turns. Call `open_document` for a file that needs loading and `reload_document` when you need to refresh the model from disk.
 5. Call `inspect_objects` before you edit an existing model.
 6. Resolve only missing inputs that change geometry or authorization.
 7. Choose the smallest correct model strategy.
