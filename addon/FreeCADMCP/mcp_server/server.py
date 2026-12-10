@@ -3376,8 +3376,11 @@ def _inspect_documents_definition() -> dict:
     return {
         "name": "inspect_documents",
         "description": (
-            "Inventory of the open FreeCAD documents: one row per document "
-            "with its actual Name and Label, file path, object count, live "
+            "Find a document already open in FreeCAD before calling open_document. "
+            "Match the requested file path or use activeDocument when working on the "
+            "current document. Reuse the returned internal name across turns while "
+            "the document is open. Use reload_document only to refresh from disk. "
+            "The inventory includes the Name and Label, file path, object count, live "
             "change generation, conservative dirty verdict, whether it is the "
             "active document, whether a transaction is pending, and the object "
             "FreeCAD reports as that document's active object (the last object "
