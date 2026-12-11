@@ -164,6 +164,7 @@ class FakePipeline:
 class FakeCtx:
     def __init__(self, doc: FakeDocument, allowed_root: Path) -> None:
         self.settings = {"allowed_roots": [str(allowed_root)]}
+        self.project_root: str | None = None
         self.active_solves: dict[str, Any] = {}
         self.cancel_event: threading.Event | None = None
         self.generation = 7
@@ -171,6 +172,13 @@ class FakeCtx:
         self.mutations: list[tuple[str, str]] = []
         self._doc = doc
         self._analysis = FakeAnalysis()
+
+    def require_working_folder(self) -> str | None:
+        return self.project_root
+
+    def check_fem_working_directory(self, path: str) -> None:
+        if not any(Path(path).is_relative_to(root) for root in self.settings["allowed_roots"]):
+            raise ToolError("PATH_NOT_ALLOWED", "The scratch directory is no longer allowed.")
 
     def require_document(self, name: str) -> Any:
         if name != self._doc.Name:
@@ -903,7 +911,7 @@ def test_prepare_tool_error_after_solver_creation_reports_changed_state(tmp_path
         }
 
 
-def test_cancel_event_lets_solver_exit_and_refuses_result_loading(
+def test_cancel_event_preserves_results_from_a_normally_exiting_solver(
     tmp_path: Path,
 ) -> None:
     with load_fem() as fem:
@@ -925,29 +933,38 @@ def test_cancel_event_lets_solver_exit_and_refuses_result_loading(
 
         tool.process.finished.emit(0, FakeQProcess.ExitStatus.NormalExit)
 
-        with pytest.raises(ToolError) as excinfo:
-            future.result(timeout=1)
-        assert excinfo.value.code == "CONSENT_DENIED"
-        assert excinfo.value.details["reason"] == "cancelled"
+        payload = future.result(timeout=1)
+        assert payload["cancellation_requested"] is True
+        assert tool.super_update_called
         assert "identity-Doc" not in ctx.active_solves
 
 
-def test_revoked_scratch_folder_prevents_native_result_loading(tmp_path: Path) -> None:
+@pytest.mark.parametrize("project_mode", [False, True])
+def test_disallowed_scratch_paths_never_reach_native_result_loading(
+    tmp_path: Path, project_mode: bool
+) -> None:
     with load_fem() as fem:
         ctx = FakeCtx(FakeDocument(), tmp_path)
+        root = tmp_path
+        if project_mode:
+            root = tmp_path / "project"
+            root.mkdir()
+            ctx.project_root = str(root)
         future, _doc, _analysis = start_solve(fem, ctx, tmp_path)
         operation = ctx.active_solves["identity-Doc"]
-        work = working_dir(tmp_path)
-        ctx.project_root = str(tmp_path)
+        work = working_dir(root)
+        assert operation.working_dir == str(work)
+        ctx.settings["allowed_roots"] = []
+        tool = operation.tool
+        tool.process.finished.emit(0, FakeQProcess.ExitStatus.NormalExit)
 
-        def refuse(path):
-            assert path == str(work)
-            raise ToolError("PATH_NOT_ALLOWED", "The scratch folder was revoked.")
-
-        ctx.canonical_path = refuse
-        operation.tool.process.finished.emit(0, FakeQProcess.ExitStatus.NormalExit)
-
-        with pytest.raises(ToolError, match="scratch folder was revoked") as excinfo:
+        with pytest.raises(ToolError, match="scratch directory is no longer allowed") as excinfo:
             future.result(timeout=1)
-        assert excinfo.value.code == "PATH_NOT_ALLOWED"
+        assert excinfo.value.code == "VALIDATION_FAILED"
+        assert excinfo.value.details == {
+            "reason": "working_directory_unavailable",
+            "working_dir": str(work),
+            "cancellation_requested": False,
+        }
+        assert not tool.super_update_called
         assert "identity-Doc" not in ctx.active_solves

@@ -35,7 +35,7 @@ class ProjectScope:
 
     def is_valid_for(self, current: ProjectScope) -> bool:
         """Entering project mode invalidates requests admitted with broader access."""
-        if self.root is None:
+        if not self.folders:
             return self is current
         return bool(self.retained_folders(current))
 
@@ -44,12 +44,11 @@ class ProjectScope:
         if folders == self.folders:
             return self
         root = self.root if any(grant.root == self.root for grant in folders) else None
-        return replace(
-            self,
-            root=root or (folders[0].root if folders else None),
-            revision=self.revision + 1,
-            folders=folders,
-        )
+        # Choose a base on first entry. Removing a working folder must not
+        # redirect future relative paths into another approved tree.
+        if not self.folders and folders:
+            root = folders[0].root
+        return replace(self, root=root, revision=self.revision + 1, folders=folders)
 
     def with_working_folder(self, directory: str) -> ProjectScope:
         """Switch the relative-path base without changing grant lifetimes."""

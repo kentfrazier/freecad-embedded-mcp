@@ -831,3 +831,215 @@ def test_end_project_access_removes_grants_and_working_folder_indicator(tmp_path
     assert not command.IsActive()
     assert not server.status()["projectFolders"]
     assert controller._button.text() == "MCP: Running (Local only)"
+
+
+def test_settings_applies_warning_checkbox_before_refresh(monkeypatch):
+    settings = SAVED_SETTINGS | {"show_project_trust_warning": True}
+    applied = []
+    monkeypatch.setattr(commands, "load_settings", lambda: dict(settings))
+
+    def apply_warning(saved):
+        applied.append(saved)
+        return {"applied": ["show_project_trust_warning"], "restartRequired": []}
+
+    monkeypatch.setattr(server_module, "apply_settings", apply_warning)
+
+    def assert_warning_applied():
+        assert applied[-1]["show_project_trust_warning"] is False
+
+    monkeypatch.setattr(commands, "_controller_settings_changed", assert_warning_applied)
+
+    class Dialog(FakeWidget):
+        def exec(self):
+            checkbox = next(
+                widget
+                for widget in FakeWidget.instances
+                if widget.text() == "Show a warning when approving project folders"
+            )
+            assert checkbox.isChecked()
+            checkbox.setChecked(False)
+            FakeDialogButtonBox.instances[-1].accepted.emit()
+
+    monkeypatch.setattr(commands.QtWidgets, "QDialog", Dialog)
+    commands.MCPSettingsCommand().Activated()
+    assert len(applied) == 1
+
+
+def test_manage_folders_approves_selects_and_revokes(tmp_path, monkeypatch):
+    server = ts.make_server()
+    server._state = "running"
+    server.settings["allowed_roots"] = [str(tmp_path)]
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    server.approve_project_folder(str(first))
+    monkeypatch.setattr(server_module, "_server", server)
+    _make_window(monkeypatch, [])
+    monkeypatch.setattr(commands.QtCore.Qt, "UserRole", 32, raising=False)
+    monkeypatch.setattr(commands.QtCore.Qt, "PlainText", "plain", raising=False)
+    monkeypatch.setattr(
+        commands.QtWidgets,
+        "QFileDialog",
+        types.SimpleNamespace(getExistingDirectory=lambda *_args: str(second)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        commands.gui_approval, "confirm_project_folder", lambda *_a, **_k: (True, True)
+    )
+    monkeypatch.setattr(
+        server,
+        "suppress_project_trust_warning",
+        lambda: server.settings.update(show_project_trust_warning=False),
+    )
+
+    class FolderList(FakeWidget):
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.rows = []
+            self.currentItemChanged = FakeSignal()
+            self.selected = None
+
+        def setAccessibleName(self, _name):
+            pass
+
+        def currentItem(self):
+            return self.selected
+
+        def setCurrentItem(self, row):
+            previous, self.selected = self.selected, row
+            self.currentItemChanged.emit(row, previous)
+
+        def clear(self):
+            self.rows.clear()
+            self.setCurrentItem(None)
+
+    class Row:
+        def __init__(self, _label, folders):
+            folders.rows.append(self)
+
+        def setData(self, _role, folder):
+            self.path = folder
+
+        def data(self, _role):
+            return self.path
+
+    class Dialog(FakeWidget):
+        def exec(self):
+            widgets = {widget.text(): widget for widget in FakeWidget.instances}
+            folders = next(
+                widget for widget in FakeWidget.instances if isinstance(widget, FolderList)
+            )
+            widgets["Add Folder…"].clicked.emit()
+            assert server.status()["projectFolders"] == [str(first), str(second)]
+            assert server.settings["show_project_trust_warning"] is False
+            folders.setCurrentItem(folders.rows[1])
+            widgets["Use as Working Folder"].clicked.emit()
+            assert server.project_root == str(second)
+            widgets["Revoke"].clicked.emit()
+            assert server.project_root is None
+            assert server.status()["projectFolders"] == [str(first)]
+
+    monkeypatch.setattr(FakeWidget, "setTextFormat", lambda *_a: None, raising=False)
+    monkeypatch.setattr(FakeLayout, "addLayout", lambda *_a: None, raising=False)
+    monkeypatch.setattr(commands.QtWidgets, "QVBoxLayout", lambda *_a: FakeLayout(), raising=False)
+    monkeypatch.setattr(commands.QtWidgets, "QListWidget", FolderList, raising=False)
+    monkeypatch.setattr(commands.QtWidgets, "QListWidgetItem", Row, raising=False)
+    monkeypatch.setattr(commands.QtWidgets, "QDialog", Dialog)
+    commands.ManageProjectFoldersCommand().Activated()
+    assert server.project_restricted and server.project_root is None
+
+
+@pytest.mark.parametrize(
+    ("show_warning", "approve", "expected"),
+    [(True, True, (True, True)), (True, False, (False, False)), (False, True, (True, False))],
+)
+def test_confirm_project_folder_explains_scope_in_plain_text(
+    monkeypatch,
+    show_warning,
+    approve,
+    expected,
+):
+    native = commands.gui_approval
+    window = types.SimpleNamespace(isVisible=lambda: True)
+    app = types.SimpleNamespace(
+        closingDown=lambda: False,
+        activeModalWidget=lambda: None,
+        activePopupWidget=lambda: None,
+        setOverrideCursor=lambda _cursor: None,
+        restoreOverrideCursor=lambda: None,
+    )
+    reason = "Review\u202ereason"
+
+    class MessageBox(FakeWidget):
+        Warning = "warning"
+        Question = "question"
+        AcceptRole = "Accept"
+        Cancel = "Cancel"
+
+        def __init__(self, parent):
+            super().__init__(parent)
+            assert parent is window
+            self.checkbox = None
+
+        def setIcon(self, icon):
+            assert icon == ("warning" if show_warning else "question")
+
+        def setTextFormat(self, fmt):
+            assert fmt == "plain"
+
+        def setCheckBox(self, checkbox):
+            assert checkbox.text() == "Don't show this warning again"
+            self.checkbox = checkbox
+            checkbox.setChecked(True)
+
+        def addButton(self, *args):
+            button = object()
+            if len(args) == 2:
+                self.allow = button
+            else:
+                self.cancel = button
+            return button
+
+        def setDefaultButton(self, button):
+            assert button is self.cancel
+
+        setEscapeButton = setDefaultButton
+
+        def exec(self):
+            assert ("embedded Python" in self.text()) is show_warning
+            assert "all authenticated MCP clients" in self.text()
+            assert "revoke it or stop the MCP server" in self.text()
+            assert repr(reason) in self.text()
+            assert (self.checkbox is not None) is show_warning
+
+        def clickedButton(self):
+            return self.allow if approve else self.cancel
+
+        def deleteLater(self):
+            pass
+
+    qt = types.SimpleNamespace(PlainText="plain", ArrowCursor="arrow")
+    timer = type("Timer", (FakeTimer,), {"start": lambda self, _delay: None})
+    monkeypatch.setattr(native, "QtCore", types.SimpleNamespace(Qt=qt, QTimer=timer))
+    monkeypatch.setattr(
+        native,
+        "QtWidgets",
+        types.SimpleNamespace(
+            QApplication=types.SimpleNamespace(
+                instance=lambda: app,
+                translate=lambda _c, text: text,
+            ),
+            QMessageBox=MessageBox,
+            QCheckBox=FakeWidget,
+        ),
+    )
+    assert (
+        native.confirm_project_folder(
+            None,
+            "/example/project",
+            show_warning=show_warning,
+            reason=reason,
+            parent=window,
+        )
+        == expected
+    )

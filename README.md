@@ -124,7 +124,7 @@ The menu also provides:
 - **Manage Project Folders…** — approve, revoke or switch working folders.
 - **End Project Access** — revoke all folder grants immediately.
 - **Connection Details…** — endpoint, access mode, bind address, allowed IPs, and the masked bearer token. The endpoint and token each have a copy button.
-- **MCP Settings…** — port, auto-start, network access, allowed IPs, allowed roots, verified recovery copies, Python access, and the project folder warning in one dialog. Scripting, allowed roots, and recovery settings apply to a running server immediately; port, network access, and allowed IPs take effect on the next server start.
+- **MCP Settings…** — port, auto-start, network access, allowed IPs, allowed roots, verified recovery copies, Python access, and the project folder warning in one dialog. Scripting, allowed roots, recovery settings, and the warning preference apply immediately. Port, network access, and allowed IPs take effect on the next server start.
 
 A status-bar indicator shows the confirmed state, such as **MCP: Running (Local only)**, **MCP: Running (Network enabled)**, **MCP: Running — GUI blocked**, **MCP: Starting**, **MCP: Stopping (N operations)**, or **MCP: Stopped**, and opens **Connection Details…** when clicked.
 
@@ -136,11 +136,11 @@ When you ask an agent to stop requesting individual approvals for a project, it 
 
 Authenticated MCP clients can open, import, edit, save, and export within any approved tree without a prompt for each file. The grants cover overwriting files and reloading clean documents. Discarding unsaved changes and running submitted Python each require separate approval.
 
-The document inventory exposes `projectRoot` for the working folder and `projectFolders` for all approved directories. The agent can access saved documents in those trees and untitled documents created in one of the approved folders. Relative paths keep the same working folder for the lifetime of a request. The document inventory, viewport context, and capability discovery filter document information through the active grants. FEM creates its `fem_mcp_*` scratch directories inside the working folder.
+The document inventory exposes `projectFolders` for approved directories and `projectRoot` when a working folder is selected. The agent can access saved documents in those trees and untitled documents created in one of the approved folders. Relative paths keep the same working folder for the lifetime of a request. If you revoke that folder while others remain, select a working folder before issuing new relative-path requests. Absolute paths inside the surviving grants remain usable. The document inventory, viewport context, and capability discovery filter document information through the active grants. FEM creates its `fem_mcp_*` scratch directories inside the working folder.
 
 Only approve folders you trust. Opening an `.FCStd` file can execute embedded Python with your user permissions. **Don't show this warning again** saves the warning preference across restarts. You can re-enable it in **MCP Settings…**. Each new project grant still requires confirmation in FreeCAD.
 
-Use **Revoke** to remove the selected grant or **Revoke All** to return to individual file approvals. If an approved parent also covers a folder, revoking the nested entry leaves access through the parent. Approving the first folder narrows access and requests cancellation of work admitted without grants. Losing every grant available to a queued call cancels it. After a partial revocation, queued work rechecks its destination before acting, and active operations that already depend on a revoked path receive a cooperative cancellation request. Narrowing `allowed_roots` removes grants that fall outside the new roots. Stopping the server or closing FreeCAD clears all grants.
+Use **Revoke** to remove the selected grant or **Revoke All** to return to individual file approvals. If an approved parent also covers a folder, revoking the nested entry leaves access through the parent. Approving the first folder narrows access and requests cancellation of work admitted without grants. Losing every grant available to a queued call cancels it. After a partial revocation, queued work rechecks its destination before acting, and active operations that already depend on a revoked path receive a cooperative cancellation request. Narrowing `allowed_roots` removes grants that fall outside the new roots. Widening it again requires fresh approval for those folders. Losing the final grant restores ordinary inventory and per-file approval for new requests. A document inventory read that crosses this transition can be retried. Stopping the server or closing FreeCAD clears all grants.
 
 ## Endpoint and security
 
@@ -360,7 +360,7 @@ A client that declares `elicitation.form` first answers the fixed `confirm` bool
 
 The task store allows 32 active tasks and retains up to 1024 task records for one hour. The advertised polling interval is 500 ms. A client without the Tasks extension receives a blocking final result.
 
-A running CalculiX solver keeps running after a timeout or cancel request. FreeCAD skips loading the results if the operation was cancelled or the working directory is no longer allowed. When `run_script` exceeds its deadline after starting, the code continues running to completion. An export task may wait for overwrite approval in FreeCAD. Use `tasks/update` to acknowledge a task and `tasks/cancel` to cancel a pending approval.
+A running CalculiX solver keeps running after a timeout or cancel request. Completed results can still load with `cancellation_requested: true` if the admitted scope and scratch directory remain valid. FreeCAD skips loading the results if access to the scope or the scratch directory is lost. When `run_script` exceeds its deadline after starting, the code continues running to completion. An export task may wait for overwrite approval in FreeCAD. Use `tasks/update` to acknowledge a task and `tasks/cancel` to cancel a pending approval.
 
 ### GUI dispatch timeouts
 

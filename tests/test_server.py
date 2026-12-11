@@ -1272,6 +1272,86 @@ def test_project_keeps_individual_consent_for_discard_or_python(project_server, 
     assert STUB_CALLS == []
 
 
+@pytest.mark.parametrize("name", ["close_document", "reload_document", "run_script"])
+def test_project_still_prompts_locally_without_form_support(project_server, monkeypatch, name):
+    server, project = project_server
+    _reset_dispatcher_for_tests()
+    server._preflights[name] = lambda *_args: dict(
+        CONSENT_TARGET, path=str(project / "part.FCStd"), discardChanges=True
+    )
+    prompts = []
+    monkeypatch.setattr(
+        server_module.gui_approval, "confirm_operation", lambda *_a, **_kw: prompts.append(True)
+    )
+    stream = dispatch(server, "tools/call", {"name": name})
+    error = drain_stream(stream, 2)[0]["result"]["structuredContent"]["error"]
+    assert error["code"] == protocol.CONSENT_DENIED
+    assert error["details"] == {"reason": "declined"}
+    assert len(prompts) == 1
+    assert not STUB_CALLS
+
+
+@pytest.mark.parametrize("reason", ["cancelled", "timeout"])
+def test_covered_approval_keeps_structured_refusal_without_prompt(
+    project_server, monkeypatch, reason
+):
+    server, project = project_server
+    target = CONSENT_TARGET | {"path": str(project / "part.FCStd"), "fingerprint": {"size": 1}}
+    PREFLIGHT_RESULTS["open_document"] = target
+    op = server._register_operation(
+        "open_document",
+        kind="blocking",
+        task_id=None,
+        principal=PRINCIPAL,
+        deadline_s=10,
+    )
+    ctx = server_module._OpContext(server, operation=op, approved_target=None)
+    if reason == "cancelled":
+        op.cancel_event.set()
+    else:
+        server._clock = lambda: op.deadline_mono
+    monkeypatch.setattr(
+        server_module.gui_approval, "confirm_operation", lambda *_a, **_kw: pytest.fail("prompted")
+    )
+    with pytest.raises(protocol.ToolError) as excinfo:
+        server._approve_target(ctx, "open_document", {}, target)
+    assert excinfo.value.code == protocol.CONSENT_DENIED
+    assert excinfo.value.details == {"reason": reason}
+    assert ctx.approved_target is None
+
+
+def test_grant_covered_form_retry_explains_how_to_drop_stale_state(tmp_path):
+    server = make_server()
+    server._state = "running"
+    server.settings["allowed_roots"] = [str(tmp_path)]
+    _reset_dispatcher_for_tests()
+    PREFLIGHT_RESULTS["open_document"] = CONSENT_TARGET | {
+        "path": str(tmp_path / "Part.FCStd"),
+        "fingerprint": {"size": 1},
+    }
+    params = {"name": "open_document"}
+    state = dispatch(server, "tools/call", params, capabilities=ELICITATION_FORM_CAPS)["result"][
+        "requestState"
+    ]
+    server.approve_project_folder(str(tmp_path))
+    retry = dispatch(
+        server,
+        "tools/call",
+        params
+        | {
+            "requestState": state,
+            "inputResponses": {"confirm": {"action": "accept", "content": {"confirmed": True}}},
+        },
+        capabilities=ELICITATION_FORM_CAPS,
+    )
+    error = retry["result"]["structuredContent"]["error"]
+    assert error["code"] == protocol.CONSENT_DENIED
+    assert error["details"] == {"reason": "project_grant_covers_target"}
+    assert not STUB_CALLS
+    stream = dispatch(server, "tools/call", params, capabilities=ELICITATION_FORM_CAPS)
+    assert not drain_stream(stream, 2)[0]["result"].get("isError")
+
+
 def test_project_change_invalidates_signed_consent_retry(project_server):
     server, project = project_server
     _reset_dispatcher_for_tests()
@@ -1332,7 +1412,7 @@ def test_resource_read_queued_before_last_revocation_does_not_fall_back(project_
     gui_dispatch.process_gui_tasks(reschedule=False)
     thread.join(timeout=5.0)
     assert "response" not in result
-    assert result["error"].code == protocol.INTERNAL_ERROR
+    assert result["error"].code == protocol.INVALID_REQUEST
     assert "approved project changed" in result["error"].message
     assert doc.FileName not in str(result["error"].data)
 
@@ -1371,17 +1451,33 @@ def test_queued_path_rechecks_partial_revocation_before_effects(project_server):
     another = project.parent / "another"
     another.mkdir()
     server.approve_project_folder(str(another))
-    op = server._register_operation(
-        "new_document", kind="blocking", task_id=None, principal=PRINCIPAL, deadline_s=10
-    )
-    ctx = server_module._OpContext(server, operation=op, approved_target=None)
-    server.revoke_project_folder(str(project))
+    gui_dispatch.initialize()
+    gui_dispatch._waker = None
+    effects = []
 
-    assert not op.cancel_event.is_set()  # no target has been resolved yet
-    with pytest.raises(protocol.ToolError) as excinfo:
+    def create(ctx, _arguments):
         ctx.require_working_folder()
-    assert excinfo.value.code == protocol.PATH_NOT_ALLOWED
-    assert "working folder" in excinfo.value.message
+        effects.append("created")
+        return {}
+
+    server._preflights.pop("new_document", None)  # This tool requires no consent.
+    server._handlers["new_document"] = create
+    stream = dispatch(server, "tools/call", {"name": "new_document"})
+    assert wait_until(lambda: gui_dispatch.pending_count() == 1)
+    server.revoke_project_folder(str(project))
+    gui_dispatch.process_gui_tasks(reschedule=False)
+    result = drain_stream(stream, 2)[0]["result"]
+    error = result["structuredContent"]["error"]
+    assert error["code"] == protocol.PATH_NOT_ALLOWED
+    assert "working folder" in error["message"]
+    assert effects == []
+
+    # Later calls can still use an absolute path but cannot guess a new base.
+    assert server.canonical_path(str(another / "part.step")) == str(another / "part.step")
+    with pytest.raises(protocol.ToolError, match="Select a working folder"):
+        server.canonical_path("part.step")
+    with pytest.raises(protocol.ToolError, match="outside the approved project folders"):
+        server.canonical_path(str(project / "part.step"))
 
 
 def test_roots_update_prunes_grants_and_cached_document_types(project_server):
@@ -1419,6 +1515,9 @@ def test_discovery_cache_survives_working_folder_change_but_not_save_as(project_
     server._publish_capability_probe(probe, admitted)
     server.set_working_folder(str(another))
     assert server._capability_snapshot()["supportedTypesDocument"] == doc.Name
+    server_module._DocumentObserver(server).slotFinishSaveDocument(doc, doc.FileName)
+    assert server._capability_snapshot()["supportedTypesDocument"] == doc.Name
+    probe = server._probe_capabilities(admitted, None)
 
     doc.FileName = str(project.parent / "Moved.FCStd")
     server_module._DocumentObserver(server).slotFinishSaveDocument(doc, doc.FileName)
@@ -1434,6 +1533,55 @@ def test_discovery_cache_survives_working_folder_change_but_not_save_as(project_
             },
         )["result"]["structuredContent"]["capabilities"]
         assert doc.Name not in str(result)
+
+
+def test_stop_clears_grants_even_without_a_working_folder(project_server):
+    server, project = project_server
+    another = project.parent / "another"
+    another.mkdir()
+    server.approve_project_folder(str(another))
+    server.revoke_project_folder(str(project))
+    assert server.project_root is None and server.project_restricted
+    scope = server._project
+    assert not server.stop()["projectFolders"]
+    assert not server._request_project_is_valid(scope)
+
+
+def test_fem_load_checks_scope_and_roots_even_without_an_initial_grant(tmp_path):
+    server = make_server()
+    server._state = "running"
+    server.settings["allowed_roots"] = [str(tmp_path)]
+    server.settings["recovery_directory"] = str(tmp_path)
+    op = server._register_operation(
+        "run_fem", kind="task", task_id=None, principal=PRINCIPAL, deadline_s=10
+    )
+    ctx = server_module._OpContext(server, operation=op, approved_target=None)
+    working_dir = str(tmp_path / "scratch")
+    ctx.check_fem_working_directory(working_dir)
+    server.apply_settings(server.settings | {"allowed_roots": [str(tmp_path / "other")]})
+    with pytest.raises(protocol.ToolError) as narrowed:
+        ctx.check_fem_working_directory(working_dir)
+    assert narrowed.value.code == protocol.PATH_NOT_ALLOWED
+    server.apply_settings(server.settings | {"allowed_roots": [str(tmp_path)]})
+    server.approve_project_folder(str(tmp_path))
+    with pytest.raises(protocol.ToolError) as restricted:
+        ctx.check_fem_working_directory(working_dir)
+    assert restricted.value.details == {"reason": "project_changed"}
+
+
+def test_warning_suppression_updates_live_profile_without_replacing_credentials(tmp_path):
+    settings_path = tmp_path / "mcp-settings.json"
+    server = server_module.Server(settings_path=str(settings_path))
+    original = dict(server.settings)
+
+    server.suppress_project_trust_warning()
+
+    expected = original | {"show_project_trust_warning": False}
+    assert server.settings == expected
+    assert server_module.load_settings(settings_path) == expected
+    applied = server.apply_settings(original)
+    assert "show_project_trust_warning" in applied["applied"]
+    assert server.settings["show_project_trust_warning"]
 
 
 def test_ending_project_revokes_already_admitted_operations(project_server):
@@ -1488,7 +1636,7 @@ def test_revoking_one_folder_preserves_work_in_the_other(project_server):
     removed, retained = contexts
     assert removed.cancel_event.is_set()
     assert not retained.cancel_event.is_set()
-    assert server.project_root == str(other)
+    assert server.project_root is None
     assert retained.canonical_path(str(other / "part.step")) == str(other / "part.step")
 
     server.approve_project_folder(str(project))
@@ -1511,7 +1659,7 @@ def test_revoking_nested_folder_preserves_access_through_approved_parent(project
 
     server.revoke_project_folder(str(nested))
     assert not op.cancel_event.is_set()
-    assert server.project_root == str(project)
+    assert server.project_root is None
     assert ctx.canonical_path("part.step") == path == str(nested / "part.step")
 
 
@@ -1587,6 +1735,32 @@ def test_agent_request_reuses_parent_grant_without_prompt(project_server, monkey
     result = drain_stream(stream, 2)[0]["result"]
     assert result["structuredContent"]["alreadyApproved"] is True
     assert result["structuredContent"]["projectFolders"] == [str(project)]
+
+
+def test_folder_nomination_reuses_only_admitted_grants_after_a_change(project_server, monkeypatch):
+    server, project = project_server
+    op = server._register_operation(
+        "request_project_folder", kind="blocking", task_id=None, principal=PRINCIPAL, deadline_s=10
+    )
+    ctx = server_module._OpContext(server, operation=op, approved_target=None)
+    another = project.parent / "another"
+    another.mkdir()
+    server.approve_project_folder(str(another))
+    server.set_working_folder(str(another))
+    monkeypatch.setattr(
+        server_module.gui_approval,
+        "confirm_project_folder",
+        lambda *_a, **_kw: pytest.fail("prompted"),
+    )
+    result = server._tool_request_project_folder(
+        ctx, {"path": str(project), "reason": "Use the existing project"}
+    )
+    assert result["alreadyApproved"]
+    assert result["projectFolders"] == [str(project)]
+    assert result["projectRoot"] == str(project)
+    with pytest.raises(protocol.ToolError) as excinfo:
+        server._tool_request_project_folder(ctx, {"path": str(another), "reason": "Other project"})
+    assert excinfo.value.details == {"reason": "project_changed"}
 
 
 def test_stale_folder_approval_cannot_change_the_current_grants(project_server, monkeypatch):

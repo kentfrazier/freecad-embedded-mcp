@@ -84,6 +84,7 @@ def test_project_recovery_requires_the_scoped_path_check(tmp_path: Path) -> None
 
     ctx = SimpleNamespace(
         project_root=str(project),
+        project_restricted=True,
         settings={"recovery_directory": str(outside)},
         canonical_path=canonical_path,
     )

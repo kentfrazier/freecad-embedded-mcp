@@ -355,7 +355,7 @@ def _context_selection(ctx: Any) -> tuple[dict[str, Any], set[str]]:
     # and forces the count to null.
     rows: list[tuple[Any, Any, bool]] = []
     known_count = 0
-    in_project = getattr(ctx, "project_root", None) is not None
+    in_project = ctx.project_restricted
     for so in selection_objects:
         if in_project:
             try:
@@ -446,7 +446,7 @@ def inspect_user_context(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     """
 
     unavailable: set[str] = set()
-    in_project = getattr(ctx, "project_root", None) is not None
+    in_project = ctx.project_restricted
 
     active_document: dict[str, Any] | None = None
     active_doc = None
@@ -528,6 +528,7 @@ def inspect_user_context(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
             unavailable.add("activeView")
             view = None
     except Exception:
+        view = None
         unavailable.add("activeView")
     active_view: dict[str, Any] | None = None
     if view is not None:

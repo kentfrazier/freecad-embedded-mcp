@@ -55,6 +55,7 @@ from mcp_server.protocol import (
     GUI_DISPATCH_STUCK,
     INTERNAL_ERROR,
     INVALID_PARAMS,
+    INVALID_REQUEST,
     METHOD_NOT_FOUND,
     OBJECT_NOT_FOUND,
     PATH_NOT_ALLOWED,
@@ -452,8 +453,8 @@ class _DocumentObserver:
         """Bump the generation and publish a resource update after a save."""
         self._server._on_document_event(doc, bump=True, publish=True)
         # Save As can move the probe source outside the grant that exposed it.
-        if self._server.project_root is not None:
-            self._server._invalidate_capabilities_for_document(doc)
+        if self._server.project_restricted:
+            self._server._invalidate_capabilities_for_document(doc, saved=True)
 
     def slotUndoDocument(self, doc) -> None:
         """Bump the generation and publish a resource update after an undo."""
@@ -517,8 +518,12 @@ class _ProjectContext:
     def project_root(self) -> str | None:
         return self.project.root
 
+    @property
+    def project_restricted(self) -> bool:
+        return bool(self.project.folders)
+
     def _record_path(self, path: str) -> None:
-        if self.operation is not None and self.project_root is not None:
+        if self.operation is not None and self.project_restricted:
             with self._server._ops_lock:
                 self.operation.project_paths.add(path)
 
@@ -527,11 +532,13 @@ class _ProjectContext:
         self._record_path(resolved)
         return resolved
 
-    def require_working_folder(self) -> str:
-        """Validate the admitted relative-path base and track it for cancellation."""
+    def require_working_folder(self) -> str | None:
+        """Return the admitted base if restricted, tracking it for cancellation."""
+        if not self.project_restricted:
+            return None
         root = self.project_root
         if root is None:
-            raise ToolError(PATH_NOT_ALLOWED, "Request approval for a project folder first.")
+            raise ToolError(PATH_NOT_ALLOWED, "Select a working folder before this operation.")
         try:
             return self.canonical_path(root)
         except ToolError as exc:
@@ -543,9 +550,14 @@ class _ProjectContext:
                 {"path": root},
             ) from exc
 
+    def check_fem_working_directory(self, path: str) -> None:
+        """Recheck the admitted scope and the scratch directory before native loading."""
+        self._server._check_project(self.project)
+        self._server.canonical_path(path, project=self.project, recovery=False)
+
     def require_document(self, name: str) -> Any:
         doc = self._server.require_document(name, project=self.project)
-        if self.project_root is not None:
+        if self.project_restricted:
             path = self._server._project_document_path(doc)
             if path is not None:
                 self._record_path(path)
@@ -1024,6 +1036,11 @@ class Server:
         """The working folder for new requests."""
         return self._project.root
 
+    @property
+    def project_restricted(self) -> bool:
+        """Whether shared project grants currently restrict this server."""
+        return bool(self._project.folders)
+
     def _retained_folders(self, project: _ProjectScope) -> tuple[_FolderGrant, ...]:
         return project.retained_folders(self._project)
 
@@ -1069,10 +1086,13 @@ class Server:
         expected_project: _ProjectScope | None = None,
     ) -> _ProjectScope:
         """Add a local GUI grant and return the committed scope."""
+        roots = self._configured_roots()
+        if self.project_folder(approved_directory) != approved_directory:
+            raise ToolError(CONSENT_DENIED, "The project folder changed. Approve it again.")
         with self._state_lock, self._ops_lock:
             self._check_project_change(approved_operation, expected_project)
-            if self.project_folder(approved_directory) != approved_directory:
-                raise ToolError(CONSENT_DENIED, "The project folder changed. Approve it again.")
+            if roots != self._configured_roots():
+                raise ToolError(CONSENT_DENIED, "Allowed roots changed. Approve the folder again.")
             current = self._project
             if any(grant.root == approved_directory for grant in current.folders):
                 return current
@@ -1166,7 +1186,7 @@ class Server:
     def document_in_scope(self, doc: Any, *, project: _ProjectScope | None = None) -> bool:
         """Check saved paths or the native identity of a project-created untitled document."""
         project = project or self._project
-        if project.root is None:
+        if not project.folders:
             return True
         if doc is None:
             return False
@@ -1215,26 +1235,32 @@ class Server:
                 {"reason": "document_solving", "document": identity},
             )
 
-    def canonical_path(self, path: Any, *, project: _ProjectScope | None = None) -> str:
+    def canonical_path(
+        self, path: Any, *, project: _ProjectScope | None = None, recovery: bool = True
+    ) -> str:
         """Resolve a path within allowed roots and any retained project grants.
 
         Relative project paths use the admitted working folder. Only outside
         project mode is an existing absolute recovery directory implicitly allowed.
         """
-
         if not isinstance(path, str) or not path:
             raise ToolError(VALIDATION_FAILED, "path must be a non-empty string")
         project = project or self._project
-        project_root = project.root
         resolved = os.path.expanduser(path)
-        if project_root is not None:
-            resolved = os.path.join(project_root, resolved)
-        real = self._allowed_path(resolved, recovery=project_root is None)
-        if project_root is not None and not self._project_contains(real, project):
+        if project.folders and not os.path.isabs(resolved):
+            if project.root is None:
+                raise ToolError(
+                    PATH_NOT_ALLOWED,
+                    "Select a working folder or use an absolute path.",
+                    {"path": path},
+                )
+            resolved = os.path.join(project.root, resolved)
+        real = self._allowed_path(resolved, recovery=recovery and not project.folders)
+        if project.folders and not self._project_contains(real, project):
             raise ToolError(
                 PATH_NOT_ALLOWED,
                 f"path is outside the approved project folders: {path}",
-                {"path": path},
+                {"path": real},
             )
         return real
 
@@ -1316,17 +1342,28 @@ class Server:
             except Exception:
                 pass  # observer callbacks must never raise into FreeCAD
 
-    def _invalidate_capabilities_for_document(self, doc: Any) -> None:
-        """Retire a saved or closed probe source without exposing its former name."""
+    def _invalidate_capabilities_for_document(self, doc: Any, *, saved: bool = False) -> None:
+        """Retire a closed or moved probe source without exposing its former name."""
         try:
             name = str(doc.Name)
         except Exception:
             name = None
+        path = None
+        if saved:
+            try:
+                resolved = self._project_document_path(doc)
+                if resolved is not None:
+                    path = self._allowed_path(resolved, recovery=False)
+            except (ToolError, AttributeError, ReferenceError, RuntimeError, OSError):
+                pass
         with self._capabilities_lock:
-            # Reject a probe still in transit even if it is not the cached source.
+            # A probe in flight may have captured the document before this event.
             self._capabilities_epoch += 1
             snapshot = self._static_capabilities
-            if snapshot and name is not None and snapshot.get("supportedTypesDocument") == name:
+            if not snapshot or name is None or snapshot.get("supportedTypesDocument") != name:
+                return
+            folders, _roots = self._capabilities_visibility
+            if path is None or not any(path_in_root(path, grant.root) for grant in folders):
                 self._static_capabilities = self._without_document_types(snapshot)
 
     @staticmethod
@@ -1516,12 +1553,11 @@ class Server:
                     error["details"] = exc.details
                 return {}, error
 
+    def _configured_roots(self) -> tuple[str, ...]:
+        return tuple(self.settings.get("allowed_roots") or ())
+
     def _project_visibility(self, project: _ProjectScope) -> _ProjectVisibility:
-        roots = tuple(
-            os.path.realpath(os.path.expanduser(root))
-            for root in self.settings.get("allowed_roots") or ()
-        )
-        return self._retained_folders(project), roots
+        return self._retained_folders(project), self._configured_roots()
 
     def _checked_project_visibility(self, project: _ProjectScope) -> _ProjectVisibility:
         self._check_project(project)
@@ -1557,7 +1593,7 @@ class Server:
             doc = docs[min(docs)] if docs else None
         snapshot = (
             _capture_static_capabilities(fallback_document=False)
-            if doc is None and project.root is not None
+            if doc is None and project.folders
             else _capture_static_capabilities(doc)
         )
         return _CapabilityProbe(snapshot, visibility, epoch)
@@ -1703,14 +1739,15 @@ class Server:
         if not reason:
             raise ToolError(VALIDATION_FAILED, "Explain why the project folder is needed.")
         directory = self.project_folder(path)
+        admitted = ctx.project
         with self._state_lock:
-            self._check_project(ctx.project)
-            current = self._project
-            covered = self._project_contains(directory, ctx.project)
-            if covered:
-                # A no-op still has to satisfy the operation and scope guards.
-                self._check_project_change(ctx.operation, ctx.project)
-                committed = current
+            self._check_project(admitted)
+            self._check_approval_active(ctx.operation)
+            folders = self._retained_folders(admitted)
+            covered = any(path_in_root(directory, grant.root) for grant in folders)
+            if not covered:
+                self._check_project_change(ctx.operation, admitted)
+        committed = admitted
         if not covered:
             approved, suppress_warning = gui_approval.confirm_project_folder(
                 self.Gui,
@@ -1723,7 +1760,7 @@ class Server:
             if approved is not True:
                 raise ToolError(CONSENT_DENIED, "FreeCAD approval declined", {"reason": "declined"})
             committed = self.approve_project_folder(
-                directory, approved_operation=ctx.operation, expected_project=current
+                directory, approved_operation=ctx.operation, expected_project=admitted
             )
             if suppress_warning:
                 try:
@@ -1732,8 +1769,9 @@ class Server:
                     FreeCAD.Console.PrintError(
                         f"[MCP] Could not save the project warning preference: {exc}\n"
                     )
+            folders = committed.folders
         result = {"folder": directory, "alreadyApproved": covered}
-        self._add_project_metadata(result, committed, committed.folders)
+        self._add_project_metadata(result, committed, folders)
         return result
 
     # -- tools/call -------------------------------------------------------
@@ -1853,7 +1891,7 @@ class Server:
 
     def _project_covers(self, project: _ProjectScope, name: str, target: dict | None) -> bool:
         """Only allow the directory grant to cover structured file operations."""
-        if project.root is None or target is None or not target.get("requires_consent"):
+        if not project.folders or target is None or not target.get("requires_consent"):
             return False
         path = target.get("path")
         if not isinstance(path, str) or not self._project_contains(path, project):
@@ -1913,6 +1951,13 @@ class Server:
                 )
             except ToolError as exc:
                 reason = (exc.details or {}).get("reason")
+                if reason == "target_changed" and covered:
+                    raise ToolError(
+                        CONSENT_DENIED,
+                        "A folder grant now covers this target. "
+                        "Retry without requestState or inputResponses.",
+                        {"reason": "project_grant_covers_target"},
+                    ) from exc
                 if (
                     reason == "target_changed"
                     and target
@@ -2923,8 +2968,15 @@ class Server:
         with self._direct_gui_scope("resources/read:freecad://documents") as rejection:
             if rejection is not None:
                 raise ProtocolError(INTERNAL_ERROR, rejection.error)
+
+            def read():
+                try:
+                    return self._read_documents(project)
+                except ToolError as exc:
+                    return exc
+
             outcome = gui_dispatch.dispatch_to_gui(
-                lambda: self._read_documents(project),
+                read,
                 timeout=_RESOURCE_READ_TIMEOUT_S,
                 operation_name="resources/read:freecad://documents",
                 on_finished=lambda _outcome: self._maybe_finish_draining(),
@@ -2935,6 +2987,8 @@ class Server:
                     INTERNAL_ERROR, f"resource read failed: {outcome.error}", details
                 )
             documents = outcome.value
+            if isinstance(documents, ToolError):
+                raise ProtocolError(INVALID_REQUEST, documents.message, documents.details)
             # Native ReadResourceResult: one JSON content entry whose text is
             # the compact document listing. Live document data: ttl 0, private.
             result = complete_result(
@@ -3106,8 +3160,7 @@ class Server:
                 was_running = False
             else:
                 self._state = "draining"
-                if self.project_root is not None:
-                    self._project = _ProjectScope(revision=self._project.revision + 1)
+                self._project = self._project.with_folders(())
                 self._shutdown_in_progress = True
                 was_running = True
         if not was_running:
@@ -3197,32 +3250,40 @@ class Server:
         per tier as ``{"applied": [...], "restartRequired": [...]}``.
         """
 
-        with self._settings_lock, self._state_lock, self._ops_lock:
-            previous = self._enabled_tool_names()
+        with self._settings_lock:
             old = self.settings
             active = dict(new_settings)
             # Bind-time transport values stay active until a restart.
             for key in _RESTART_SETTINGS_KEYS:
                 if key in old:
                     active[key] = old[key]
-            self.settings = active
             roots_changed = old.get("allowed_roots") != active.get("allowed_roots")
-            if roots_changed:
-                project = self._project
-                roots = self._project_visibility(project)[1]
-                folders = tuple(
-                    grant
-                    for grant in project.folders
-                    if any(path_in_root(grant.root, root) for root in roots)
+            roots = (
+                tuple(
+                    os.path.realpath(os.path.expanduser(root))
+                    for root in active.get("allowed_roots") or ()
                 )
-                self._change_project(project.with_folders(folders))
-                with self._capabilities_lock:
-                    self._capabilities_epoch += 1
-                    if self._static_capabilities:
-                        self._static_capabilities = self._without_document_types(
-                            self._static_capabilities
-                        )
-            changed_tools = previous != self._enabled_tool_names()
+                if roots_changed
+                else ()
+            )
+            with self._state_lock, self._ops_lock:
+                previous = self._enabled_tool_names()
+                self.settings = active
+                if roots_changed:
+                    project = self._project
+                    folders = tuple(
+                        grant
+                        for grant in project.folders
+                        if any(path_in_root(grant.root, root) for root in roots)
+                    )
+                    self._change_project(project.with_folders(folders))
+                    with self._capabilities_lock:
+                        self._capabilities_epoch += 1
+                        if self._static_capabilities:
+                            self._static_capabilities = self._without_document_types(
+                                self._static_capabilities
+                            )
+                changed_tools = previous != self._enabled_tool_names()
         if changed_tools:
             self._registry.publish_tools_list_changed()
         if roots_changed:
@@ -3897,7 +3958,7 @@ def _request_project_folder_definition() -> dict:
                 "projectRoot": {"type": "string"},
                 "projectFolders": {"type": "array", "items": {"type": "string"}},
             },
-            "required": ["folder", "alreadyApproved", "projectRoot", "projectFolders"],
+            "required": ["folder", "alreadyApproved", "projectFolders"],
             "additionalProperties": False,
         },
     }

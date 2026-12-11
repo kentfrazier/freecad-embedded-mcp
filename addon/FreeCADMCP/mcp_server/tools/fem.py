@@ -38,7 +38,6 @@ from collections.abc import Callable
 from typing import Any
 
 from mcp_server.protocol import (
-    CONSENT_DENIED,
     OBJECT_NOT_FOUND,
     PATH_NOT_ALLOWED,
     SERVER_BUSY,
@@ -334,8 +333,7 @@ def run_fem(ctx: Any, arguments: dict[str, Any]) -> Any:
             details=prereq,
         )
 
-    if getattr(ctx, "project_root", None) is not None:
-        ctx.require_working_folder()
+    project_root = ctx.require_working_folder()
     solver, created_solver = _prepare_solver(ctx, doc, analysis)
 
     # The working directory exists only after every document mutation has
@@ -343,7 +341,7 @@ def run_fem(ctx: Any, arguments: dict[str, Any]) -> Any:
     # failure here is a post-commit failure: when this call created the
     # solver, it remains committed, so the error reports may_have_changed.
     try:
-        working_dir = _create_working_directory(ctx)
+        working_dir = _create_working_directory(ctx, project_root)
     except ToolError as exc:
         if created_solver:
             details = dict(exc.details or {})
@@ -556,7 +554,7 @@ def _check_analysis_members(analysis: Any, solver: Any, mesh: Any) -> None:
         )
 
 
-def _create_working_directory(ctx: Any) -> str:
+def _create_working_directory(ctx: Any, project_root: str | None) -> str:
     """Create a fem_mcp_* directory in the working folder or an allowed root.
 
     Created before ``CalculiXTools`` construction so the native working
@@ -564,9 +562,8 @@ def _create_working_directory(ctx: Any) -> str:
     mutation has committed, so a rolled-back preparation never leaves a
     directory behind.
     """
-    project_root = getattr(ctx, "project_root", None)
     if project_root is not None:
-        roots = [ctx.require_working_folder()]
+        roots = [project_root]
     else:
         roots = list((getattr(ctx, "settings", None) or {}).get("allowed_roots") or [])
     if not roots:
@@ -577,7 +574,7 @@ def _create_working_directory(ctx: Any) -> str:
     last_error: OSError | None = None
     for root in roots:
         try:
-            return tempfile.mkdtemp(prefix="fem_mcp_", dir=root)
+            return tempfile.mkdtemp(prefix="fem_mcp_", dir=os.path.realpath(root))
         except OSError as exc:
             last_error = exc
     location = (
@@ -722,12 +719,18 @@ class _FemSolve:
 
     def _guard_before_load(self) -> None:
         """Validate the inputs immediately before the native loader reads results."""
-        if self._cancel_requested():
+        try:
+            self.ctx.check_fem_working_directory(self.working_dir)
+        except ToolError as exc:
             raise ToolError(
-                CONSENT_DENIED, "FEM result loading was cancelled.", {"reason": "cancelled"}
-            )
-        if getattr(self.ctx, "project_root", None) is not None:
-            self.ctx.canonical_path(self.working_dir)
+                VALIDATION_FAILED,
+                f"FEM results were not loaded: {exc.message}",
+                details={
+                    "reason": "working_directory_unavailable",
+                    "working_dir": self.working_dir,
+                    "cancellation_requested": self._cancel_requested(),
+                },
+            ) from exc
         try:
             # Existence first: a closed document is never interrogated for
             # identity, and a same-name reopen resolves to the new document

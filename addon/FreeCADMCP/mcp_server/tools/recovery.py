@@ -238,7 +238,7 @@ def _require_recovery_directory(ctx: Any) -> str:
             {"path": directory},
         )
     real = os.path.realpath(expanded)
-    if getattr(ctx, "project_root", None) is not None:
+    if getattr(ctx, "project_restricted", False):
         # Agent-driven edits can trigger checkpoints. Keep those writes within
         # the grant even when the operator configured a shared recovery folder.
         try:

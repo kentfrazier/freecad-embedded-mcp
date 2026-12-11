@@ -114,6 +114,8 @@ def _indicator_state(status: dict) -> dict:
             text = "MCP: Running (Local only)"
         if project := status.get("projectRoot"):
             text += f" · {os.path.basename(project) or project}"
+        elif status.get("projectFolders"):
+            text += _tr(" · No working folder")
     elif state == "starting":
         text = "MCP: Starting"
     elif state == "draining":
@@ -264,10 +266,10 @@ class McpUiController(QtCore.QObject):
             f"Dispatch health: {gui.get('state', 'unknown')}",
             f"Pending operations: {int(status.get('pendingOperations') or 0)}",
         ]
-        if project := status.get("projectRoot"):
-            count = len(status.get("projectFolders", (project,)))
+        if approved := status.get("projectFolders"):
+            project = status.get("projectRoot") or _tr("No working folder selected")
             lines.append(f"Working folder: {project}")
-            lines.append(f"Approved project folders: {count}")
+            lines.append(f"Approved project folders: {len(approved)}")
         if _restart_required(self._settings, status):
             lines.append("Restart required to apply saved connection settings")
         return "\n".join(lines)
@@ -688,7 +690,7 @@ def _approve_project_folder(server, window) -> None:
         approved, suppress_warning = gui_approval.confirm_project_folder(
             FreeCADGui, directory, show_warning=show_warning, parent=window
         )
-    except (SettingsError, ToolError) as exc:
+    except ToolError as exc:
         _warn(str(exc), parent=window)
         return
     if not approved:
@@ -763,6 +765,8 @@ class ManageProjectFoldersCommand:
                         "access through {folder}."
                     ).format(folder=max(parents, key=len))
                 )
+            elif approved and status["projectRoot"] is None:
+                note.setText(_tr("Select a working folder to use relative paths."))
             else:
                 note.setText(_tr("Relative paths use the working folder."))
 
@@ -826,11 +830,11 @@ class EndProjectAccessCommand:
         }
 
     def IsActive(self):
-        return mcp_server_module.server_status().get("projectRoot") is not None
+        return bool(mcp_server_module.server_status().get("projectFolders"))
 
     def Activated(self):
         server = mcp_server_module.get_server()
-        if server is not None and server.project_root is not None:
+        if server is not None and server.project_restricted:
             try:
                 server.revoke_project_folder()
             except ToolError as exc:
@@ -1013,8 +1017,8 @@ class MCPSettingsCommand:
         if "saved" not in outcome:
             return
         saved = outcome["saved"]
-        _controller_settings_changed()
         applied = mcp_server_module.apply_settings(saved)
+        _controller_settings_changed()
         _report_message(
             "[MCP] Settings saved: port "
             f"{saved['port']}; auto-start "
