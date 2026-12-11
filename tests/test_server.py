@@ -2866,6 +2866,7 @@ class FakeHTTP:
         port,
         allowed_ips,
         remote_enabled=False,
+        authenticate=None,
         service_hook=None,
     ):
         self.dispatch = dispatch
@@ -4075,3 +4076,93 @@ def test_server_stop_cancels_pending_approval(lifecycle, monkeypatch):
     assert wait_until(lambda: bool(GUI_CLEANUPS))
     run_gui_cleanups()
     assert server.status()["state"] == "stopped"
+
+
+def test_agent_grants_and_revocation_follow_the_authenticated_session(tmp_path, monkeypatch):
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    )
+    server._state = "running"
+    _reset_dispatcher_for_tests()
+    monkeypatch.setattr(
+        server_module, "load_settings", lambda: {"show_project_trust_warning": True}
+    )
+    alpha = server.create_agent_session("Alpha")
+    beta = server.create_agent_session("Beta")
+    a_dir = tmp_path / "alpha"
+    b_dir = tmp_path / "beta"
+    a_dir.mkdir()
+    b_dir.mkdir()
+    prompts = []
+
+    def confirm(_gui, folder, *, session_label, **kwargs):
+        prompts.append((folder, session_label))
+        return True, False
+
+    monkeypatch.setattr(server_module.gui_approval, "confirm_project_folder", confirm)
+
+    def call(session_id, method, params):
+        return server.dispatch(validated_view(method, params), f"agent:{session_id}", session_id)
+
+    granted = call(
+        alpha,
+        "tools/call",
+        {
+            "name": "request_project_folder",
+            "arguments": {"path": str(a_dir), "reason": "Edit parts"},
+        },
+    )
+    assert drain_stream(granted, 2)[0]["result"]["structuredContent"]["sessionId"] == alpha
+    assert prompts == [(str(a_dir), f"Alpha ({alpha[:8]})")]
+
+    server.approve_project_folder(str(b_dir), session_id=beta)
+    with pytest.raises(protocol.ToolError) as overlapping:
+        server.approve_project_folder(str(tmp_path), session_id=beta)
+    assert overlapping.value.details == {"reason": "project_overlap"}
+
+    uri = "freecad://documents"
+    streams = {
+        session: call(
+            session, "subscriptions/listen", {"notifications": {"resourceSubscriptions": [uri]}}
+        )
+        for session in (alpha, beta)
+    }
+    for stream in streams.values():
+        assert stream.events.get(timeout=0)["method"] == "notifications/subscriptions/acknowledged"
+
+    projects = [server._current_project(session) for session in (alpha, beta)]
+    ops = [
+        server._register_operation(
+            "export",
+            kind="task",
+            task_id=None,
+            principal=f"agent:{project.session_id}",
+            deadline_s=10,
+            project=project,
+        )
+        for project in projects
+    ]
+    alpha_context, beta_context = [
+        server_module._OpContext(server, operation=op, approved_target=None) for op in ops
+    ]
+    part = FakeDoc("AlphaPart")
+    FC_STATE["documents"][part.Name] = part
+    alpha_context.track_new_document(part)
+    assert alpha_context.require_document(part.Name) is part
+    with pytest.raises(protocol.ToolError) as foreign_doc:
+        beta_context.require_document(part.Name)
+    assert foreign_doc.value.code == protocol.DOCUMENT_NOT_FOUND
+    with pytest.raises(protocol.ToolError) as foreign_path:
+        beta_context.canonical_path(str(a_dir / "part.FCStd"))
+    assert foreign_path.value.code == protocol.PATH_NOT_ALLOWED
+    assert streams[alpha].events.get(timeout=0)["params"]["uri"] == uri
+    with pytest.raises(queue.Empty):
+        streams[beta].events.get(timeout=0)
+
+    server.revoke_agent_session(alpha)
+    assert ops[0].cancel_event.is_set()
+    assert not ops[1].cancel_event.is_set()
+    assert streams[alpha].events.get(timeout=0) is None
+    with pytest.raises(queue.Empty):
+        streams[beta].events.get(timeout=0)
+    assert beta_context.canonical_path("part.FCStd") == str(b_dir / "part.FCStd")

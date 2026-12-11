@@ -35,6 +35,7 @@ _DETAILS_COMMAND = "Connection_Details"
 _SETTINGS_COMMAND = "MCP_Settings"
 _MANAGE_PROJECTS_COMMAND = "Manage_Project_Folders"
 _END_PROJECT_COMMAND = "End_Project_Access"
+_AGENT_SESSIONS_COMMAND = "Manage_Agent_Sessions"
 
 _STATUSBAR_MESSAGE_MS = 5000
 
@@ -180,6 +181,8 @@ def _restart_required(saved: dict | None, status: dict) -> list[str]:
         pending.append("allowed IPs")
     if saved.get("port") != connection.get("configured_port"):
         pending.append("port")
+    if bool(saved.get("require_agent_sessions")) != bool(connection.get("require_agent_sessions")):
+        pending.append("agent sessions")
     return pending
 
 
@@ -516,6 +519,7 @@ def _connection_details(status: dict, saved: dict | None) -> dict:
             "remote_enabled": saved.get("remote_enabled", False),
             "allowed_ips": saved.get("allowed_ips", ""),
             "configured_port": saved.get("port"),
+            "require_agent_sessions": saved.get("require_agent_sessions", False),
         }
     network_active = bool(connection.get("remote_enabled"))
     configured_port = connection.get("configured_port")
@@ -525,6 +529,7 @@ def _connection_details(status: dict, saved: dict | None) -> dict:
     return {
         "state": state or "stopped",
         "mode": mode,
+        "agent_sessions": bool(connection.get("require_agent_sessions")),
         "bind_address": "0.0.0.0" if network_active else "127.0.0.1",
         "allowed_ips": (
             str(connection.get("allowed_ips") or "(any host - open)")
@@ -574,7 +579,9 @@ class ConnectionDetailsCommand:
             key = "token" if saved.get("remote_enabled") else "local_token"
             saved_token = saved.get(key, "")
         token = active.connection_token() if active is not None else saved_token
-        if saved_token and token != saved_token and not model["restart_required"]:
+        if model["agent_sessions"]:
+            token = ""
+        elif saved_token and token != saved_token and not model["restart_required"]:
             model["restart_required"].append("authentication")
 
         parent = _main_window()
@@ -601,7 +608,12 @@ class ConnectionDetailsCommand:
         token_field.setEchoMode(QtWidgets.QLineEdit.Password)
         token_field.setText(token)
         if not token:
-            token_field.setPlaceholderText(_tr("Available after the server starts"))
+            hint = (
+                "Copy a credential from Manage Agent Sessions"
+                if model["agent_sessions"]
+                else "Available after the server starts"
+            )
+            token_field.setPlaceholderText(_tr(hint))
 
         reveal = QtWidgets.QCheckBox(_tr("Reveal"), dialog)
         reveal.setChecked(False)
@@ -677,18 +689,23 @@ class ConnectionDetailsCommand:
 # ---------------------------------------------------------------------------
 
 
-def _approve_project_folder(server, window) -> None:
+def _approve_project_folder(server, window, session_id=None) -> None:
     """Show the folder picker and the one-time local trust decision."""
-    folder = QtWidgets.QFileDialog.getExistingDirectory(
-        window, _tr("Choose Project Folder"), server.project_root or os.path.expanduser("~")
-    )
-    if not folder:
-        return
     try:
+        root = server.project_status(session_id)["projectRoot"]
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            window, _tr("Choose Project Folder"), root or os.path.expanduser("~")
+        )
+        if not folder:
+            return
         directory = server.project_folder(folder)
         show_warning = server.settings.get("show_project_trust_warning", True)
         approved, suppress_warning = gui_approval.confirm_project_folder(
-            FreeCADGui, directory, show_warning=show_warning, parent=window
+            FreeCADGui,
+            directory,
+            show_warning=show_warning,
+            parent=window,
+            session_label=server.agent_session_label(session_id) if session_id else None,
         )
     except ToolError as exc:
         _warn(str(exc), parent=window)
@@ -697,7 +714,7 @@ def _approve_project_folder(server, window) -> None:
         return
 
     try:
-        server.approve_project_folder(directory)
+        server.approve_project_folder(directory, session_id=session_id)
     except ToolError as exc:
         _warn(str(exc), parent=window)
         return
@@ -723,101 +740,119 @@ class ManageProjectFoldersCommand:
         }
 
     def IsActive(self):
-        return mcp_server_module.server_status()["state"] == "running"
+        status = mcp_server_module.server_status()
+        return status["state"] == "running" and not status["connection"].get(
+            "require_agent_sessions"
+        )
 
     def Activated(self):
         server = mcp_server_module.get_server()
-        if server is None or not self.IsActive():
-            return
-        dialog = QtWidgets.QDialog(_main_window())
-        dialog.setWindowTitle(_tr("Manage Project Folders"))
-        dialog.setMinimumWidth(560)
-        folders = QtWidgets.QListWidget(dialog)
-        folders.setAccessibleName(_tr("Approved project folders"))
-        note = QtWidgets.QLabel(dialog)
-        note.setTextFormat(QtCore.Qt.PlainText)
-        note.setWordWrap(True)
-        add = QtWidgets.QPushButton(_tr("Add Folder…"), dialog)
-        working = QtWidgets.QPushButton(_tr("Use as Working Folder"), dialog)
-        revoke = QtWidgets.QPushButton(_tr("Revoke"), dialog)
-        revoke_all = QtWidgets.QPushButton(_tr("Revoke All"), dialog)
+        if server is not None and self.IsActive():
+            _manage_project_folders(server, _main_window())
 
-        def selection():
-            item = folders.currentItem()
-            return item.data(QtCore.Qt.UserRole) if item is not None else None
 
-        def update_selection(*_args):
-            selected = selection()
-            status = server.status()
-            approved = status.get("projectFolders", ())
-            working.setEnabled(selected is not None and selected != status["projectRoot"])
-            revoke.setEnabled(selected is not None)
-            revoke_all.setEnabled(bool(approved))
-            parents = [
-                path
-                for path in approved
-                if selected is not None and path != selected and path_in_root(selected, path)
-            ]
-            if parents:
-                note.setText(
-                    _tr(
-                        "A parent folder also covers this directory. Revoking this entry leaves "
-                        "access through {folder}."
-                    ).format(folder=max(parents, key=len))
-                )
-            elif approved and status["projectRoot"] is None:
-                note.setText(_tr("Select a working folder to use relative paths."))
-            else:
-                note.setText(_tr("Relative paths use the working folder."))
+def _manage_project_folders(server, parent, session_id=None) -> None:
+    """Manage folder approvals for the selected session."""
+    dialog = QtWidgets.QDialog(parent)
+    title = _tr("Manage Project Folders")
+    if session_id is not None:
+        title += " — " + server.agent_session_label(session_id)
+    dialog.setWindowTitle(title)
+    dialog.setMinimumWidth(560)
+    folders = QtWidgets.QListWidget(dialog)
+    folders.setAccessibleName(_tr("Approved project folders"))
+    note = QtWidgets.QLabel(dialog)
+    note.setTextFormat(QtCore.Qt.PlainText)
+    note.setWordWrap(True)
+    add = QtWidgets.QPushButton(_tr("Add Folder…"), dialog)
+    working = QtWidgets.QPushButton(_tr("Use as Working Folder"), dialog)
+    revoke = QtWidgets.QPushButton(_tr("Revoke"), dialog)
+    revoke_all = QtWidgets.QPushButton(_tr("Revoke All"), dialog)
 
-        def refresh():
-            selected = selection()
-            status = server.status()
-            root = status["projectRoot"]
-            approved = status.get("projectFolders", ())
-            folders.clear()
-            for directory in approved:
-                label = (
-                    _tr("{folder} (Working folder)").format(folder=directory)
-                    if directory == root
-                    else directory
-                )
-                row = QtWidgets.QListWidgetItem(label, folders)
-                row.setData(QtCore.Qt.UserRole, directory)
-                if directory == (selected if selected in approved else root):
-                    folders.setCurrentItem(row)
-            update_selection()
+    def selection():
+        item = folders.currentItem()
+        return item.data(QtCore.Qt.UserRole) if item is not None else None
 
-        def change(callback):
-            try:
-                callback()
-            except ToolError as exc:
-                _warn(str(exc), parent=dialog)
-            _controller_refresh()
-            refresh()
+    def update_selection(*_args):
+        selected = selection()
+        status = server.project_status(session_id)
+        approved = status.get("projectFolders", ())
+        working.setEnabled(selected is not None and selected != status["projectRoot"])
+        revoke.setEnabled(selected is not None)
+        revoke_all.setEnabled(bool(approved))
+        parents = [
+            path
+            for path in approved
+            if selected is not None and path != selected and path_in_root(selected, path)
+        ]
+        if parents:
+            note.setText(
+                _tr(
+                    "A parent folder also covers this directory. Revoking this entry leaves "
+                    "access through {folder}."
+                ).format(folder=max(parents, key=len))
+            )
+        elif approved and status["projectRoot"] is None:
+            note.setText(_tr("Select a working folder to use relative paths."))
+        else:
+            note.setText(_tr("Relative paths use the working folder."))
 
-        def change_selected(callback):
-            directory = selection()
-            if directory is not None:
-                change(lambda: callback(directory))
+    def refresh():
+        selected = selection()
+        status = server.project_status(session_id)
+        root = status["projectRoot"]
+        approved = status.get("projectFolders", ())
+        folders.clear()
+        for directory in approved:
+            label = (
+                _tr("{folder} (Working folder)").format(folder=directory)
+                if directory == root
+                else directory
+            )
+            row = QtWidgets.QListWidgetItem(label, folders)
+            row.setData(QtCore.Qt.UserRole, directory)
+            if directory == (selected if selected in approved else root):
+                folders.setCurrentItem(row)
+        update_selection()
 
-        folders.currentItemChanged.connect(update_selection)
-        add.clicked.connect(lambda: change(lambda: _approve_project_folder(server, dialog)))
-        working.clicked.connect(lambda: change_selected(server.set_working_folder))
-        revoke.clicked.connect(lambda: change_selected(server.revoke_project_folder))
-        revoke_all.clicked.connect(lambda: change(server.revoke_project_folder))
-        close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close, parent=dialog)
-        close.rejected.connect(dialog.reject)
-        actions = QtWidgets.QHBoxLayout()
-        for button in (add, working, revoke, revoke_all):
-            actions.addWidget(button)
-        layout = QtWidgets.QVBoxLayout(dialog)
-        layout.addWidget(folders)
-        layout.addWidget(note)
-        layout.addLayout(actions)
-        layout.addWidget(close)
+    def change(callback):
+        try:
+            callback()
+        except ToolError as exc:
+            _warn(str(exc), parent=dialog)
+        _controller_refresh()
         refresh()
-        dialog.exec()
+
+    def change_selected(callback):
+        directory = selection()
+        if directory is not None:
+            change(lambda: callback(directory))
+
+    folders.currentItemChanged.connect(update_selection)
+    add.clicked.connect(lambda: change(lambda: _approve_project_folder(server, dialog, session_id)))
+    working.clicked.connect(
+        lambda: change_selected(lambda path: server.set_working_folder(path, session_id=session_id))
+    )
+    revoke.clicked.connect(
+        lambda: change_selected(
+            lambda path: server.revoke_project_folder(path, session_id=session_id)
+        )
+    )
+    revoke_all.clicked.connect(
+        lambda: change(lambda: server.revoke_project_folder(session_id=session_id))
+    )
+    close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close, parent=dialog)
+    close.rejected.connect(dialog.reject)
+    actions = QtWidgets.QHBoxLayout()
+    for button in (add, working, revoke, revoke_all):
+        actions.addWidget(button)
+    layout = QtWidgets.QVBoxLayout(dialog)
+    layout.addWidget(folders)
+    layout.addWidget(note)
+    layout.addLayout(actions)
+    layout.addWidget(close)
+    refresh()
+    dialog.exec()
 
 
 class EndProjectAccessCommand:
@@ -842,6 +877,114 @@ class EndProjectAccessCommand:
                 return
             _controller_refresh()
             _show_status_bar(_tr("MCP project folder approval ended"))
+
+
+class ManageAgentSessionsCommand:
+    """Create and revoke local credentials and manage each agent's folders."""
+
+    def GetResources(self):
+        return {
+            "MenuText": _tr("Manage Agent Sessions…"),
+            "ToolTip": _tr("Create separate credentials and manage each agent's project access"),
+            "Pixmap": _icon_path("mcp-connection.svg"),
+        }
+
+    def IsActive(self):
+        status = mcp_server_module.server_status()
+        return status["state"] == "running" and bool(
+            status["connection"].get("require_agent_sessions")
+        )
+
+    def Activated(self):
+        server = mcp_server_module.get_server()
+        if server is None or not self.IsActive():
+            return
+        dialog = QtWidgets.QDialog(_main_window())
+        dialog.setWindowTitle(_tr("Manage Agent Sessions"))
+        dialog.setMinimumWidth(520)
+        sessions = QtWidgets.QListWidget(dialog)
+        sessions.setAccessibleName(_tr("Agent sessions"))
+        add = QtWidgets.QPushButton(_tr("New Session…"), dialog)
+        copy_token = QtWidgets.QPushButton(_tr("Copy Token"), dialog)
+        folders = QtWidgets.QPushButton(_tr("Manage Folders…"), dialog)
+        revoke = QtWidgets.QPushButton(_tr("Revoke Session"), dialog)
+
+        def selected():
+            item = sessions.currentItem()
+            return item.data(QtCore.Qt.UserRole) if item is not None else None
+
+        def update_selection(*_args):
+            for button in (copy_token, folders, revoke):
+                button.setEnabled(selected() is not None)
+            copy_token.setText(_tr("Copy Token"))
+
+        def refresh(selection=None):
+            sessions.clear()
+            for session_id, label in server.agent_sessions():
+                row = QtWidgets.QListWidgetItem(f"{label} ({session_id[:8]})", sessions)
+                row.setData(QtCore.Qt.UserRole, session_id)
+                if session_id == selection:
+                    sessions.setCurrentItem(row)
+            update_selection()
+
+        def create():
+            label, accepted = QtWidgets.QInputDialog.getText(
+                dialog, _tr("New Agent Session"), _tr("Session name")
+            )
+            if accepted:
+                try:
+                    refresh(server.create_agent_session(label))
+                except ToolError as exc:
+                    _warn(str(exc))
+
+        def with_session(callback):
+            session_id = selected()
+            if session_id is not None:
+                try:
+                    callback(session_id)
+                except ToolError as exc:
+                    _warn(str(exc))
+                    refresh()
+
+        def copy(session_id):
+            token = server.agent_session_token(session_id)
+            QtWidgets.QApplication.clipboard().setText(token)
+            copy_token.setText(_tr("Copied"))
+
+        def end(session_id):
+            token = server.agent_session_token(session_id)
+            server.revoke_agent_session(session_id)
+            clipboard = QtWidgets.QApplication.clipboard()
+            if clipboard.text() == token:
+                clipboard.clear()
+            refresh()
+
+        sessions.currentItemChanged.connect(update_selection)
+        add.clicked.connect(create)
+        copy_token.clicked.connect(lambda: with_session(copy))
+        folders.clicked.connect(
+            lambda: with_session(
+                lambda session_id: _manage_project_folders(server, dialog, session_id)
+            )
+        )
+        revoke.clicked.connect(lambda: with_session(end))
+        close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close, parent=dialog)
+        close.rejected.connect(dialog.reject)
+        note = QtWidgets.QLabel(
+            _tr("Use a different token for each client. Sessions expire when the server stops."),
+            dialog,
+        )
+        note.setWordWrap(True)
+        actions = QtWidgets.QHBoxLayout()
+        for button in (add, copy_token, folders, revoke):
+            actions.addWidget(button)
+        layout = QtWidgets.QVBoxLayout(dialog)
+        layout.addWidget(note)
+        layout.addWidget(sessions)
+        layout.addLayout(actions)
+        layout.addWidget(close)
+        refresh()
+        dialog.exec()
 
 
 class MCPSettingsCommand:
@@ -885,7 +1028,7 @@ class MCPSettingsCommand:
         )
         network.setChecked(bool(settings.get("remote_enabled", False)))
         network_note = QtWidgets.QLabel(
-            _tr("All clients must present the bearer token shown in Connection Details."),
+            _tr("Each client must present its bearer token on every request."),
             dialog,
         )
         network_note.setWordWrap(True)
@@ -920,6 +1063,11 @@ class MCPSettingsCommand:
             _tr("Enable unrestricted Python (full local privileges)"), dialog
         )
         allow_scripts.setChecked(bool(settings.get("allow_scripts", False)))
+
+        agent_sessions = QtWidgets.QCheckBox(
+            _tr("Require separate agent sessions (requires server restart)"), dialog
+        )
+        agent_sessions.setChecked(bool(settings.get("require_agent_sessions", False)))
 
         project_warning = QtWidgets.QCheckBox(
             _tr("Show a warning when approving project folders"), dialog
@@ -957,6 +1105,7 @@ class MCPSettingsCommand:
             saved["recovery_directory"] = recovery_field.text().strip()
             saved["allow_scripts"] = allow_scripts.isChecked()
             saved["show_project_trust_warning"] = project_warning.isChecked()
+            saved["require_agent_sessions"] = agent_sessions.isChecked()
             if saved["recovery_enabled"] and not saved["recovery_directory"]:
                 _set_error(
                     recovery_error,
@@ -1000,6 +1149,7 @@ class MCPSettingsCommand:
         layout.addRow(_tr("Recovery directory:"), recovery_field)
         layout.addRow("", recovery_error)
         layout.addRow("", allow_scripts)
+        layout.addRow("", agent_sessions)
         layout.addRow("", project_warning)
         layout.addRow(buttons)
 
@@ -1011,7 +1161,8 @@ class MCPSettingsCommand:
         QtWidgets.QWidget.setTabOrder(roots_field, recovery_enabled)
         QtWidgets.QWidget.setTabOrder(recovery_enabled, recovery_field)
         QtWidgets.QWidget.setTabOrder(recovery_field, allow_scripts)
-        QtWidgets.QWidget.setTabOrder(allow_scripts, project_warning)
+        QtWidgets.QWidget.setTabOrder(allow_scripts, agent_sessions)
+        QtWidgets.QWidget.setTabOrder(agent_sessions, project_warning)
 
         dialog.exec()
         if "saved" not in outcome:
@@ -1060,4 +1211,5 @@ def register_commands() -> None:
     FreeCADGui.addCommand(_SETTINGS_COMMAND, MCPSettingsCommand())
     FreeCADGui.addCommand(_MANAGE_PROJECTS_COMMAND, ManageProjectFoldersCommand())
     FreeCADGui.addCommand(_END_PROJECT_COMMAND, EndProjectAccessCommand())
+    FreeCADGui.addCommand(_AGENT_SESSIONS_COMMAND, ManageAgentSessionsCommand())
     _REGISTERED = True

@@ -75,6 +75,10 @@ If the user asks for a folder grant, call `request_project_folder` with the abso
 also need a working folder while grants are active. For
 `reason: working_folder_required`, ask the operator to select one in FreeCAD. A path covered by an existing grant returns `alreadyApproved: true` without a prompt.
 
+In separate agent session mode, the FreeCAD operator creates a named session and provides a dedicated bearer token for the client configuration. `discover_capabilities` and `inspect_documents` return the authenticated `sessionId` and `sessionLabel`. Keep document names, grants, and results tied to that session. If the ID changes, call `inspect_documents` again before reusing a document name from an earlier turn.
+
+An empty `projectFolders` list in this mode means the session needs an approved folder before it can open or create documents. Use `request_project_folder` when the user authorizes work on a project. If the model is missing from the scoped inventory and its file is in one of the session's approved folders, open it by path. Use structured tools for self-contained models. This mode disables submitted Python, new FreeCAD expressions and spreadsheet formulas, and models with cross-document links.
+
 ## Tasks and cancellation
 
 The server can detach `measure`, `export`, `run_fem`, and `run_script` when the client declares Tasks support.

@@ -20,6 +20,7 @@ _MENU_COMMANDS = [
     "Separator",
     "Manage_Project_Folders",
     "End_Project_Access",
+    "Manage_Agent_Sessions",
     "Separator",
     "Connection_Details",
     "MCP_Settings",

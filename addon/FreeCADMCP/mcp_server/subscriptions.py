@@ -403,6 +403,13 @@ class SubscriptionRegistry:
                 self._subscriptions.pop(key).close()
             return len(doomed)
 
+    def close_matching(self, matches: Callable[[str | None], bool]) -> None:
+        """Close streams owned by a revoked principal."""
+        with self._lock:
+            for sub in self._targets_locked(lambda sub: matches(sub.principal)):
+                self._subscriptions.pop((sub.connection_id, sub.subscription_id))
+                sub.close()
+
     def shutdown(self) -> int:
         """Deliver the final complete response to every open stream.
 
@@ -448,14 +455,19 @@ class SubscriptionRegistry:
 
     # -- publishing (enqueues only; never writes to the network) ----------
 
-    def publish_resource_updated(self, uri: str) -> int:
+    def publish_resource_updated(
+        self, uri: str, *, matches: Callable[[str | None], bool] | None = None
+    ) -> int:
         """Emit ``notifications/resources/updated`` to subscribers of ``uri``.
 
         Returns the number of streams the event was enqueued on.
         """
         with self._lock:
             targets = self._targets_locked(
-                lambda sub: uri in sub.honored.get("resourceSubscriptions", ())
+                lambda sub: (
+                    uri in sub.honored.get("resourceSubscriptions", ())
+                    and (matches is None or matches(sub.principal))
+                )
             )
         return self._deliver(
             targets,
@@ -463,7 +475,9 @@ class SubscriptionRegistry:
             lambda sub: {"uri": uri},
         )
 
-    def publish_task_status(self, task: dict[str, Any]) -> int:
+    def publish_task_status(
+        self, task: dict[str, Any], *, matches: Callable[[str | None], bool] | None = None
+    ) -> int:
         """Emit ``notifications/tasks`` with flat DetailedTask ``task``.
 
         ``task`` is the payload built by
@@ -472,7 +486,12 @@ class SubscriptionRegistry:
         """
         task_id = task.get("taskId")
         with self._lock:
-            targets = self._targets_locked(lambda sub: task_id in sub.honored.get("taskIds", ()))
+            targets = self._targets_locked(
+                lambda sub: (
+                    task_id in sub.honored.get("taskIds", ())
+                    and (matches is None or matches(sub.principal))
+                )
+            )
         return self._deliver(targets, TASKS_NOTIFICATION_METHOD, lambda sub: dict(task))
 
     def publish_tools_list_changed(self) -> int:

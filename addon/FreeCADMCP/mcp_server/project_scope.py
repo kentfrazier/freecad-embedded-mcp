@@ -46,6 +46,7 @@ class ProjectScope:
     root: str | None = None
     revision: int = 0
     folders: tuple[FolderGrant, ...] = ()
+    session_id: str | None = None
 
     def retained_folders(self, current: ProjectScope) -> tuple[FolderGrant, ...]:
         """Keep only approvals whose original lifetime is still active."""

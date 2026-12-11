@@ -124,7 +124,7 @@ The menu also provides:
 - **Manage Project Folders…** — approve, revoke or switch working folders.
 - **End Project Access** — revoke all folder grants immediately.
 - **Connection Details…** — endpoint, access mode, bind address, allowed IPs, and the masked bearer token. The endpoint and token each have a copy button.
-- **MCP Settings…** — port, auto-start, network access, allowed IPs, allowed roots, verified recovery copies, Python access, and the project folder warning in one dialog. Scripting, allowed roots, recovery settings, and the warning preference apply immediately. Port, network access, and allowed IPs take effect on the next server start.
+- **MCP Settings…** — port, auto-start, network access, allowed IPs, allowed roots, verified recovery copies, Python access, the project folder warning, and separate agent sessions. Scripting, allowed roots, recovery settings, and the warning preference apply immediately. Port, network access, allowed IPs, and the session setting take effect on the next server start.
 
 A status-bar indicator shows the confirmed state, such as **MCP: Running (Local only)**, **MCP: Running (Network enabled)**, **MCP: Running — GUI blocked**, **MCP: Starting**, **MCP: Stopping (N operations)**, or **MCP: Stopped**, and opens **Connection Details…** when clicked.
 
@@ -132,7 +132,7 @@ A status-bar indicator shows the confirmed state, such as **MCP: Running (Local 
 
 With the server running, choose **FreeCAD MCP → Manage Project Folders…**. Use **Add Folder…** and confirm in FreeCAD to approve a directory within `allowed_roots` and its subfolders. Repeat for each folder you want to grant. Use **Use as Working Folder** to choose the base for relative paths. The status indicator shows the working folder.
 
-When you ask an agent to stop requesting individual approvals for a project, it can call `request_project_folder` with an absolute path and a short reason. FreeCAD shows the proposed folder and reason in the approval dialog. An approved request adds a grant for all authenticated clients of the running server, including clients that connect later. A folder already covered by a grant is reported without another prompt.
+When you ask an agent to stop requesting individual approvals for a project, it can call `request_project_folder` with an absolute path and a short reason. FreeCAD shows the proposed folder and reason in the approval dialog. In shared mode, an approved request adds a grant for all authenticated clients of the running server, including clients that connect later. A folder already covered by a grant is reported without another prompt.
 
 Authenticated MCP clients can open, import, edit, save, and export within any approved tree without a prompt for each file. The grants cover overwriting files and reloading clean documents. Discarding unsaved changes and running submitted Python each require separate approval.
 
@@ -141,6 +141,20 @@ The document inventory exposes `projectFolders` for approved directories and `pr
 Only approve folders you trust. Opening an `.FCStd` file can execute embedded Python with your user permissions. **Don't show this warning again** saves the warning preference across restarts. You can re-enable it in **MCP Settings…**. Each new project grant still requires confirmation in FreeCAD.
 
 Use **Revoke** to remove the selected grant or **Revoke All** to return to individual file approvals. If an approved parent also covers a folder, revoking the nested entry leaves access through the parent. Approving the first folder narrows access and requests cancellation of work admitted without grants. Losing every grant available to a queued call cancels it. After a partial revocation, queued work rechecks its destination before acting, and active operations that already depend on a revoked path receive a cooperative cancellation request. Narrowing `allowed_roots` removes grants that fall outside the new roots. Widening it again requires fresh approval for those folders. Losing the final grant restores ordinary inventory and per-file approval for new requests. A document inventory read that crosses this transition can be retried. Stopping the server or closing FreeCAD clears all grants.
+
+## Give agents separate sessions
+
+1. Enable **Require separate agent sessions** under **FreeCAD MCP → MCP Settings…** and restart the MCP server.
+2. Open **FreeCAD MCP → Manage Agent Sessions…**. Choose **New Session…**, give the agent a recognizable name, and use **Copy Token**. Configure that client's existing MCP endpoint with the copied bearer token. Create a different session and credential for each agent.
+3. Select the session and choose **Manage Folders…** to approve or revoke its folders. The agent can also call `request_project_folder`. FreeCAD identifies the requesting session in the local approval dialog.
+
+Each session starts with an empty document inventory and needs a folder grant before it can work on files or create documents. Approved folder trees for different sessions must be disjoint. A session can have several folders and can access the open documents it creates or opens in those folders. A file you opened at the desktop becomes visible to a session when the session opens it through MCP under one of its grants.
+
+`discover_capabilities`, `inspect_documents`, and the documents resource include `sessionId` and `sessionLabel`. The ID remains stable across turns and transport reconnects while the session is active. The bearer token selects the session on every request. The profile-wide bearer token is disabled in this mode.
+
+**Revoke Session** disables its token, drops its grants, and requests cooperative cancellation of its work. Its FreeCAD documents stay open. To hand a document to a different session, save and close it in FreeCAD, then grant the new session its folder. Stopping the MCP server ends all agent sessions.
+
+Separate sessions restrict MCP access inside one FreeCAD process, with the desktop, trusted files, and installed add-ons running under your account. This mode disables `run_script` and new expression and spreadsheet formula submissions. It refuses models with cross-document links and files with multiple hard links. Use self-contained models from folders you trust.
 
 ## Endpoint and security
 
@@ -166,6 +180,7 @@ Settings live in `freecad_mcp_settings.json` inside FreeCAD's user application d
 - `recovery_directory`
 - `allow_scripts`
 - `show_project_trust_warning`
+- `require_agent_sessions` (defaults to `false`)
 
 If you downgrade to an add-on version that rejects the `show_project_trust_warning` settings key, back up the profile settings and remove that key before starting the older server.
 

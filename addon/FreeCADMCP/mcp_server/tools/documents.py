@@ -58,6 +58,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from ..agent_documents import check_fcstd_links
 from ..protocol import (
     CONSENT_DENIED,
     PATH_NOT_ALLOWED,
@@ -549,10 +550,15 @@ def _open_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     # Bind approval to the exact canonical path this handler opens.
     _require_approved(ctx, _open_target(ctx, canonical))
 
+    isolated = getattr(ctx, "isolated_session", False)
+    if isolated:
+        check_fcstd_links(canonical)
     app = ctx.App
     before = set(app.listDocuments())
     try:
         doc = app.openDocument(canonical)
+        if isolated:
+            ctx.claim_opened_document(doc)
     except Exception as exc:
         # FreeCAD may leave a partially loaded document behind. Remove only
         # documents this failed load newly introduced; preexisting documents
@@ -572,6 +578,8 @@ def _open_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         }
         if cleanup_failures:
             details["cleanupFailures"] = cleanup_failures
+        if isinstance(exc, ToolError):
+            raise ToolError(exc.code, exc.message, details) from exc
         raise ToolError(
             VALIDATION_FAILED,
             f"failed to open '{canonical}': {_describe(exc)}",
@@ -670,6 +678,8 @@ def _reload_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     path = _reload_path(ctx, doc)
     target = _reload_target(ctx, doc, path)
     _require_approved(ctx, target)
+    if getattr(ctx, "isolated_session", False):
+        check_fcstd_links(path)
     name = str(doc.Name)
     try:
         ctx.App.closeDocument(name)
@@ -696,6 +706,8 @@ def _reload_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
             f"document '{name}' was closed, but reopening '{path}' failed: "
             f"{_describe(exc)}; the document is no longer open",
         ) from exc
+    if getattr(ctx, "isolated_session", False):
+        ctx.claim_opened_document(reopened)
     return _document_payload(ctx, reopened, path=reopened.FileName)
 
 

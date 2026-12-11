@@ -44,6 +44,7 @@ _SETTINGS_KEYS = frozenset(
         "recovery_directory",
         "allow_scripts",
         "show_project_trust_warning",
+        "require_agent_sessions",
     }
 )
 
@@ -145,6 +146,10 @@ def _normalize_settings(raw, *, generate_token):
     if not isinstance(allow_scripts, bool):
         raise SettingsError(f"Invalid allow_scripts: {allow_scripts!r}")
 
+    require_agent_sessions = raw.get("require_agent_sessions", False)
+    if not isinstance(require_agent_sessions, bool):
+        raise SettingsError("Invalid require_agent_sessions: must be a boolean.")
+
     show_project_trust_warning = raw.get("show_project_trust_warning", True)
     if not isinstance(show_project_trust_warning, bool):
         raise SettingsError("Invalid show_project_trust_warning: must be a boolean.")
@@ -161,6 +166,7 @@ def _normalize_settings(raw, *, generate_token):
         "recovery_directory": recovery_directory,
         "allow_scripts": allow_scripts,
         "show_project_trust_warning": show_project_trust_warning,
+        "require_agent_sessions": require_agent_sessions,
     }
 
 

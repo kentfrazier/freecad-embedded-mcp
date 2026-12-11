@@ -308,6 +308,17 @@ class LegacyProtocol:
             waiter.event.set()
         return True
 
+    def revoke_principal(self, principal: str) -> None:
+        """End the transport sessions attached to a revoked agent credential."""
+        with self._lock:
+            session_ids = [
+                session.session_id
+                for session in self._sessions.values()
+                if session.principal == principal
+            ]
+        for session_id in session_ids:
+            self.delete_session(session_id, principal)
+
     def shutdown(self) -> None:
         """Prevent new work and wake every consent wait.
 
