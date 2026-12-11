@@ -722,11 +722,12 @@ class _FemSolve:
         try:
             self.ctx.check_fem_working_directory(self.working_dir)
         except ToolError as exc:
+            details = exc.details if isinstance(exc.details, dict) else {}
             raise ToolError(
                 VALIDATION_FAILED,
                 f"FEM results were not loaded: {exc.message}",
                 details={
-                    "reason": "working_directory_unavailable",
+                    "reason": details.get("reason", "working_directory_unavailable"),
                     "working_dir": self.working_dir,
                     "cancellation_requested": self._cancel_requested(),
                 },

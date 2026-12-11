@@ -947,6 +947,12 @@ def test_manage_folders_approves_selects_and_revokes(tmp_path, monkeypatch):
     monkeypatch.setattr(commands.QtWidgets, "QDialog", Dialog)
     commands.ManageProjectFoldersCommand().Activated()
     assert server.project_restricted and server.project_root is None
+    status = server.status()
+    controller = object.__new__(commands.McpUiController)
+    controller._settings = None
+    assert commands._indicator_state(status)["text"].endswith("No working folder")
+    assert "No working folder selected" in controller._tooltip(status)
+    assert commands.EndProjectAccessCommand().IsActive()
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, replace
+from pathlib import PurePath
 
 
 def path_in_root(path: str, root: str) -> bool:
@@ -12,6 +13,23 @@ def path_in_root(path: str, root: str) -> bool:
         return os.path.normcase(os.path.commonpath([path, root])) == os.path.normcase(root)
     except ValueError:
         return False
+
+
+def resolve_project_path(
+    path: str, working_folder: str | None, *, path_type: type[PurePath] = PurePath
+) -> str:
+    """Resolve a project path without falling back to FreeCAD's current directory."""
+    requested = path_type(path)
+    if requested.is_absolute():
+        return path
+    if working_folder is None:
+        raise ValueError("Select a working folder or use a fully qualified absolute path.")
+    # On Windows a rooted path without a drive inherits the working folder's
+    # drive or share. A drive-relative path on a different drive stays ambiguous.
+    resolved = path_type(working_folder) / requested
+    if not resolved.is_absolute():
+        raise ValueError("Use a fully qualified absolute path for a different drive.")
+    return os.fspath(resolved)
 
 
 @dataclass(frozen=True, eq=False)

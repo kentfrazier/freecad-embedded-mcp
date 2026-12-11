@@ -51,8 +51,8 @@ Invalid settings fail closed. The settings loader generates and stores a loopbac
 
 Use absolute paths under `allowed_roots` for document, import, export, and FEM file operations. With project grants, use paths relative to the working folder in `projectRoot` or absolute paths inside any of the `projectFolders` trees. Keep any recovery directory inside an approved tree. Approved Python runs with the FreeCAD user's permissions.
 
-Scripting, allowed-roots, and recovery settings take effect on a running
-server as soon as they are saved. Port, network access, and allowed-IP
+Scripting, allowed-roots, recovery, and the project trust warning settings
+take effect on a running server as soon as they are saved. Port, network access, and allowed-IP
 changes take effect after a server restart.
 
 ## Consent
@@ -71,7 +71,9 @@ The operator selects **Allow Once** in FreeCAD. The local prompt expires after 3
 
 The operator can use **Manage Project Folders…** in the workbench to approve or revoke directory trees and choose a working folder. `inspect_documents` returns `projectRoot`, `projectFolders`, and the scoped document inventory. Grants cover opening and importing files, reloading clean documents, and overwrites in approved trees. Discarding unsaved changes and executing Python still need individual approval. Grants apply to all authenticated clients of this server. Stopping the server clears them.
 
-If the user asks for a folder grant, call `request_project_folder` with the absolute folder path and a short reason for the operator. Local approval in FreeCAD creates the grant. Use the returned `projectFolders` and `projectRoot` before proceeding. If a working folder is no longer selected, use an absolute path inside a surviving grant or have the operator select a working folder first. A path covered by an existing grant returns `alreadyApproved: true` without a prompt.
+If the user asks for a folder grant, call `request_project_folder` with the absolute folder path and a short reason for the operator. Local approval in FreeCAD creates the grant. Use the returned `projectFolders` and `projectRoot` before proceeding. If a working folder is no longer selected, use an absolute path inside a surviving grant or have the operator select a working folder first. `new_document` and `run_fem`
+also need a working folder while grants are active. For
+`reason: working_folder_required`, ask the operator to select one in FreeCAD. A path covered by an existing grant returns `alreadyApproved: true` without a prompt.
 
 ## Tasks and cancellation
 

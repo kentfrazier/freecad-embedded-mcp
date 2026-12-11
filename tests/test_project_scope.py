@@ -1,7 +1,7 @@
 """Folder approval lifetimes and working-folder selection without FreeCAD."""
 
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -9,7 +9,7 @@ ADDON_DIR = Path(__file__).resolve().parents[1] / "addon" / "FreeCADMCP"
 if str(ADDON_DIR) not in sys.path:
     sys.path.insert(0, str(ADDON_DIR))
 
-from mcp_server.project_scope import FolderGrant, ProjectScope, path_in_root
+from mcp_server.project_scope import FolderGrant, ProjectScope, path_in_root, resolve_project_path
 
 
 def test_reapproval_does_not_restore_an_admitted_scope(tmp_path):
@@ -48,3 +48,25 @@ def test_containment_excludes_siblings_and_mixed_absolute_and_relative_paths(tmp
     assert path_in_root(str(root / "part"), str(root))
     assert not path_in_root(str(tmp_path / "project-other"), str(root))
     assert not path_in_root("part", str(root))
+
+
+@pytest.mark.parametrize(
+    ("path", "base", "resolved"),
+    [
+        (r"\project\part.FCStd", r"D:\project", r"D:\project\part.FCStd"),
+        (r"\project\part.FCStd", r"\\host\share\working", r"\\host\share\project\part.FCStd"),
+        (r"parts\plate.FCStd", r"D:\project", r"D:\project\parts\plate.FCStd"),
+        (r"C:\project\part.FCStd", r"D:\project", r"C:\project\part.FCStd"),
+        (r"C:\project\part.FCStd", None, r"C:\project\part.FCStd"),
+    ],
+)
+def test_windows_project_paths_use_a_qualified_destination(path, base, resolved):
+    assert resolve_project_path(path, base, path_type=PureWindowsPath) == resolved
+
+
+@pytest.mark.parametrize(
+    ("path", "base"), [(r"\project\part.FCStd", None), (r"C:part.FCStd", r"D:\project")]
+)
+def test_windows_project_paths_reject_unknown_drive(path, base):
+    with pytest.raises(ValueError, match="fully qualified absolute path"):
+        resolve_project_path(path, base, path_type=PureWindowsPath)

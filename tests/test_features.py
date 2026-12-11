@@ -578,6 +578,8 @@ class FakeDoc:
 
 
 class FakeCtx:
+    project_restricted = False
+
     def __init__(self, doc: FakeDoc, *, approved: dict | None = None) -> None:
         self.App = FakeApp()
         self._doc = doc

@@ -1474,8 +1474,20 @@ def test_queued_path_rechecks_partial_revocation_before_effects(project_server):
 
     # Later calls can still use an absolute path but cannot guess a new base.
     assert server.canonical_path(str(another / "part.step")) == str(another / "part.step")
-    with pytest.raises(protocol.ToolError, match="Select a working folder"):
+    with pytest.raises(protocol.ToolError, match="Select a working folder") as relative_error:
         server.canonical_path("part.step")
+    assert relative_error.value.details == {
+        "reason": "working_folder_required",
+        "nextAction": "select_working_folder",
+        "path": "part.step",
+    }
+    context = server_module._ProjectContext(server, server._project)
+    with pytest.raises(protocol.ToolError, match="Select a working folder") as working_error:
+        context.require_working_folder()
+    assert working_error.value.details == {
+        "reason": "working_folder_required",
+        "nextAction": "select_working_folder",
+    }
     with pytest.raises(protocol.ToolError, match="outside the approved project folders"):
         server.canonical_path(str(project / "part.step"))
 
@@ -1499,6 +1511,61 @@ def test_roots_update_prunes_grants_and_cached_document_types(project_server):
     server.apply_settings(old)
     assert not server.status()["projectFolders"]
     assert server._capability_snapshot()["supportedTypesDocument"] is None
+
+
+def test_discovery_drops_cached_types_when_an_allowed_root_symlink_moves(tmp_path, monkeypatch):
+    server = make_server()
+    server._state = "running"
+    first, second, alias = (tmp_path / name for name in ("first", "second", "current"))
+    first.mkdir()
+    second.mkdir()
+    alias.symlink_to(first, target_is_directory=True)
+    server.settings["allowed_roots"] = [str(alias)]
+    server.approve_project_folder(str(first))
+    doc = FakeDoc("ProjectSource")
+    doc.FileName = str(first / "part.FCStd")
+    doc.supportedTypes = lambda: ["Part::Feature"]
+    FC_STATE["documents"] = {doc.Name: doc}
+    project = server._project
+    realpath = os.path.realpath
+
+    def resolve_outside_locks(path, *args, **kwargs):
+        if str(path) == str(alias):
+            assert not server._state_lock.locked()
+            assert not server._capabilities_lock.locked()
+        return realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", resolve_outside_locks)
+    probe = server._probe_capabilities(project, None)
+    server._publish_capability_probe(probe, project)
+    assert server._capability_snapshot()["supportedTypesDocument"] == doc.Name
+
+    alias.unlink()
+    alias.symlink_to(second, target_is_directory=True)
+    assert server._read_documents()["documents"] == []
+    result = dispatch(server, "server/discover")["result"]
+    assert result["supportedTypesDocument"] is None
+    assert doc.Name not in str(result["freecadSnapshot"])
+    with pytest.raises(protocol.ToolError, match="project changed"):
+        server._publish_capability_probe(probe, project)
+
+
+def test_approval_rejects_a_live_root_change_after_path_validation(project_server, monkeypatch):
+    server, project = project_server
+    sibling = project.parent / "sibling"
+    sibling.mkdir()
+    validate = server.project_folder
+
+    def change_roots(path, **kwargs):
+        directory = validate(path, **kwargs)
+        server.apply_settings(server.settings | {"allowed_roots": [str(project)]})
+        return directory
+
+    monkeypatch.setattr(server, "project_folder", change_roots)
+    with pytest.raises(protocol.ToolError) as error:
+        server.approve_project_folder(str(sibling))
+    assert error.value.details == {"reason": "allowed_roots_changed"}
+    assert server.status()["projectFolders"] == [str(project)]
 
 
 def test_discovery_cache_survives_working_folder_change_but_not_save_as(project_server):
