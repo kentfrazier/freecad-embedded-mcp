@@ -81,7 +81,7 @@ Prefer origin planes, datum geometry, named parameters, and master sketches. Avo
 Use the phases below as the default call order. Use `tools/list` for the live enabled tool surface and schemas.
 
 1. **Discover:** `discover_capabilities`.
-2. **Resolve documents:** `inspect_documents`, `new_document`, `open_document`, `import_model`, `save_document`, `close_document`, `reload_document`.
+2. **Resolve documents:** `inspect_documents`, `new_document`, `open_document`, `import_model`, `save_document`, `close_document`, `reload_document`. When the user asks to replace individual file approvals with a project grant, call `request_project_folder` with the project's absolute path and a short reason.
 3. **Resolve objects:** `inspect_objects`, `inspect_user_context`.
 4. **Mutate objects:** `create_object`, `create_objects`, `edit_object`, `edit_objects`, `delete_object`.
 5. **Prove geometry:** `validate_geometry`, `measure`, `inspect_topology`.

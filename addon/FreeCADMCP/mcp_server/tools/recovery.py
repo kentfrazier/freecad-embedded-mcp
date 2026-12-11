@@ -21,7 +21,7 @@ import sys
 import uuid
 from typing import Any
 
-from ..protocol import VALIDATION_FAILED, ToolError
+from ..protocol import PATH_NOT_ALLOWED, VALIDATION_FAILED, ToolError
 
 _SUFFIX_PATTERN = re.compile(r"[^A-Za-z0-9_.-]+")
 _MAX_NAME = 64
@@ -220,7 +220,7 @@ def _checkpoint_file_name(document_name: str, generation: int) -> str:
 
 
 def _require_recovery_directory(ctx: Any) -> str:
-    """Return the configured recovery directory, which is implicitly allowed."""
+    """Return the configured recovery directory within any active project."""
 
     settings = getattr(ctx, "settings", None) or {}
     directory = str(settings.get("recovery_directory", "") or "")
@@ -238,6 +238,18 @@ def _require_recovery_directory(ctx: Any) -> str:
             {"path": directory},
         )
     real = os.path.realpath(expanded)
+    if ctx.project_restricted:
+        # Agent-driven edits can trigger checkpoints. Keep those writes within
+        # the grant even when the operator configured a shared recovery folder.
+        try:
+            real = ctx.canonical_path(real)
+        except ToolError as exc:
+            if exc.code != PATH_NOT_ALLOWED:
+                raise
+            raise _checkpoint_failed(
+                "recovery_directory must be inside an approved project folder and allowed roots",
+                {"path": real},
+            ) from exc
     if not os.path.isdir(real):
         raise _checkpoint_failed(
             f"recovery_directory does not exist or is not a directory: {directory}",

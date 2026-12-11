@@ -43,6 +43,7 @@ _SETTINGS_KEYS = frozenset(
         "recovery_enabled",
         "recovery_directory",
         "allow_scripts",
+        "show_project_trust_warning",
     }
 )
 
@@ -144,6 +145,10 @@ def _normalize_settings(raw, *, generate_token):
     if not isinstance(allow_scripts, bool):
         raise SettingsError(f"Invalid allow_scripts: {allow_scripts!r}")
 
+    show_project_trust_warning = raw.get("show_project_trust_warning", True)
+    if not isinstance(show_project_trust_warning, bool):
+        raise SettingsError("Invalid show_project_trust_warning: must be a boolean.")
+
     return {
         "port": port,
         "local_token": local_token,
@@ -155,6 +160,7 @@ def _normalize_settings(raw, *, generate_token):
         "recovery_enabled": recovery_enabled,
         "recovery_directory": recovery_directory,
         "allow_scripts": allow_scripts,
+        "show_project_trust_warning": show_project_trust_warning,
     }
 
 
@@ -203,30 +209,36 @@ def load_settings(path=None):
     if path is None:
         path = default_settings_path()
     with _settings_lock(path) as directory:
-        shared = False
-        try:
-            with open(path, encoding="utf-8") as handle:
-                if os.name == "posix":
-                    info = os.fstat(handle.fileno())
-                    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-                        raise SettingsError(
-                            "Settings file must be owned by the current user and "
-                            "writable only by its owner."
-                        )
-                    shared = bool(info.st_mode & 0o077)
-                raw = json.load(handle)
-        except FileNotFoundError:
-            raw = {}
-        except (ValueError, RecursionError):
-            raise SettingsError(f"Invalid JSON in settings file {path!r}.") from None
-
-        settings = _normalize_settings(raw, generate_token=True)
-        if shared and raw.get("local_token"):
-            # Restricting access to the file cannot undo prior disclosure.
-            settings["local_token"] = secrets.token_urlsafe(32)
+        raw, settings, shared = _read_settings(path)
         if raw != settings or shared:
             _write_settings(settings, path, directory)
         return settings
+
+
+def _read_settings(path):
+    """Read and normalize a settings file while holding its lock."""
+    shared = False
+    try:
+        with open(path, encoding="utf-8") as handle:
+            if os.name == "posix":
+                info = os.fstat(handle.fileno())
+                if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                    raise SettingsError(
+                        "Settings file must be owned by the current user and "
+                        "writable only by its owner."
+                    )
+                shared = bool(info.st_mode & 0o077)
+            raw = json.load(handle)
+    except FileNotFoundError:
+        raw = {}
+    except (ValueError, RecursionError):
+        raise SettingsError(f"Invalid JSON in settings file {path!r}.") from None
+
+    settings = _normalize_settings(raw, generate_token=True)
+    if shared and raw.get("local_token"):
+        # Restricting access to the file cannot undo prior disclosure.
+        settings["local_token"] = secrets.token_urlsafe(32)
+    return raw, settings, shared
 
 
 def save_settings(settings, path=None):
@@ -236,6 +248,16 @@ def save_settings(settings, path=None):
     normalized = _normalize_settings(settings, generate_token=False)
     with _settings_lock(path) as directory:
         _write_settings(normalized, path, directory)
+
+
+def suppress_project_trust_warning(path=None) -> None:
+    """Update just the warning preference in one locked read-modify-write."""
+    if path is None:
+        path = default_settings_path()
+    with _settings_lock(path) as directory:
+        _raw, settings, _shared = _read_settings(path)
+        settings["show_project_trust_warning"] = False
+        _write_settings(settings, path, directory)
 
 
 def _write_settings(settings, path, directory):

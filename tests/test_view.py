@@ -345,6 +345,7 @@ class FakeCtx:
     ) -> None:
         self.App = FakeApp(documents)
         self.Gui = FakeGui(gui_views)
+        self.project_restricted = False
         self.objects = objects
         self.signer = protocol.ConsentSigner(ttl_s=3600)
         self._identities: dict[Any, str] = {}
@@ -1897,6 +1898,63 @@ def test_context_truncation_counts_flattened_rows(view_module) -> None:
     assert result["selection"]["count"] == 65
     assert len(result["selection"]["entries"]) == 64
     assert result["selection"]["truncated"] is True
+    assert_context_valid(view_module, result)
+
+
+@pytest.mark.parametrize("foreground", ["own", "other", "non_3d", "failed_owner", "hidden_doc"])
+def test_project_context_checks_the_actual_foreground_window(view_module, foreground):
+    own = FakeContextView()
+    other = FakeContextView()
+    window = {"other": other, "non_3d": types.SimpleNamespace()}.get(foreground, own)
+    ctx = make_context_ctx(view=window)
+    ctx._context_gui_doc.ActiveView = own
+    ctx.project_restricted = True
+    ctx.document_in_scope = lambda doc: doc.Name == "Smoke" and foreground != "hidden_doc"
+    require_document = ctx.require_document
+
+    def require_visible_document(name):
+        doc = require_document(name)
+        if not ctx.document_in_scope(doc):
+            raise ToolError("DOCUMENT_NOT_FOUND", name)
+        return doc
+
+    ctx.require_document = require_visible_document
+    box = ctx._context_objects["Smoke"]["Box"]
+    lid = ctx._context_objects["Other"]["Lid"]
+    ctx.Gui.selection.ex_items = [
+        FakeSelectionObject(box, [], "Smoke", "Box"),
+        FakeSelectionObject(lid, [], "Other", "Lid"),
+    ]
+    if foreground == "failed_owner":
+
+        class BrokenGuiDocument(FakeGuiDocument):
+            @property
+            def ActiveView(self):
+                raise RuntimeError("view owner unavailable")
+
+        gui_doc = BrokenGuiDocument.__new__(BrokenGuiDocument)
+        gui_doc.ActiveObject = None
+        gui_doc._edit_holder = None
+        ctx.Gui.getDocument = lambda _name: gui_doc
+    install_context_qimage(ok=True, dims=(768, 576))
+
+    result = view_module.inspect_user_context(ctx, {"include_image": True})
+    assert ctx.Gui.active_window_calls == 1
+    if foreground == "own":
+        assert result["activeView"]["viewport"]
+        assert result["mimeType"] == "image/png"
+    else:
+        assert result["activeView"] is None
+        assert "activeView" in result["unavailable"]
+        assert "image" in result["unavailable"]
+        assert not own.save_calls
+    assert not other.save_calls
+    assert [row["document"] for row in result["selection"]["entries"]] == (
+        [] if foreground == "hidden_doc" else ["Smoke"]
+    )
+    if foreground == "hidden_doc":
+        assert result["activeDocument"] is None
+        assert "activeDocument" in result["unavailable"]
     assert_context_valid(view_module, result)
 
 

@@ -333,6 +333,7 @@ def run_fem(ctx: Any, arguments: dict[str, Any]) -> Any:
             details=prereq,
         )
 
+    project_root = ctx.require_working_folder()
     solver, created_solver = _prepare_solver(ctx, doc, analysis)
 
     # The working directory exists only after every document mutation has
@@ -340,7 +341,7 @@ def run_fem(ctx: Any, arguments: dict[str, Any]) -> Any:
     # failure here is a post-commit failure: when this call created the
     # solver, it remains committed, so the error reports may_have_changed.
     try:
-        working_dir = _create_working_directory(ctx)
+        working_dir = _create_working_directory(ctx, project_root)
     except ToolError as exc:
         if created_solver:
             details = dict(exc.details or {})
@@ -553,15 +554,18 @@ def _check_analysis_members(analysis: Any, solver: Any, mesh: Any) -> None:
         )
 
 
-def _create_working_directory(ctx: Any) -> str:
-    """Unique empty working directory under the first allowed root that works.
+def _create_working_directory(ctx: Any, project_root: str | None) -> str:
+    """Create a fem_mcp_* directory in the working folder or an allowed root.
 
     Created before ``CalculiXTools`` construction so the native working
     directory preference logic keeps it. Runs only after every document
     mutation has committed, so a rolled-back preparation never leaves a
     directory behind.
     """
-    roots = list((getattr(ctx, "settings", None) or {}).get("allowed_roots") or [])
+    if project_root is not None:
+        roots = [project_root]
+    else:
+        roots = list((getattr(ctx, "settings", None) or {}).get("allowed_roots") or [])
     if not roots:
         raise ToolError(
             PATH_NOT_ALLOWED,
@@ -570,13 +574,17 @@ def _create_working_directory(ctx: Any) -> str:
     last_error: OSError | None = None
     for root in roots:
         try:
-            return tempfile.mkdtemp(prefix="fem_mcp_", dir=root)
+            return tempfile.mkdtemp(prefix="fem_mcp_", dir=os.path.realpath(root))
         except OSError as exc:
             last_error = exc
+    location = (
+        f"the approved working folder {project_root!r}"
+        if project_root is not None
+        else f"any of the {len(roots)} configured allowed roots"
+    )
     raise ToolError(
         VALIDATION_FAILED,
-        f"cannot create the FEM working directory under any of the "
-        f"{len(roots)} configured allowed roots",
+        f"cannot create the FEM working directory under {location}",
         details={
             "reason": "working_directory_unavailable",
             "os_error": str(last_error),
@@ -710,7 +718,20 @@ class _FemSolve:
     # -- native result loading (runs on the GUI thread via Qt slots) --------
 
     def _guard_before_load(self) -> None:
-        """Validate existence/identity/generation BEFORE the native loader mutates."""
+        """Validate the inputs immediately before the native loader reads results."""
+        try:
+            self.ctx.check_fem_working_directory(self.working_dir)
+        except ToolError as exc:
+            details = exc.details if isinstance(exc.details, dict) else {}
+            raise ToolError(
+                VALIDATION_FAILED,
+                f"FEM results were not loaded: {exc.message}",
+                details={
+                    "reason": details.get("reason", "working_directory_unavailable"),
+                    "working_dir": self.working_dir,
+                    "cancellation_requested": self._cancel_requested(),
+                },
+            ) from exc
         try:
             # Existence first: a closed document is never interrogated for
             # identity, and a same-name reopen resolves to the new document

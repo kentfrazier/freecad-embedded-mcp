@@ -119,7 +119,7 @@ The codes are a closed set: `DOCUMENT_NOT_FOUND`, `OBJECT_NOT_FOUND`, `VALIDATIO
 | Document and object detail | `compact` default | Full detail is opt-in per call. |
 | Property listings | `property_filter`, `property_offset`, `property_limit` | Spreadsheets have hundreds of properties. |
 
-Discovery carries caching hints: `tools/list` and the `discover_capabilities` tool are `ttlMs: 0, cacheScope: private`, while `server/discover` without `refresh` is `ttlMs: 3600000, public`. Clients that cache can skip a round trip; clients that cannot, lose nothing.
+Discovery and tool listings use `ttlMs: 0, cacheScope: private`. The server can reuse a static capability snapshot internally while the document visibility policy matches. Client caches cannot retain document-derived data across a change in access.
 
 `response_detail: "compact"` keeps post-state reports and drops before-state deltas. A model that wants the delta asks for it; most edits do not need to re-read what was already known.
 
@@ -137,8 +137,8 @@ Expensive feature operations first write a verified recovery copy (`checkpoint`)
 
 Some operations touch the world outside the document graph. Reading an untrusted file, overwriting a file, and discarding unsaved work require approval in FreeCAD.
 
-- FCStd open, STEP/STL import, overwrite-style save, dirty or unsaved nonempty close, FCStd reload, and export overwrite require **Allow Once** in FreeCAD. The approval belongs to the operation and the preflight target. Recheck the target before applying the effect.
-- With `elicitation.form`, the server first returns `InputRequired`. The client answers and retries with an HMAC-signed single-use `requestState` that binds principal, method, arguments, and target fingerprints. All clients need FreeCAD approval for the effect.
+- FCStd open, STEP/STL import, overwrite-style save, dirty or unsaved nonempty close, FCStd reload, and export overwrite require approval in FreeCAD. A session project grant can cover structured file operations inside the tree. Discarding unsaved changes and executing Python require an individual **Allow Once** decision. Recheck the target and project revision before applying the effect.
+- With `elicitation.form`, individual confirmation first returns `InputRequired`. The client answers and retries with an HMAC-signed single-use `requestState` that binds principal, method, arguments, target fingerprints, and the active project revision. The retry advances to local approval.
 - `allowed_roots` contains every file-touching tool and the FEM working directory. A path outside containment fails in preflight, before any file effect. `run_script` is the documented exception: it is full local code execution with the user's privileges, which is why it is opt-in, hidden by default, and answered with `METHOD_NOT_FOUND` before schema validation when disabled.
 - Discovery reports `scriptingEnabled` and `recoveryEnabled`, so a model reads the active policy instead of probing for it.
 

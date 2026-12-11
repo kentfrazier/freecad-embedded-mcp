@@ -73,6 +73,7 @@ Use internal object names, and resolve faces deliberately with an `inspect_topol
 - A solver failure reports `SOLVER_FAILED`; it may indicate missing CalculiX, invalid prerequisites, an unsuitable mesh, or an ill-posed model. Report the actual error and working directory.
 - `run_fem` accepts `timeout_s` (1–3600, default 600). The solve runs on the solver process while the GUI thread stays free; the result arrives when the solver and the native result loading finish. Do not fan out document work while it runs.
 - Cancellation through `tasks/cancel` is cooperative: the result reports `cancellation_requested`, but a running CalculiX process is never killed.
+- With project grants active, FEM creates `fem_mcp_*` scratch directories in the approved working folder. Losing access to the admitted scope or scratch directory prevents FreeCAD from loading the results.
 - `run_script` is refused with `SERVER_BUSY` while a solve is active.
 
 ## Results

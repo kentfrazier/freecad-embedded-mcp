@@ -1,4 +1,4 @@
-"""One-use consent prompt owned by FreeCAD's main window."""
+"""Consent prompts owned by FreeCAD's GUI."""
 
 from __future__ import annotations
 
@@ -22,12 +22,82 @@ def confirm_operation(
     details_text: str | None = None,
 ) -> bool:
     """Wait on the GUI thread for an explicit Allow Once click."""
-    deadline = time.monotonic() + timeout_s
+    approved, _ = _confirm(
+        gui,
+        message,
+        title="FreeCAD MCP approval",
+        approve_text="Allow Once",
+        cancel_event=cancel_event,
+        timeout_s=timeout_s,
+        details_text=details_text,
+    )
+    return approved
+
+
+def confirm_project_folder(
+    gui: Any,
+    directory: str,
+    *,
+    show_warning: bool,
+    reason: str | None = None,
+    parent: Any = None,
+    cancel_event: threading.Event | None = None,
+    timeout_s: float | None = None,
+) -> tuple[bool, bool]:
+    """Ask for a folder grant and return the decision and warning preference."""
+    translate = QtWidgets.QApplication.translate
+
+    def tr(text: str) -> str:
+        return translate("FreeCADMCP", text)
+
+    message = tr(
+        "Approve this folder and its subfolders for all authenticated MCP clients?\n\n"
+        "{folder}\n\n"
+        "The grant lasts until you revoke it or stop the MCP server. "
+        "Clients can load, edit, save and export models, including overwriting files. "
+        "Discarding unsaved changes and running submitted Python still require approval."
+    ).format(folder=directory if directory.isprintable() else repr(directory))
+    if reason is not None:
+        message += "\n\n" + tr("Reason from the MCP client") + "\n"
+        message += reason if reason.isprintable() else repr(reason)
+    if show_warning:
+        message += "\n\n" + tr(
+            "Only approve folders you trust. Opening an .FCStd file can execute "
+            "embedded Python with your user permissions."
+        )
+    return _confirm(
+        gui,
+        message,
+        title=tr("Approve Project Folder"),
+        approve_text=tr("Approve Project Folder"),
+        cancel_event=cancel_event,
+        timeout_s=timeout_s,
+        parent=parent,
+        warning=show_warning,
+        checkbox_text=tr("Don't show this warning again") if show_warning else None,
+    )
+
+
+def _confirm(
+    gui: Any,
+    message: str,
+    *,
+    title: str,
+    approve_text: str,
+    cancel_event: threading.Event | None,
+    timeout_s: float | None,
+    details_text: str | None = None,
+    parent: Any = None,
+    warning: bool = True,
+    checkbox_text: str | None = None,
+) -> tuple[bool, bool]:
+    """Run a native modal dialog and reject it on cancellation or expiry."""
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
 
     def refusal() -> ToolError | None:
-        if cancel_event.is_set():
+        if cancel_event is not None and cancel_event.is_set():
             return ToolError(CONSENT_DENIED, "FreeCAD approval cancelled", {"reason": "cancelled"})
-        if time.monotonic() >= deadline:
+        if deadline is not None and time.monotonic() >= deadline:
             return ToolError(CONSENT_DENIED, "FreeCAD approval timed out", {"reason": "timeout"})
         return None
 
@@ -37,25 +107,29 @@ def confirm_operation(
 
     try:
         app = QtWidgets.QApplication.instance()
-        window = gui.getMainWindow()
+        window = parent if parent is not None else gui.getMainWindow()
         if (
             app is None
             or app.closingDown()
             or window is None
             or not window.isVisible()
-            or app.activeModalWidget() is not None
+            or app.activeModalWidget() not in (None, parent)
             or app.activePopupWidget() is not None
         ):
             raise RuntimeError("no available FreeCAD main window")
 
         dialog = QtWidgets.QMessageBox(window)
-        dialog.setWindowTitle("FreeCAD MCP approval")
-        dialog.setIcon(QtWidgets.QMessageBox.Warning)
+        dialog.setWindowTitle(title)
+        dialog.setIcon(QtWidgets.QMessageBox.Warning if warning else QtWidgets.QMessageBox.Question)
         dialog.setTextFormat(QtCore.Qt.PlainText)
         dialog.setText(message)
         if details_text is not None:
             dialog.setDetailedText(details_text)
-        allow = dialog.addButton("Allow Once", QtWidgets.QMessageBox.AcceptRole)
+        checkbox = None
+        if checkbox_text is not None:
+            checkbox = QtWidgets.QCheckBox(checkbox_text, dialog)
+            dialog.setCheckBox(checkbox)
+        allow = dialog.addButton(approve_text, QtWidgets.QMessageBox.AcceptRole)
         cancel = dialog.addButton(QtWidgets.QMessageBox.Cancel)
         dialog.setDefaultButton(cancel)
         dialog.setEscapeButton(cancel)
@@ -76,6 +150,7 @@ def confirm_operation(
             approved = (
                 dialog.clickedButton() is allow and not app.closingDown() and window.isVisible()
             )
+            checked = approved and checkbox is not None and checkbox.isChecked()
         finally:
             app.restoreOverrideCursor()
             timer.stop()
@@ -90,4 +165,4 @@ def confirm_operation(
     error = refusal()
     if error is not None:
         raise error
-    return approved
+    return approved, checked

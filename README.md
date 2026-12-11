@@ -8,6 +8,7 @@ This fork adds stable FreeCAD 26.3 support, bearer authentication on loopback, f
 
 - [Demo](#demo)
 - [Install the add-on](#install-the-add-on)
+- [Work in approved project folders](#work-in-approved-project-folders)
 - [Endpoint and security](#endpoint-and-security)
 - [Protocol surface](#protocol-surface)
 - [Connecting an MCP client](#connecting-an-mcp-client)
@@ -120,10 +121,26 @@ The **FreeCAD MCP** toolbar has one contextual action. Its label, icon, and avai
 
 The menu also provides:
 
+- **Manage Project Folders…** — approve, revoke or switch working folders.
+- **End Project Access** — revoke all folder grants immediately.
 - **Connection Details…** — endpoint, access mode, bind address, allowed IPs, and the masked bearer token. The endpoint and token each have a copy button.
-- **MCP Settings…** — port, auto-start, network access, allowed IPs, allowed roots, verified recovery copies, and unrestricted Python access in one dialog. Scripting, allowed roots, and recovery settings apply to a running server immediately; port, network access, and allowed IPs take effect on the next server start.
+- **MCP Settings…** — port, auto-start, network access, allowed IPs, allowed roots, verified recovery copies, Python access, and the project folder warning in one dialog. Scripting, allowed roots, recovery settings, and the warning preference apply immediately. Port, network access, and allowed IPs take effect on the next server start.
 
 A status-bar indicator shows the confirmed state, such as **MCP: Running (Local only)**, **MCP: Running (Network enabled)**, **MCP: Running — GUI blocked**, **MCP: Starting**, **MCP: Stopping (N operations)**, or **MCP: Stopped**, and opens **Connection Details…** when clicked.
+
+## Work in approved project folders
+
+With the server running, choose **FreeCAD MCP → Manage Project Folders…**. Use **Add Folder…** and confirm in FreeCAD to approve a directory within `allowed_roots` and its subfolders. Repeat for each folder you want to grant. Use **Use as Working Folder** to choose the base for relative paths. The status indicator shows the working folder.
+
+When you ask an agent to stop requesting individual approvals for a project, it can call `request_project_folder` with an absolute path and a short reason. FreeCAD shows the proposed folder and reason in the approval dialog. An approved request adds a grant for all authenticated clients of the running server, including clients that connect later. A folder already covered by a grant is reported without another prompt.
+
+Authenticated MCP clients can open, import, edit, save, and export within any approved tree without a prompt for each file. The grants cover overwriting files and reloading clean documents. Discarding unsaved changes and running submitted Python each require separate approval.
+
+The document inventory exposes `projectFolders` for approved directories and `projectRoot` when a working folder is selected. The agent can access saved documents in those trees and untitled documents created in one of the approved folders. Relative paths keep the same working folder for the lifetime of a request. If you revoke that folder while others remain, select a working folder before issuing new relative-path requests. Absolute paths inside the surviving grants remain usable. Creating an untitled document or starting FEM requires a selected working folder while grants are active. Adding a folder selects it as the working folder only when it is the first grant. The document inventory, viewport context, and capability discovery filter document information through the active grants. Discovery checks the probe document’s resolved location before returning its cached name and types. FEM creates its `fem_mcp_*` scratch directories inside the working folder.
+
+Only approve folders you trust. Opening an `.FCStd` file can execute embedded Python with your user permissions. **Don't show this warning again** saves the warning preference across restarts. You can re-enable it in **MCP Settings…**. Each new project grant still requires confirmation in FreeCAD.
+
+Use **Revoke** to remove the selected grant or **Revoke All** to return to individual file approvals. If an approved parent also covers a folder, revoking the nested entry leaves access through the parent. Approving the first folder narrows access and requests cancellation of work admitted without grants. Losing every grant available to a queued call cancels it. After a partial revocation, queued work rechecks its destination before acting, and active operations that already depend on a revoked path receive a cooperative cancellation request. Narrowing `allowed_roots` removes grants that fall outside the new roots. Widening it again requires fresh approval for those folders. Losing the final grant restores ordinary inventory and per-file approval for new requests. A document inventory read that crosses this transition can be retried. Stopping the server or closing FreeCAD clears all grants.
 
 ## Endpoint and security
 
@@ -148,16 +165,19 @@ Settings live in `freecad_mcp_settings.json` inside FreeCAD's user application d
 - `recovery_enabled`
 - `recovery_directory`
 - `allow_scripts`
+- `show_project_trust_warning`
+
+If you downgrade to an add-on version that rejects the `show_project_trust_warning` settings key, back up the profile settings and remove that key before starting the older server.
 
 FreeCAD generates a random loopback token on first use, including when upgrading an existing settings file. On POSIX, it writes the settings with user-only permissions and refuses settings owned by another user or writable by a group or other users. Existing network credentials stay valid in Network access mode. If network access is enabled without a network token, FreeCAD generates one before binding the listener.
 
 To rotate the loopback token, stop the MCP server, remove `local_token` from the settings file, then start the server and update your clients.
 
-Treat bearer tokens as secrets. Each `run_script` call also requires approval in FreeCAD. Approved code executes with the FreeCAD user's privileges and can access files outside `allowed_roots`.
+Treat bearer tokens as secrets. Each `run_script` call also requires approval in FreeCAD. Approved code executes with the FreeCAD user's privileges and can access files outside the allowed roots and project grants.
 
 `allowed_roots` defaults to the user's home directory. It contains document paths, export destinations, and FEM working directories; it is not a sandbox for `run_script`.
 
-Recovery copies require an absolute `recovery_directory`. The configured directory is allowed automatically for reads and writes, so it does not have to be listed in `allowed_roots`.
+Recovery copies require an absolute `recovery_directory`. With active project grants, it must be within both `allowed_roots` and an approved tree. Outside project mode, the configured directory is implicitly allowed.
 
 ## Protocol surface
 
@@ -269,6 +289,7 @@ surface. `run_script` is hidden unless the `allow_scripts` setting is enabled.
 | --- | --- |
 | `discover_capabilities` | Report FreeCAD/OCC versions, workbenches, supported types, exporter and FEM availability, and GUI dispatch health. |
 | `inspect_documents` | List open documents with `name`, `label`, `fileName`, `objectCount`, `generation`, `dirty`, `active`, `transactionOpen`, and `editObject`, plus the `activeDocument`. |
+| `request_project_folder` | Ask for approval of a project folder in FreeCAD. Returns the approved folder and the session's active folder grants. |
 | `new_document` | Create an empty document and return its actual sanitized `Name`, `Label`, and object count. |
 | `open_document` | Open an FCStd file. |
 | `import_model` | Import a STEP or STL file behind file consent, reporting created objects, bounds, validity, and units. |
@@ -317,7 +338,7 @@ Writes can prove their own result without an image: `expected_volume` and `expec
 
 ### Recovery checkpoints
 
-Set `recovery_enabled` and an absolute `recovery_directory` to enable verified recovery copies. The directory is allowed automatically, so it does not have to appear in `allowed_roots`. The server checks the document is idle, writes a temporary FCStd copy, reopens it, compares it with the live document, and publishes it without overwriting an existing file before an expensive feature mutation starts.
+Set `recovery_enabled` and an absolute `recovery_directory` to enable verified recovery copies. With active grants, the recovery directory must be inside an approved tree. Otherwise the configured recovery directory is implicitly allowed. The server checks the document is idle, writes a temporary FCStd copy, reopens it, compares it with the live document, and publishes it without overwriting an existing file before an expensive feature mutation starts.
 
 Recovery covers `create_feature` kinds `fillet`, `chamfer`, `thickness`, `draft`, `linear_pattern`, `polar_pattern`, `mirrored`, `loft`, `pipe`, `helix`, `multi_transform`, and `scaled`. It also covers an `edit_feature` operation when the affected Body's feature chain contains an expensive feature.
 
@@ -325,7 +346,7 @@ The mutation is refused when the checkpoint cannot be verified. The failure repo
 
 ### Consent
 
-Opening an FCStd file, importing STEP or STL, saving over a different existing file, overwriting an export destination, closing a dirty or unsaved nonempty document, and reloading a document require **Allow Once** in the FreeCAD window. The prompt expires after 30 seconds or at the operation deadline, whichever comes first. A decline, cancellation, unavailable dialog, or target change during approval prevents the operation from starting. Existing clients may still send the `open_document` argument `untrusted`. Both values require approval.
+Under individual approvals, opening an FCStd file, importing STEP or STL, saving over a different existing file, overwriting an export destination, closing a dirty or unsaved nonempty document, and reloading a document require **Allow Once** in the FreeCAD window. A [project grant](#work-in-approved-project-folders) can cover the file operations in that tree. The individual prompt expires after 30 seconds or at the operation deadline, whichever comes first. A decline, cancellation, unavailable dialog, or target change during approval prevents the operation from starting. The legacy `open_document` argument `untrusted` has no effect on consent.
 
 A client that declares `elicitation.form` first answers the fixed `confirm` boolean form. The signed, single-use `requestState` binds the principal, method, arguments, and target fingerprint, and expires after 300 seconds or a server restart. Clients without form support go directly to the same FreeCAD approval prompt.
 
@@ -339,7 +360,7 @@ A client that declares `elicitation.form` first answers the fixed `confirm` bool
 
 The task store allows 32 active tasks and retains up to 1024 task records for one hour. The advertised polling interval is 500 ms. A client without the Tasks extension receives a blocking final result.
 
-A running CalculiX solver keeps running after a timeout or cancel request. The task result reports whether cancellation was requested. When `run_script` exceeds its deadline after starting, the code continues running to completion. An export task may wait for overwrite approval in FreeCAD. Use `tasks/update` to acknowledge a task and `tasks/cancel` to cancel a pending approval.
+A running CalculiX solver keeps running after a timeout or cancel request. Completed results can still load with `cancellation_requested: true` if the admitted scope and scratch directory remain valid. FreeCAD skips loading the results if access to the scope or the scratch directory is lost. When `run_script` exceeds its deadline after starting, the code continues running to completion. An export task may wait for overwrite approval in FreeCAD. Use `tasks/update` to acknowledge a task and `tasks/cancel` to cancel a pending approval.
 
 ### GUI dispatch timeouts
 

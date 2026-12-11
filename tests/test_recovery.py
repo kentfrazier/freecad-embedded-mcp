@@ -9,11 +9,15 @@ remove only the exact staging file this call created.
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 ADDON_DIR = Path(__file__).resolve().parents[1] / "addon" / "FreeCADMCP"
 if str(ADDON_DIR) not in sys.path:
     sys.path.insert(0, str(ADDON_DIR))
 
+from mcp_server.protocol import PATH_NOT_ALLOWED, ToolError
 from mcp_server.tools import recovery
 
 
@@ -67,3 +71,27 @@ def test_remove_created_ignores_an_unknown_or_missing_stage(tmp_path: Path) -> N
     # The stage already disappeared: cleanup is a no-op, never an error.
     recovery._remove_created(str(stage), (1, 1))
     assert not stage.exists()
+
+
+def test_project_recovery_requires_the_scoped_path_check(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    outside = tmp_path / "other"
+    outside.mkdir()
+
+    def canonical_path(path: str) -> str:
+        assert path == str(outside.resolve())
+        raise ToolError(PATH_NOT_ALLOWED, "outside the approved project")
+
+    ctx = SimpleNamespace(
+        project_root=str(project),
+        project_restricted=True,
+        settings={"recovery_directory": str(outside)},
+        canonical_path=canonical_path,
+    )
+    with pytest.raises(ToolError) as excinfo:
+        recovery._require_recovery_directory(ctx)
+    assert excinfo.value.code == "VALIDATION_FAILED"
+    assert excinfo.value.details["reason"] == "checkpoint_failed"
+    assert excinfo.value.details["nextAction"] == "inspect_recovery_directory"
+    assert excinfo.value.details["path"] == str(outside)
+    assert list(outside.iterdir()) == []

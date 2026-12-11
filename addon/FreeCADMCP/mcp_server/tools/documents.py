@@ -437,8 +437,9 @@ TOOL_DEFINITIONS = [
         "actual Name, Label, object count, file path and current generation. "
         "Call inspect_documents first. For a model already open, reuse its internal "
         "name across turns. Use reload_document when a fresh copy from disk is needed. "
-        "Every open requires approval in FreeCAD because loading an FCStd "
-        "file can execute embedded Python. A failed load removes only documents "
+        "Loading an FCStd file can execute embedded Python. FreeCAD requires "
+        "individual approval unless a project grant covers the path. "
+        "A failed load removes only documents "
         "it newly introduced. A path that is already "
         "open returns the live in-memory document without re-reading the "
         "file, reported as alreadyOpen.",
@@ -446,7 +447,7 @@ TOOL_DEFINITIONS = [
             "path": {"type": "string", "minLength": 1},
             "untrusted": {
                 "type": "boolean",
-                "description": "Legacy compatibility field. FreeCAD approval is always required.",
+                "description": "Legacy compatibility field. Approval is controlled by FreeCAD.",
             },
         },
         ["path"],
@@ -503,10 +504,10 @@ TOOL_DEFINITIONS = [
         "reload_document",
         "Refresh a document from its saved .FCStd file when a fresh copy is needed. "
         "For ordinary follow-up work, reuse the live document's internal name. "
-        "FreeCAD asks for approval "
-        "before closing the current document and opening the file. Returns the actual reopened "
-        "Name, Label, object count, file path and generation. If reopening "
-        "fails after the close, the error says so truthfully; no rollback is "
+        "An approved project covers clean reloads. FreeCAD asks for approval before "
+        "discarding unsaved changes or reloading without a project grant. "
+        "Returns the reopened Name, Label, object count, file path and generation. "
+        "If reopening fails after the close, the error says so truthfully; no rollback is "
         "claimed because the old in-memory document is already gone.",
         {"document": _DOCUMENT_SCHEMA},
         ["document"],
@@ -527,6 +528,7 @@ TOOL_DEFINITIONS = [
 def _new_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     """Create a new empty document and report its identity and generation."""
     name = arguments["name"]
+    ctx.require_working_folder()
     try:
         doc = ctx.App.newDocument(name)
         doc.recompute()
@@ -534,6 +536,7 @@ def _new_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         raise ToolError(
             VALIDATION_FAILED, f"creating document '{name}' failed: {_describe(exc)}"
         ) from exc
+    ctx.track_new_document(doc)
     return _document_payload(ctx, doc)
 
 

@@ -45,18 +45,19 @@ The settings file accepts:
 - `recovery_enabled`
 - `recovery_directory`
 - `allow_scripts`
+- `show_project_trust_warning`
 
 Invalid settings fail closed. The settings loader generates and stores a loopback token on first use or upgrade. Network mode without a network token creates and stores one before startup.
 
-Use absolute paths under `allowed_roots` for document, import, export, and FEM file operations. The absolute `recovery_directory` is allowed automatically. `allowed_roots` does not restrict `run_script`.
+Use absolute paths under `allowed_roots` for document, import, export, and FEM file operations. With project grants, use paths relative to the working folder in `projectRoot` or absolute paths inside any of the `projectFolders` trees. Keep any recovery directory inside an approved tree. Approved Python runs with the FreeCAD user's permissions.
 
-Scripting, allowed-roots, and recovery settings take effect on a running
-server as soon as they are saved. Port, network access, and allowed-IP
+Scripting, allowed-roots, recovery, and the project trust warning settings
+take effect on a running server as soon as they are saved. Port, network access, and allowed-IP
 changes take effect after a server restart.
 
 ## Consent
 
-Expect consent for these calls:
+Expect individual consent by default for these calls:
 
 - Every `open_document` call.
 - Every `import_model` call.
@@ -66,7 +67,13 @@ Expect consent for these calls:
 - `export` over an existing destination.
 - Every `run_script` call. FreeCAD shows the source under **Show Details**.
 
-The operator selects **Allow Once** in FreeCAD. The local prompt expires after 30 seconds or at the operation deadline, whichever comes first. The tool refuses the effect when approval is unavailable, declined, cancelled, expired, or the target changes. A form-capable client first answers the fixed confirmation form. The signed `requestState` is single-use, target-bound, and valid for 300 seconds.
+The operator selects **Allow Once** in FreeCAD. The local prompt expires after 30 seconds or at the operation deadline, whichever comes first. The tool refuses the effect when approval is unavailable, declined, cancelled, expired, or the target changes. A form-capable client first answers the fixed confirmation form. The signed `requestState` is single-use, target-bound, and valid for 300 seconds. A project change invalidates it. If the server returns `project_grant_covers_target`, send a fresh tool call without `requestState` or `inputResponses`.
+
+The operator can use **Manage Project Folders…** in the workbench to approve or revoke directory trees and choose a working folder. `inspect_documents` returns `projectRoot`, `projectFolders`, and the scoped document inventory. Grants cover opening and importing files, reloading clean documents, and overwrites in approved trees. Discarding unsaved changes and executing Python still need individual approval. Grants apply to all authenticated clients of this server. Stopping the server clears them.
+
+If the user asks for a folder grant, call `request_project_folder` with the absolute folder path and a short reason for the operator. Local approval in FreeCAD creates the grant. Use the returned `projectFolders` and `projectRoot` before proceeding. If a working folder is no longer selected, use an absolute path inside a surviving grant or have the operator select a working folder first. `new_document` and `run_fem`
+also need a working folder while grants are active. For
+`reason: working_folder_required`, ask the operator to select one in FreeCAD. A path covered by an existing grant returns `alreadyApproved: true` without a prompt.
 
 ## Tasks and cancellation
 
@@ -79,7 +86,7 @@ The server can detach `measure`, `export`, `run_fem`, and `run_script` when the 
 
 Use `tasks/update` to acknowledge a task. An export task that would overwrite a file waits for approval in FreeCAD. Use `tasks/cancel` to cancel the wait.
 
-Cancellation does not kill a running CalculiX solve. Cancellation and deadline expiry do not stop a `run_script` call that already started.
+CalculiX can finish after cancellation and load its results while the solve scope and scratch directory remain valid. The result records `cancellation_requested`. Cancellation and deadline expiry do not stop a `run_script` call that already started.
 
 The store allows 32 active tasks. It retains at most 1024 records for one hour and advertises a 500 ms poll interval.
 

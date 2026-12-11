@@ -355,7 +355,13 @@ def _context_selection(ctx: Any) -> tuple[dict[str, Any], set[str]]:
     # and forces the count to null.
     rows: list[tuple[Any, Any, bool]] = []
     known_count = 0
+    in_project = ctx.project_restricted
     for so in selection_objects:
+        if in_project:
+            try:
+                ctx.require_document(so.DocumentName)
+            except Exception:
+                continue
         try:
             subelements = list(so.SubElementNames)
         except Exception:
@@ -440,6 +446,7 @@ def inspect_user_context(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     """
 
     unavailable: set[str] = set()
+    in_project = ctx.project_restricted
 
     active_document: dict[str, Any] | None = None
     active_doc = None
@@ -447,6 +454,9 @@ def inspect_user_context(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     try:
         active_doc = ctx.App.ActiveDocument
     except Exception:
+        unavailable.add("activeDocument")
+    if in_project and active_doc is not None and not ctx.document_in_scope(active_doc):
+        active_doc = None
         unavailable.add("activeDocument")
     if active_doc is not None:
         try:
@@ -466,6 +476,7 @@ def inspect_user_context(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
 
     active_object: dict[str, Any] | None = None
     edit_object: dict[str, Any] | None = None
+    gui_doc = None
     if active_doc is not None:
         try:
             gui_doc = ctx.Gui.getDocument(active_doc_name)
@@ -511,7 +522,13 @@ def inspect_user_context(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     view: Any = None
     try:
         view = ctx.Gui.getMainWindow().getActiveWindow()
+        # The foreground may be another document or a non-3D window.
+        # Disclose view details only when the in-scope GUI document owns it.
+        if in_project and view is not None and view is not getattr(gui_doc, "ActiveView", None):
+            unavailable.add("activeView")
+            view = None
     except Exception:
+        view = None
         unavailable.add("activeView")
     active_view: dict[str, Any] | None = None
     if view is not None:

@@ -140,6 +140,12 @@ class FakeCtx:
     def add_document(self, doc):
         self.App.documents[doc.Name] = doc
 
+    def require_working_folder(self):
+        return None
+
+    def track_new_document(self, doc):
+        """This fixture uses the unrestricted document inventory."""
+
     def require_document(self, name):
         doc = self.App.documents.get(name)
         if doc is None:
