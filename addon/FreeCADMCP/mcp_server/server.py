@@ -49,6 +49,12 @@ from PySide import QtCore
 from mcp_server import gui_approval, gui_dispatch, topology_query
 from mcp_server.agent_documents import check_document_links, check_session_arguments
 from mcp_server.agent_paths import file_identity, folders_overlap, session_file_identity
+from mcp_server.agent_sessions import (
+    MAX_AGENT_SESSIONS,
+    AgentSessionStore,
+    SavedAgentSession,
+    SavedFolder,
+)
 from mcp_server.http_server import McpHTTPServer, StreamResponse
 from mcp_server.legacy_protocol import authentication_principal
 from mcp_server.project_scope import FolderGrant as _FolderGrant
@@ -82,7 +88,12 @@ from mcp_server.protocol import (
     tool_result,
     validate_schema,
 )
-from mcp_server.settings import SettingsError, load_settings, suppress_project_trust_warning
+from mcp_server.settings import (
+    SettingsError,
+    default_settings_path,
+    load_settings,
+    suppress_project_trust_warning,
+)
 from mcp_server.subscriptions import (
     DOCUMENTS_RESOURCE_URI,
     SubscriptionClosed,
@@ -221,7 +232,6 @@ _RESTART_SETTINGS_KEYS = (
     "token",
     "require_agent_sessions",
 )
-_MAX_AGENT_SESSIONS = 32
 _AGENT_PRINCIPAL_PREFIX = "agent:"
 
 
@@ -597,13 +607,14 @@ class _AgentDiscovery:
     epoch: int = 0
 
 
-@dataclass
+@dataclass(frozen=True)
 class _AgentSession:
     label: str
     token: str = field(repr=False)
     project: _ProjectScope
     discovery: _AgentDiscovery = field(default_factory=_AgentDiscovery)
     revoked: threading.Event = field(default_factory=threading.Event, repr=False)
+    persistent: bool = False
 
 
 def _agent_id(principal: str | None) -> str | None:
@@ -922,6 +933,11 @@ class Server:
         self._project = _ProjectScope()
         self._agent_sessions: dict[str, _AgentSession] = {}
         self.require_agent_sessions = bool(self.settings.get("require_agent_sessions", False))
+        self._agent_store = (
+            AgentSessionStore(settings_path or default_settings_path())
+            if self.require_agent_sessions
+            else None
+        )
         self._settings_lock = threading.Lock()
         self._http: McpHTTPServer | None = None
         self._observer: _DocumentObserver | None = None
@@ -1187,7 +1203,7 @@ class Server:
         with self._state_lock:
             if not self.require_agent_sessions or self._state != "running":
                 raise ToolError(SERVER_BUSY, "Start the MCP server with separate sessions enabled.")
-            if len(self._agent_sessions) >= _MAX_AGENT_SESSIONS:
+            if len(self._agent_sessions) >= MAX_AGENT_SESSIONS:
                 raise ToolError(SERVER_BUSY, "Revoke a session before creating another.")
             if any(
                 session.label.casefold() == label.casefold()
@@ -1208,6 +1224,53 @@ class Server:
     def agent_session_token(self, session_id: str) -> str:
         return self._require_agent_session(session_id).token
 
+    def agent_session_is_persistent(self, session_id: str) -> bool:
+        return self._require_agent_session(session_id).persistent
+
+    def set_agent_session_persistent(self, session_id: str, persistent: bool) -> None:
+        """Commit the checkbox change before publishing it to the session manager."""
+        with self._state_lock:
+            if self._state != "running":
+                raise ToolError(SERVER_BUSY, "Start the MCP server to change session persistence.")
+            session = self._require_agent_session(session_id)
+            if persistent != session.persistent:
+                updated = replace(session, persistent=persistent)
+                self._save_agent_session(session_id, updated)
+                self._agent_sessions[session_id] = updated
+
+    def _saved_agent_sessions(self) -> dict[str, SavedAgentSession]:
+        return {
+            identity: self._saved_agent_session(identity, session)
+            for identity, session in self._agent_sessions.items()
+            if session.persistent
+        }
+
+    @staticmethod
+    def _saved_agent_session(identity: str, session: _AgentSession) -> SavedAgentSession:
+        # Every named folder grant records the approved directory's identity.
+        return SavedAgentSession(
+            identity,
+            session.label,
+            session.token,
+            session.project.root,
+            tuple(grant.directory for grant in session.project.folders),
+        )
+
+    def _save_agent_session(self, session_id: str, updated: _AgentSession | None) -> None:
+        """Write the proposed persistent set while holding the server state lock."""
+        saved = self._saved_agent_sessions()
+        if updated is not None and updated.persistent:
+            saved[session_id] = self._saved_agent_session(session_id, updated)
+        else:
+            saved.pop(session_id, None)
+        try:
+            self._agent_store.save(list(saved.values()))
+        except SettingsError as exc:
+            raise ToolError(VALIDATION_FAILED, str(exc), {"reason": "session_storage"}) from exc
+
+    def _agent_session_current(self, session: _AgentSession) -> bool:
+        return not session.persistent or self._agent_store.is_current()
+
     def _require_agent_session(self, session_id: str) -> _AgentSession:
         session = self._agent_sessions.get(session_id)
         if session is None:
@@ -1219,9 +1282,12 @@ class Server:
         # Subscription admission follows this order too. Release these locks
         # before entering the legacy adapter, whose admission rechecks liveness.
         with self._subscription_admission_lock, self._state_lock, self._ops_lock:
-            session = self._agent_sessions.pop(session_id, None)
+            session = self._agent_sessions.get(session_id)
             if session is None:
                 return
+            if session.persistent:
+                self._save_agent_session(session_id, None)
+            del self._agent_sessions[session_id]
             session.revoked.set()
             for op in self._ops.values():
                 if op.project.session_id == session_id:
@@ -1234,7 +1300,9 @@ class Server:
         with self._state_lock:
             for session_id, session in self._agent_sessions.items():
                 if hmac.compare_digest(candidate, session.token.encode("ascii")):
-                    return f"{_AGENT_PRINCIPAL_PREFIX}{session_id}"
+                    if self._agent_session_current(session):
+                        return f"{_AGENT_PRINCIPAL_PREFIX}{session_id}"
+                    return None
         return None
 
     def _agent_principal_is_live(self, principal: str) -> bool:
@@ -1244,10 +1312,11 @@ class Server:
     def _project_for_principal(self, principal: str) -> _ProjectScope:
         if not self.require_agent_sessions:
             return self._project
-        session = self._agent_sessions.get(_agent_id(principal))
-        if session is None:
-            raise ProtocolError(INVALID_REQUEST, "The agent session has ended.")
-        return session.project
+        with self._state_lock:
+            session = self._agent_sessions.get(_agent_id(principal))
+            if session is None or not self._agent_session_current(session):
+                raise ProtocolError(INVALID_REQUEST, "The agent session has ended.")
+            return session.project
 
     def _current_project(self, session_id: str | None) -> _ProjectScope:
         if session_id is not None:
@@ -1265,13 +1334,20 @@ class Server:
 
     def _retained_folders(self, project: _ProjectScope) -> tuple[_FolderGrant, ...]:
         try:
-            return project.retained_folders(self._current_project(project.session_id))
+            retained = project.retained_folders(self._current_project(project.session_id))
         except ToolError:
             return ()
+        return tuple(
+            grant
+            for grant in retained
+            if grant.directory is None or grant.directory == SavedFolder.current(grant.root)
+        )
 
     def _request_project_is_valid(self, project: _ProjectScope) -> bool:
         try:
-            return project.is_valid_for(self._current_project(project.session_id))
+            if not project.folders:
+                return project is self._current_project(project.session_id)
+            return bool(self._retained_folders(project))
         except ToolError:
             return False
 
@@ -1280,6 +1356,12 @@ class Server:
 
     def _check_project(self, project: _ProjectScope) -> None:
         """Fail a request once it has lost its entire admitted scope."""
+        if project.session_id is not None:
+            session = self._require_agent_session(project.session_id)
+            if not self._agent_session_current(session):
+                raise ToolError(
+                    CONSENT_DENIED, "Saved agent sessions changed. Reconnect after restart."
+                )
         if not self._request_project_is_valid(project):
             raise ToolError(
                 CONSENT_DENIED,
@@ -1324,6 +1406,15 @@ class Server:
                 "The project folder changed. Approve it again.",
                 {"reason": "folder_target_changed"},
             )
+        directory = None
+        if session_id is not None:
+            directory = SavedFolder.current(approved_directory)
+            if directory is None:
+                raise ToolError(
+                    CONSENT_DENIED,
+                    "The project folder changed. Approve it again.",
+                    {"reason": "folder_target_changed"},
+                )
         checked_grants = self.check_project_folder_available(approved_directory, session_id)
         with self._state_lock, self._ops_lock:
             self._check_project_change(session_id, approved_operation, expected_project)
@@ -1334,7 +1425,7 @@ class Server:
                     {"reason": "allowed_roots_changed"},
                 )
             current = self._current_project(session_id)
-            if any(grant.root == approved_directory for grant in current.folders):
+            if any(grant.root == approved_directory for grant in self._retained_folders(current)):
                 return current
             if not self._other_session_grants(session_id) <= checked_grants:
                 raise ToolError(
@@ -1342,7 +1433,8 @@ class Server:
                     "Agent folder grants changed. Request approval again.",
                     {"reason": "project_changed"},
                 )
-            project = current.with_folders((*current.folders, _FolderGrant(approved_directory)))
+            folders = tuple(grant for grant in current.folders if grant.root != approved_directory)
+            project = current.with_folders((*folders, _FolderGrant(approved_directory, directory)))
             self._change_project(project, approved_operation=approved_operation)
         self._publish_grant_change(session_id)
         return project
@@ -1369,6 +1461,8 @@ class Server:
         with self._state_lock, self._ops_lock:
             self._check_project_change(session_id)
             current = self._current_project(session_id)
+            if not any(grant.root == directory for grant in self._retained_folders(current)):
+                raise ToolError(PATH_NOT_ALLOWED, "Select an approved project folder.")
             try:
                 project = current.with_working_folder(directory)
             except ValueError as exc:
@@ -1454,7 +1548,11 @@ class Server:
         if project.session_id is None:
             self._project = project
         else:
-            self._require_agent_session(project.session_id).project = project
+            session_id = project.session_id
+            updated = replace(self._require_agent_session(session_id), project=project)
+            if updated.persistent:
+                self._save_agent_session(session_id, updated)
+            self._agent_sessions[session_id] = updated
         self._cancel_out_of_scope_operations(approved_operation)
 
     def _cancel_out_of_scope_operations(self, approved_operation: _Operation | None = None) -> None:
@@ -3879,6 +3977,40 @@ class Server:
     # Startup / shutdown
     # ------------------------------------------------------------------
 
+    def _restore_agent_sessions(self) -> None:
+        """Load opted-in sessions and retire grants whose directories have changed."""
+        if self._agent_store is None:
+            return
+        saved = self._agent_store.load()
+        for session in saved:
+            grants = []
+            for folder in session.folders:
+                try:
+                    if self.project_folder(folder.path) != folder.path:
+                        continue
+                except ToolError:
+                    continue
+                if SavedFolder.current(folder.path) != folder:
+                    continue
+                try:
+                    self.check_project_folder_available(folder.path, session.session_id)
+                except ToolError as exc:
+                    raise SettingsError(
+                        "Saved agent sessions have overlapping project folders."
+                    ) from exc
+                grants.append(_FolderGrant(folder.path, folder))
+            roots = [grant.root for grant in grants]
+            working = session.working_folder if session.working_folder in roots else None
+            self._agent_sessions[session.session_id] = _AgentSession(
+                session.label,
+                session.token,
+                _ProjectScope(working, folders=tuple(grants), session_id=session.session_id),
+                persistent=True,
+            )
+        current = list(self._saved_agent_sessions().values())
+        if current != saved:
+            self._agent_store.save(current)
+
     def bind(self) -> None:
         """Capture capabilities, initialize the dispatcher, start HTTP,
         then register the observer. Must run on the GUI thread. On failure
@@ -3894,6 +4026,7 @@ class Server:
             token = self.connection_token()
             if not token and not self.require_agent_sessions:
                 raise RuntimeError("MCP HTTP requires a bearer token")
+            self._restore_agent_sessions()
             self._capture_static_capabilities()
             gui_dispatch.initialize()
             self._http = McpHTTPServer(
@@ -3938,6 +4071,7 @@ class Server:
         except Exception:
             pass
         with self._state_lock:
+            self._agent_sessions.clear()
             self._state = "stopped"
             self._bound = False
 

@@ -957,8 +957,15 @@ class ManageAgentSessionsCommand:
             return
         dialog.setWindowTitle(_tr("Manage Agent Sessions"))
         dialog.setMinimumWidth(520)
-        sessions = QtWidgets.QListWidget(dialog)
+        sessions = QtWidgets.QTreeWidget(dialog)
         sessions.setAccessibleName(_tr("Agent sessions"))
+        sessions.setHeaderLabels([_tr("Agent session"), _tr("Keep after restart")])
+        sessions.setRootIsDecorated(False)
+        sessions.setUniformRowHeights(True)
+        header = sessions.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        header.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
         add = QtWidgets.QPushButton(_tr("New Session…"), dialog)
         copy_token = QtWidgets.QPushButton(_tr("Copy Token"), dialog)
         folders = QtWidgets.QPushButton(_tr("Manage Folders…"), dialog)
@@ -968,7 +975,7 @@ class ManageAgentSessionsCommand:
 
         def selected():
             item = sessions.currentItem()
-            return item.data(QtCore.Qt.UserRole) if item is not None else None
+            return item.data(0, QtCore.Qt.UserRole) if item is not None else None
 
         def update_selection(*_args):
             for button in (copy_token, folders, revoke):
@@ -977,18 +984,35 @@ class ManageAgentSessionsCommand:
 
         def refresh(selection=None):
             nonlocal listed_sessions
-            current = server.agent_sessions()
+            current = [
+                (session_id, label, server.agent_session_is_persistent(session_id))
+                for session_id, label in server.agent_sessions()
+            ]
             if current == listed_sessions:
                 return
             selection = selection or selected()
             listed_sessions = current
-            sessions.clear()
-            for session_id, label in current:
-                row = QtWidgets.QListWidgetItem(f"{label} ({session_id[:8]})", sessions)
-                row.setData(QtCore.Qt.UserRole, session_id)
-                if session_id == selection:
-                    sessions.setCurrentItem(row)
+            with QtCore.QSignalBlocker(sessions):
+                sessions.clear()
+                for session_id, label, persistent in current:
+                    row = QtWidgets.QTreeWidgetItem(sessions, [f"{label} ({session_id[:8]})"])
+                    row.setData(0, QtCore.Qt.UserRole, session_id)
+                    row.setCheckState(1, QtCore.Qt.Checked if persistent else QtCore.Qt.Unchecked)
+                    if session_id == selection:
+                        sessions.setCurrentItem(row)
             update_selection()
+
+        def persistence_changed(row, column):
+            if column != 1:
+                return
+            session_id = row.data(0, QtCore.Qt.UserRole)
+            persistent = row.checkState(1) == QtCore.Qt.Checked
+            try:
+                server.set_agent_session_persistent(session_id, persistent)
+            except ToolError as exc:
+                with QtCore.QSignalBlocker(sessions):
+                    row.setCheckState(1, QtCore.Qt.Unchecked if persistent else QtCore.Qt.Checked)
+                _warn(str(exc))
 
         def create():
             label, accepted = QtWidgets.QInputDialog.getText(
@@ -1023,6 +1047,7 @@ class ManageAgentSessionsCommand:
             refresh()
 
         sessions.currentItemChanged.connect(update_selection)
+        sessions.itemChanged.connect(persistence_changed)
         add.clicked.connect(create)
         copy_token.clicked.connect(lambda: with_session(copy))
         folders.clicked.connect(
@@ -1032,7 +1057,10 @@ class ManageAgentSessionsCommand:
         close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close, parent=dialog)
         close.rejected.connect(dialog.reject)
         note = QtWidgets.QLabel(
-            _tr("Use a different token for each client. Sessions expire when the server stops."),
+            _tr(
+                "Use a different token for each client. Checked sessions keep their "
+                "credentials and folder grants after a restart."
+            ),
             dialog,
         )
         note.setWordWrap(True)
