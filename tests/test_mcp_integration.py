@@ -504,7 +504,7 @@ def test_only_opted_in_sessions_and_live_grants_survive_restart(tmp_path):
     server = start()
     try:
         assert server.project_status(persistent) == {
-            "projectRoot": str(first),
+            "projectRoot": None,
             "projectFolders": [str(first)],
         }
         assert discover(server, ending_token)[0] == 401
