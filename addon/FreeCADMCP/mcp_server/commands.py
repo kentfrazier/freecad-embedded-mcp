@@ -22,18 +22,17 @@ from PySide import QtCore, QtGui, QtWidgets
 from mcp_server import gui_approval
 from mcp_server import server as mcp_server_module
 from mcp_server.ip_parse import validate_allowed_ips
+from mcp_server.project_scope import path_in_root
 from mcp_server.protocol import ToolError
 from mcp_server.settings import (
     SettingsError,
     load_settings,
     save_settings,
-    suppress_project_trust_warning,
 )
 
 _TOGGLE_COMMAND = "Toggle_MCP_Server"
 _DETAILS_COMMAND = "Connection_Details"
 _SETTINGS_COMMAND = "MCP_Settings"
-_PROJECT_COMMAND = "Approve_Project_Folder"
 _MANAGE_PROJECTS_COMMAND = "Manage_Project_Folders"
 _END_PROJECT_COMMAND = "End_Project_Access"
 
@@ -85,9 +84,9 @@ def _report_error(message: str) -> None:
     FreeCAD.Console.PrintError(f"{message}\n")
 
 
-def _warn(message: str) -> None:
-    """Show a modal native warning dialog owned by the main window."""
-    window = _main_window()
+def _warn(message: str, *, parent=None) -> None:
+    """Show a native warning owned by the dialog that initiated the action."""
+    window = parent if parent is not None else _main_window()
     QtWidgets.QMessageBox.warning(window, "FreeCAD MCP", message)
 
 
@@ -676,25 +675,6 @@ class ConnectionDetailsCommand:
 # ---------------------------------------------------------------------------
 
 
-class ApproveProjectFolderCommand:
-    """Select and explicitly approve a project on the local FreeCAD desktop."""
-
-    def GetResources(self):
-        return {
-            "MenuText": _tr("Approve Project Folder…"),
-            "ToolTip": _tr("Approve one directory tree for this MCP server session"),
-            "Pixmap": _icon_path("mcp-workbench.svg"),
-        }
-
-    def IsActive(self):
-        return mcp_server_module.server_status()["state"] == "running"
-
-    def Activated(self):
-        server = mcp_server_module.get_server()
-        if server is not None and self.IsActive():
-            _approve_project_folder(server, _main_window())
-
-
 def _approve_project_folder(server, window) -> None:
     """Show the folder picker and the one-time local trust decision."""
     folder = QtWidgets.QFileDialog.getExistingDirectory(
@@ -704,12 +684,12 @@ def _approve_project_folder(server, window) -> None:
         return
     try:
         directory = server.project_folder(folder)
-        show_warning = load_settings()["show_project_trust_warning"]
+        show_warning = server.settings.get("show_project_trust_warning", True)
         approved, suppress_warning = gui_approval.confirm_project_folder(
             FreeCADGui, directory, show_warning=show_warning, parent=window
         )
     except (SettingsError, ToolError) as exc:
-        _warn(str(exc))
+        _warn(str(exc), parent=window)
         return
     if not approved:
         return
@@ -717,15 +697,18 @@ def _approve_project_folder(server, window) -> None:
     try:
         server.approve_project_folder(directory)
     except ToolError as exc:
-        _warn(str(exc))
+        _warn(str(exc), parent=window)
         return
     _controller_refresh()
     _show_status_bar(_tr("MCP project folder approved: {folder}").format(folder=directory))
     if suppress_warning:
         try:
-            suppress_project_trust_warning()
+            server.suppress_project_trust_warning()
         except SettingsError as exc:
-            _warn(_tr("Could not save the project warning preference: {error}").format(error=exc))
+            _warn(
+                _tr("Could not save the project warning preference: {error}").format(error=exc),
+                parent=window,
+            )
 
 
 class ManageProjectFoldersCommand:
@@ -761,7 +744,7 @@ class ManageProjectFoldersCommand:
             item = folders.currentItem()
             return item.data(QtCore.Qt.UserRole) if item is not None else None
 
-        def update_selection():
+        def update_selection(*_args):
             selected = selection()
             status = server.status()
             approved = status.get("projectFolders", ())
@@ -771,9 +754,7 @@ class ManageProjectFoldersCommand:
             parents = [
                 path
                 for path in approved
-                if selected is not None
-                and path != selected
-                and mcp_server_module._path_in_root(selected, path)
+                if selected is not None and path != selected and path_in_root(selected, path)
             ]
             if parents:
                 note.setText(
@@ -807,7 +788,7 @@ class ManageProjectFoldersCommand:
             try:
                 callback()
             except ToolError as exc:
-                _warn(str(exc))
+                _warn(str(exc), parent=dialog)
             _controller_refresh()
             refresh()
 
@@ -1073,7 +1054,6 @@ def register_commands() -> None:
     FreeCADGui.addCommand(_TOGGLE_COMMAND, ToggleMCPServerCommand())
     FreeCADGui.addCommand(_DETAILS_COMMAND, ConnectionDetailsCommand())
     FreeCADGui.addCommand(_SETTINGS_COMMAND, MCPSettingsCommand())
-    FreeCADGui.addCommand(_PROJECT_COMMAND, ApproveProjectFolderCommand())
     FreeCADGui.addCommand(_MANAGE_PROJECTS_COMMAND, ManageProjectFoldersCommand())
     FreeCADGui.addCommand(_END_PROJECT_COMMAND, EndProjectAccessCommand())
     _REGISTERED = True

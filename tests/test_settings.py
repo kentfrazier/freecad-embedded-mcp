@@ -27,6 +27,7 @@ from mcp_server.settings import (
     SettingsError,
     load_settings,
     save_settings,
+    suppress_project_trust_warning,
 )
 
 POSIX = os.name == "posix"
@@ -69,6 +70,15 @@ def test_missing_file_bootstraps_local_defaults(tmp_path):
 
     on_disk = json.loads(path.read_text(encoding="utf-8"))
     assert on_disk == settings
+
+
+def test_warning_suppression_preserves_the_latest_profile_settings(tmp_path):
+    path = tmp_path / "settings.json"
+    save_settings(valid_settings(), path)
+    updated = load_settings(path) | {"port": 7890, "token": "new-token"}
+    save_settings(updated, path)
+    suppress_project_trust_warning(path)
+    assert load_settings(path) == updated | {"show_project_trust_warning": False}
 
 
 def test_project_warning_preference_can_be_disabled_and_restored(tmp_path):

@@ -528,6 +528,8 @@ TOOL_DEFINITIONS = [
 def _new_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     """Create a new empty document and report its identity and generation."""
     name = arguments["name"]
+    if getattr(ctx, "project_root", None) is not None:
+        ctx.require_working_folder()
     try:
         doc = ctx.App.newDocument(name)
         doc.recompute()

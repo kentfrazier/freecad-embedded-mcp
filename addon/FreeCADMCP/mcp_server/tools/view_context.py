@@ -521,11 +521,12 @@ def inspect_user_context(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
 
     view: Any = None
     try:
-        if in_project:
-            if gui_doc is not None:
-                view = gui_doc.activeView()
-        else:
-            view = ctx.Gui.getMainWindow().getActiveWindow()
+        view = ctx.Gui.getMainWindow().getActiveWindow()
+        # The foreground may be another document or a non-3D window.
+        # Disclose view details only when the in-scope GUI document owns it.
+        if in_project and view is not None and view is not getattr(gui_doc, "ActiveView", None):
+            unavailable.add("activeView")
+            view = None
     except Exception:
         unavailable.add("activeView")
     active_view: dict[str, Any] | None = None

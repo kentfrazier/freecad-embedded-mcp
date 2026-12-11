@@ -38,6 +38,7 @@ from collections.abc import Callable
 from typing import Any
 
 from mcp_server.protocol import (
+    CONSENT_DENIED,
     OBJECT_NOT_FOUND,
     PATH_NOT_ALLOWED,
     SERVER_BUSY,
@@ -333,6 +334,8 @@ def run_fem(ctx: Any, arguments: dict[str, Any]) -> Any:
             details=prereq,
         )
 
+    if getattr(ctx, "project_root", None) is not None:
+        ctx.require_working_folder()
     solver, created_solver = _prepare_solver(ctx, doc, analysis)
 
     # The working directory exists only after every document mutation has
@@ -554,7 +557,7 @@ def _check_analysis_members(analysis: Any, solver: Any, mesh: Any) -> None:
 
 
 def _create_working_directory(ctx: Any) -> str:
-    """Unique empty working directory under the first allowed root that works.
+    """Create a fem_mcp_* directory in the working folder or an allowed root.
 
     Created before ``CalculiXTools`` construction so the native working
     directory preference logic keeps it. Runs only after every document
@@ -563,7 +566,7 @@ def _create_working_directory(ctx: Any) -> str:
     """
     project_root = getattr(ctx, "project_root", None)
     if project_root is not None:
-        roots = [ctx.canonical_path(project_root)]
+        roots = [ctx.require_working_folder()]
     else:
         roots = list((getattr(ctx, "settings", None) or {}).get("allowed_roots") or [])
     if not roots:
@@ -577,10 +580,14 @@ def _create_working_directory(ctx: Any) -> str:
             return tempfile.mkdtemp(prefix="fem_mcp_", dir=root)
         except OSError as exc:
             last_error = exc
+    location = (
+        f"the approved working folder {project_root!r}"
+        if project_root is not None
+        else f"any of the {len(roots)} configured allowed roots"
+    )
     raise ToolError(
         VALIDATION_FAILED,
-        f"cannot create the FEM working directory under any of the "
-        f"{len(roots)} configured allowed roots",
+        f"cannot create the FEM working directory under {location}",
         details={
             "reason": "working_directory_unavailable",
             "os_error": str(last_error),
@@ -714,7 +721,13 @@ class _FemSolve:
     # -- native result loading (runs on the GUI thread via Qt slots) --------
 
     def _guard_before_load(self) -> None:
-        """Validate existence/identity/generation BEFORE the native loader mutates."""
+        """Validate the inputs immediately before the native loader reads results."""
+        if self._cancel_requested():
+            raise ToolError(
+                CONSENT_DENIED, "FEM result loading was cancelled.", {"reason": "cancelled"}
+            )
+        if getattr(self.ctx, "project_root", None) is not None:
+            self.ctx.canonical_path(self.working_dir)
         try:
             # Existence first: a closed document is never interrogated for
             # identity, and a same-name reopen resolves to the new document

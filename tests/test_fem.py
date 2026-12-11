@@ -903,7 +903,7 @@ def test_prepare_tool_error_after_solver_creation_reports_changed_state(tmp_path
         }
 
 
-def test_cancel_event_marks_requested_without_touching_the_result(
+def test_cancel_event_lets_solver_exit_and_refuses_result_loading(
     tmp_path: Path,
 ) -> None:
     with load_fem() as fem:
@@ -925,8 +925,29 @@ def test_cancel_event_marks_requested_without_touching_the_result(
 
         tool.process.finished.emit(0, FakeQProcess.ExitStatus.NormalExit)
 
-        payload = future.result(timeout=1)
-        assert payload["cancellation_requested"] is True
-        # Finished before cancellation could take effect: completed, with
-        # the diagnostic — never a false cancelled state.
-        assert future.exception() is None
+        with pytest.raises(ToolError) as excinfo:
+            future.result(timeout=1)
+        assert excinfo.value.code == "CONSENT_DENIED"
+        assert excinfo.value.details["reason"] == "cancelled"
+        assert "identity-Doc" not in ctx.active_solves
+
+
+def test_revoked_scratch_folder_prevents_native_result_loading(tmp_path: Path) -> None:
+    with load_fem() as fem:
+        ctx = FakeCtx(FakeDocument(), tmp_path)
+        future, _doc, _analysis = start_solve(fem, ctx, tmp_path)
+        operation = ctx.active_solves["identity-Doc"]
+        work = working_dir(tmp_path)
+        ctx.project_root = str(tmp_path)
+
+        def refuse(path):
+            assert path == str(work)
+            raise ToolError("PATH_NOT_ALLOWED", "The scratch folder was revoked.")
+
+        ctx.canonical_path = refuse
+        operation.tool.process.finished.emit(0, FakeQProcess.ExitStatus.NormalExit)
+
+        with pytest.raises(ToolError, match="scratch folder was revoked") as excinfo:
+            future.result(timeout=1)
+        assert excinfo.value.code == "PATH_NOT_ALLOWED"
+        assert "identity-Doc" not in ctx.active_solves

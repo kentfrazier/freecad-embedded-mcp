@@ -51,8 +51,10 @@ def confirm_project_folder(
         return translate("FreeCADMCP", text)
 
     message = tr(
-        "Approve this folder and its subfolders for the current MCP session?\n\n{folder}\n\n"
-        "The agent can load, edit, save and export models, including overwriting files. "
+        "Approve this folder and its subfolders for all authenticated MCP clients?\n\n"
+        "{folder}\n\n"
+        "The grant lasts until you revoke it or stop the MCP server. "
+        "Clients can load, edit, save and export models, including overwriting files. "
         "Discarding unsaved changes and running submitted Python still require approval."
     ).format(folder=directory if directory.isprintable() else repr(directory))
     if reason is not None:

@@ -14,11 +14,10 @@ _ICON = str(Path(__file__).resolve().parent.parent / "Resources" / "icons" / "mc
 _TOOLBAR_COMMANDS = ["Toggle_MCP_Server"]
 
 # FreeCAD's appendMenu treats a literal "Separator" item as a separator:
-# the lifecycle action is grouped apart from the two dialogs.
+# group lifecycle, project access, and connection settings.
 _MENU_COMMANDS = [
     "Toggle_MCP_Server",
     "Separator",
-    "Approve_Project_Folder",
     "Manage_Project_Folders",
     "End_Project_Access",
     "Separator",

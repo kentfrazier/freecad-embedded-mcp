@@ -119,7 +119,7 @@ The codes are a closed set: `DOCUMENT_NOT_FOUND`, `OBJECT_NOT_FOUND`, `VALIDATIO
 | Document and object detail | `compact` default | Full detail is opt-in per call. |
 | Property listings | `property_filter`, `property_offset`, `property_limit` | Spreadsheets have hundreds of properties. |
 
-Discovery carries caching hints: `tools/list` and the `discover_capabilities` tool are `ttlMs: 0, cacheScope: private`, while `server/discover` without `refresh` is `ttlMs: 3600000, public`. Clients that cache can skip a round trip; clients that cannot, lose nothing.
+Discovery and tool listings use `ttlMs: 0, cacheScope: private`. The server can reuse a static capability snapshot internally while the document visibility policy matches. Client caches cannot retain document-derived data across a change in access.
 
 `response_detail: "compact"` keeps post-state reports and drops before-state deltas. A model that wants the delta asks for it; most edits do not need to re-read what was already known.
 

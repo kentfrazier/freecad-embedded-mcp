@@ -575,6 +575,7 @@ def test_reveal_never_raises_when_the_gui_is_unavailable():
         principal=None,
         deadline_mono=0.0,
         deadline_s=60.0,
+        project=server._project,
     )
     ctx = server_module._OpContext(server, operation=op, approved_target=None)
 
@@ -683,8 +684,8 @@ def test_discovery_is_gui_independent_and_complete():
     assert result["supportedTypesDocument"] is None
     assert result["refreshError"] is None
     assert "gui" not in result
-    assert result["ttlMs"] == 3_600_000
-    assert result["cacheScope"] == "public"
+    assert result["ttlMs"] == 0
+    assert result["cacheScope"] == "private"
 
 
 def test_discover_capabilities_tool_never_touches_the_gui():
@@ -1209,7 +1210,9 @@ def test_project_inventory_excludes_other_live_documents(project_server):
     FC_STATE["active_document"] = outside
     server.track_new_document(new)
 
-    inventory = server._handle_inspect_documents(server, {})
+    inventory = server._handle_inspect_documents(
+        server_module._ProjectContext(server, server._project), {}
+    )
     assert inventory["projectRoot"] == str(project)
     assert inventory["activeDocument"] is None
     assert [row["name"] for row in inventory["documents"]] == ["Inside", "New"]
@@ -1229,35 +1232,208 @@ def test_project_inventory_excludes_other_live_documents(project_server):
     assert server.require_document("New") is new
 
 
-def test_project_grant_skips_prompt_for_in_scope_open(project_server, monkeypatch):
+@pytest.mark.parametrize(
+    ("name", "extra"),
+    [
+        ("open_document", {}),
+        ("save_document", {}),
+        ("export", {}),
+        ("import_model", {}),
+        ("reload_document", {"discardChanges": False}),
+    ],
+)
+def test_project_grant_skips_prompt_for_covered_targets(project_server, monkeypatch, name, extra):
     server, project = project_server
     _reset_dispatcher_for_tests()
-    target = dict(CONSENT_TARGET, path=str(project / "part.FCStd"), fingerprint={"size": 1})
-    PREFLIGHT_RESULTS["open_document"] = target
+    target = (
+        CONSENT_TARGET | {"path": str(project / "part.FCStd"), "fingerprint": {"size": 1}} | extra
+    )
+    PREFLIGHT_RESULTS[name] = target
     prompts = []
     monkeypatch.setattr(
         server_module.gui_approval, "confirm_operation", lambda *_a, **_kw: prompts.append(True)
     )
-    stream = dispatch(
-        server, "tools/call", {"name": "open_document"}, capabilities=ELICITATION_FORM_CAPS
-    )
+    stream = dispatch(server, "tools/call", {"name": name}, capabilities=ELICITATION_FORM_CAPS)
     result = drain_stream(stream, 2)[0]["result"]
     assert not result.get("isError")
     assert STUB_CALLS[0][1].approved_target == server_module._target_identity(target)
     assert prompts == []
 
 
-def test_project_keeps_consent_for_discarding_changes(project_server):
+@pytest.mark.parametrize("name", ["close_document", "reload_document", "run_script"])
+def test_project_keeps_individual_consent_for_discard_or_python(project_server, name):
     server, project = project_server
     _reset_dispatcher_for_tests()
-    PREFLIGHT_RESULTS["reload_document"] = dict(
+    server._preflights[name] = lambda *_args: dict(
         CONSENT_TARGET, path=str(project / "part.FCStd"), discardChanges=True
     )
-    response = dispatch(
-        server, "tools/call", {"name": "reload_document"}, capabilities=ELICITATION_FORM_CAPS
-    )
+    response = dispatch(server, "tools/call", {"name": name}, capabilities=ELICITATION_FORM_CAPS)
     assert response["result"]["resultType"] == "input_required"
     assert STUB_CALLS == []
+
+
+def test_project_change_invalidates_signed_consent_retry(project_server):
+    server, project = project_server
+    _reset_dispatcher_for_tests()
+    PREFLIGHT_RESULTS["close_document"] = dict(CONSENT_TARGET)
+    state = _call_close(server, rpc_id=1)["result"]["requestState"]
+    another = project.parent / "another"
+    another.mkdir()
+    server.approve_project_folder(str(another))
+
+    retry = _call_close(
+        server,
+        rpc_id=2,
+        request_state=state,
+        input_responses={
+            "confirm": {"action": "accept", "content": {"confirmed": True}},
+        },
+    )
+    assert retry["result"]["resultType"] == "input_required"
+    assert retry["result"]["requestState"] != state
+    assert not STUB_CALLS
+
+
+@pytest.mark.parametrize("kind", ["blocking", "task"])
+def test_first_grant_cancels_operations_admitted_without_grants(tmp_path, kind):
+    server = make_server()
+    server._state = "running"
+    server.settings["allowed_roots"] = [str(tmp_path)]
+    op = server._register_operation(
+        "run_fem", kind=kind, task_id=None, principal=PRINCIPAL, deadline_s=10
+    )
+    server.approve_project_folder(str(tmp_path))
+    assert op.cancel_event.is_set()
+
+
+def test_resource_read_queued_before_last_revocation_does_not_fall_back(project_server):
+    server, project = project_server
+    gui_dispatch.initialize()
+    gui_dispatch._waker = None
+    doc = FakeDoc("Outside")
+    doc.FileName = str(project.parent / "private.FCStd")
+    FC_STATE["documents"] = {doc.Name: doc}
+    result = {}
+
+    def reader():
+        try:
+            result["response"] = dispatch(
+                server,
+                "resources/read",
+                {"uri": "freecad://documents"},
+            )
+        except protocol.ProtocolError as exc:
+            result["error"] = exc
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    assert wait_until(lambda: gui_dispatch.pending_count() == 1)
+    server.revoke_project_folder()
+    gui_dispatch.process_gui_tasks(reschedule=False)
+    thread.join(timeout=5.0)
+    assert "response" not in result
+    assert result["error"].code == protocol.INTERNAL_ERROR
+    assert "approved project changed" in result["error"].message
+    assert doc.FileName not in str(result["error"].data)
+
+
+def test_inventory_and_discovery_use_admitted_scope_after_grant_addition(project_server):
+    server, project = project_server
+    old = FakeDoc("Zed")
+    old.FileName = str(project / "Zed.FCStd")
+    old.supportedTypes = lambda: ["Part::Feature"]
+    FC_STATE["documents"] = {old.Name: old}
+    admitted = server._project
+    ctx = server_module._ProjectContext(server, admitted)
+
+    added = project.parent / "another"
+    added.mkdir()
+    new = FakeDoc("Alpha")
+    new.FileName = str(added / "Alpha.FCStd")
+    new.supportedTypes = lambda: ["PartDesign::Body"]
+    FC_STATE["documents"][new.Name] = new
+    server.approve_project_folder(str(added))
+    server.set_working_folder(str(added))
+
+    for inventory in (server._read_documents(admitted), server._handle_inspect_documents(ctx, {})):
+        assert [row["name"] for row in inventory["documents"]] == [old.Name]
+        assert inventory["projectRoot"] == str(project)
+        assert inventory["projectFolders"] == [str(project)]
+    with pytest.raises(protocol.ToolError) as excinfo:
+        server._probe_capabilities(admitted, new.Name)
+    assert excinfo.value.code == protocol.DOCUMENT_NOT_FOUND
+    discovered = server._tool_discover_capabilities(ctx, {"refresh": True, "detail": "full"})
+    assert discovered["capabilities"]["supportedTypesDocument"] == old.Name
+
+
+def test_queued_path_rechecks_partial_revocation_before_effects(project_server):
+    server, project = project_server
+    another = project.parent / "another"
+    another.mkdir()
+    server.approve_project_folder(str(another))
+    op = server._register_operation(
+        "new_document", kind="blocking", task_id=None, principal=PRINCIPAL, deadline_s=10
+    )
+    ctx = server_module._OpContext(server, operation=op, approved_target=None)
+    server.revoke_project_folder(str(project))
+
+    assert not op.cancel_event.is_set()  # no target has been resolved yet
+    with pytest.raises(protocol.ToolError) as excinfo:
+        ctx.require_working_folder()
+    assert excinfo.value.code == protocol.PATH_NOT_ALLOWED
+    assert "working folder" in excinfo.value.message
+
+
+def test_roots_update_prunes_grants_and_cached_document_types(project_server):
+    server, project = project_server
+    doc = FakeDoc("Alpha")
+    doc.FileName = str(project / "Alpha.FCStd")
+    doc.supportedTypes = lambda: ["Part::Feature"]
+    FC_STATE["documents"] = {doc.Name: doc}
+    admitted = server._project
+    server._publish_capability_probe(server._probe_capabilities(admitted, None), admitted)
+    assert server._capability_snapshot()["supportedTypesDocument"] == doc.Name
+
+    another = project.parent / "another"
+    another.mkdir()
+    old = server.settings
+    server.apply_settings(old | {"allowed_roots": [str(another)]})
+    assert not server.status()["projectFolders"]
+    assert server._capability_snapshot()["supportedTypesDocument"] is None
+    server.apply_settings(old)
+    assert not server.status()["projectFolders"]
+    assert server._capability_snapshot()["supportedTypesDocument"] is None
+
+
+def test_discovery_cache_survives_working_folder_change_but_not_save_as(project_server):
+    server, project = project_server
+    another = project.parent / "another"
+    another.mkdir()
+    server.approve_project_folder(str(another))
+    doc = FakeDoc("PrivateSource")
+    doc.FileName = str(project / "Part.FCStd")
+    doc.supportedTypes = lambda: ["Part::Feature"]
+    FC_STATE["documents"] = {doc.Name: doc}
+    admitted = server._project
+    probe = server._probe_capabilities(admitted, None)
+    server._publish_capability_probe(probe, admitted)
+    server.set_working_folder(str(another))
+    assert server._capability_snapshot()["supportedTypesDocument"] == doc.Name
+
+    doc.FileName = str(project.parent / "Moved.FCStd")
+    server_module._DocumentObserver(server).slotFinishSaveDocument(doc, doc.FileName)
+    with pytest.raises(protocol.ToolError, match="changed during the probe"):
+        server._publish_capability_probe(probe, admitted)
+    for detail in ("compact", "full"):
+        result = dispatch(
+            server,
+            "tools/call",
+            {
+                "name": "discover_capabilities",
+                "arguments": {"detail": detail},
+            },
+        )["result"]["structuredContent"]["capabilities"]
+        assert doc.Name not in str(result)
 
 
 def test_ending_project_revokes_already_admitted_operations(project_server):
@@ -1344,9 +1520,6 @@ def test_agent_request_can_approve_first_folder_and_return_its_grant(tmp_path, m
     server._state = "running"
     server.settings["allowed_roots"] = [str(tmp_path)]
     _reset_dispatcher_for_tests()
-    monkeypatch.setattr(
-        server_module, "load_settings", lambda: {"show_project_trust_warning": True}
-    )
     prompts = []
 
     def confirm(_gui, folder, **kwargs):
@@ -1379,9 +1552,6 @@ def test_denied_or_cancelled_agent_request_leaves_grants_unchanged(
     another = project.parent / "other"
     another.mkdir()
     _reset_dispatcher_for_tests()
-    monkeypatch.setattr(
-        server_module, "load_settings", lambda: {"show_project_trust_warning": True}
-    )
 
     def confirm(_gui, _folder, **kwargs):
         if cancel:
@@ -1422,17 +1592,12 @@ def test_agent_request_reuses_parent_grant_without_prompt(project_server, monkey
 def test_stale_folder_approval_cannot_change_the_current_grants(project_server, monkeypatch):
     server, project = project_server
     requested = project.parent / "requested"
-    manually_approved = project.parent / "manual"
     requested.mkdir()
-    manually_approved.mkdir()
     _reset_dispatcher_for_tests()
-    monkeypatch.setattr(
-        server_module, "load_settings", lambda: {"show_project_trust_warning": True}
-    )
 
     def confirm(*_args, **_kwargs):
-        server.approve_project_folder(str(manually_approved))
-        return True, False
+        server.approve_project_folder(str(requested))
+        return True, True
 
     monkeypatch.setattr(server_module.gui_approval, "confirm_project_folder", confirm)
     stream = dispatch(
@@ -1445,7 +1610,8 @@ def test_stale_folder_approval_cannot_change_the_current_grants(project_server, 
     )
     error = drain_stream(stream, 2)[0]["result"]["structuredContent"]["error"]
     assert error["details"] == {"reason": "project_changed"}
-    assert server.status()["projectFolders"] == [str(project), str(manually_approved)]
+    assert server.status()["projectFolders"] == [str(project), str(requested)]
+    assert server.settings.get("show_project_trust_warning", True) is True
 
 
 def test_consent_without_form_capability_requires_local_approval(monkeypatch):
@@ -3275,7 +3441,7 @@ def test_timed_out_direct_gui_call_finishes_draining_at_true_completion(
 
     server._preflights["close_document"] = blocked
     monkeypatch.setattr(server_module, "_capture_static_capabilities", lambda _doc: blocked() or {})
-    server._read_documents = lambda: blocked() or {"documents": []}
+    server._read_documents = lambda _project: blocked() or {"documents": []}
     try:
         if kind == "preflight":
             server._run_preflight("close_document", {})

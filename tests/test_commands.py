@@ -787,3 +787,47 @@ def test_draining_finishes_into_stopped_only_after_true_completion(monkeypatch):
         assert server._state == "stopped"
     # server_status reflects the finish without another Start/Stop click.
     assert server.status()["state"] == "stopped"
+
+
+def test_project_approval_warning_is_parented_to_the_folder_manager(tmp_path, monkeypatch):
+    window = FakeWidget()
+    server = ts.make_server()
+    server._state = "running"
+    server.settings["allowed_roots"] = [str(tmp_path)]
+    outside = str(tmp_path.parent)
+    monkeypatch.setattr(
+        commands.QtWidgets,
+        "QFileDialog",
+        types.SimpleNamespace(getExistingDirectory=lambda *_args: outside),
+        raising=False,
+    )
+
+    commands._approve_project_folder(server, window)
+
+    parent, title, message = FakeMessageBox.warnings[-1]
+    assert parent is window
+    assert title == "FreeCAD MCP"
+    assert "outside the allowed roots" in message
+    assert not server.status()["projectFolders"]
+
+
+def test_end_project_access_removes_grants_and_working_folder_indicator(tmp_path, monkeypatch):
+    server = ts.make_server()
+    server._state = "running"
+    server.settings["allowed_roots"] = [str(tmp_path.parent)]
+    server.approve_project_folder(str(tmp_path))
+    monkeypatch.setattr(server_module, "_server", server)
+    window = _make_window(monkeypatch, [])
+    controller = commands.McpUiController(window)
+    commands._controller = controller
+    controller.refresh()
+    command = commands.EndProjectAccessCommand()
+    assert command.IsActive()
+    assert controller._button.text().endswith(tmp_path.name)
+    assert str(tmp_path) in controller._button.toolTip()
+
+    command.Activated()
+
+    assert not command.IsActive()
+    assert not server.status()["projectFolders"]
+    assert controller._button.text() == "MCP: Running (Local only)"

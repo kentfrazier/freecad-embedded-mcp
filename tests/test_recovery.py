@@ -89,5 +89,8 @@ def test_project_recovery_requires_the_scoped_path_check(tmp_path: Path) -> None
     )
     with pytest.raises(ToolError) as excinfo:
         recovery._require_recovery_directory(ctx)
-    assert excinfo.value.code == PATH_NOT_ALLOWED
+    assert excinfo.value.code == "VALIDATION_FAILED"
+    assert excinfo.value.details["reason"] == "checkpoint_failed"
+    assert excinfo.value.details["nextAction"] == "inspect_recovery_directory"
+    assert excinfo.value.details["path"] == str(outside)
     assert list(outside.iterdir()) == []

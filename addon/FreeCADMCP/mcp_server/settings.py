@@ -209,30 +209,36 @@ def load_settings(path=None):
     if path is None:
         path = default_settings_path()
     with _settings_lock(path) as directory:
-        shared = False
-        try:
-            with open(path, encoding="utf-8") as handle:
-                if os.name == "posix":
-                    info = os.fstat(handle.fileno())
-                    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-                        raise SettingsError(
-                            "Settings file must be owned by the current user and "
-                            "writable only by its owner."
-                        )
-                    shared = bool(info.st_mode & 0o077)
-                raw = json.load(handle)
-        except FileNotFoundError:
-            raw = {}
-        except (ValueError, RecursionError):
-            raise SettingsError(f"Invalid JSON in settings file {path!r}.") from None
-
-        settings = _normalize_settings(raw, generate_token=True)
-        if shared and raw.get("local_token"):
-            # Restricting access to the file cannot undo prior disclosure.
-            settings["local_token"] = secrets.token_urlsafe(32)
+        raw, settings, shared = _read_settings(path)
         if raw != settings or shared:
             _write_settings(settings, path, directory)
         return settings
+
+
+def _read_settings(path):
+    """Read and normalize a settings file while holding its lock."""
+    shared = False
+    try:
+        with open(path, encoding="utf-8") as handle:
+            if os.name == "posix":
+                info = os.fstat(handle.fileno())
+                if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                    raise SettingsError(
+                        "Settings file must be owned by the current user and "
+                        "writable only by its owner."
+                    )
+                shared = bool(info.st_mode & 0o077)
+            raw = json.load(handle)
+    except FileNotFoundError:
+        raw = {}
+    except (ValueError, RecursionError):
+        raise SettingsError(f"Invalid JSON in settings file {path!r}.") from None
+
+    settings = _normalize_settings(raw, generate_token=True)
+    if shared and raw.get("local_token"):
+        # Restricting access to the file cannot undo prior disclosure.
+        settings["local_token"] = secrets.token_urlsafe(32)
+    return raw, settings, shared
 
 
 def save_settings(settings, path=None):
@@ -244,11 +250,14 @@ def save_settings(settings, path=None):
         _write_settings(normalized, path, directory)
 
 
-def suppress_project_trust_warning() -> None:
-    """Persist the warning choice after a locally approved project grant."""
-    settings = load_settings()
-    settings["show_project_trust_warning"] = False
-    save_settings(settings)
+def suppress_project_trust_warning(path=None) -> None:
+    """Update just the warning preference in one locked read-modify-write."""
+    if path is None:
+        path = default_settings_path()
+    with _settings_lock(path) as directory:
+        _raw, settings, _shared = _read_settings(path)
+        settings["show_project_trust_warning"] = False
+        _write_settings(settings, path, directory)
 
 
 def _write_settings(settings, path, directory):

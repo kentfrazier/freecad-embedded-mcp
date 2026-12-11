@@ -1900,6 +1900,30 @@ def test_context_truncation_counts_flattened_rows(view_module) -> None:
     assert_context_valid(view_module, result)
 
 
+@pytest.mark.parametrize("foreground", ["own", "other", "non_3d"])
+def test_project_context_checks_the_actual_foreground_window(view_module, foreground):
+    own = FakeContextView()
+    other = FakeContextView()
+    window = {"own": own, "other": other, "non_3d": types.SimpleNamespace()}[foreground]
+    ctx = make_context_ctx(view=window)
+    ctx._context_gui_doc.ActiveView = own
+    ctx.project_root = "/example/project"
+    ctx.document_in_scope = lambda doc: doc.Name == "Smoke"
+    install_context_qimage(ok=True, dims=(768, 576))
+
+    result = view_module.inspect_user_context(ctx, {"include_image": True})
+    assert ctx.Gui.active_window_calls == 1
+    if foreground == "own":
+        assert result["activeView"]["viewport"]
+        assert result["mimeType"] == "image/png"
+    else:
+        assert result["activeView"] is None
+        assert "activeView" in result["unavailable"]
+        assert "image" in result["unavailable"]
+    assert not other.save_calls
+    assert_context_valid(view_module, result)
+
+
 def test_context_identities_and_non_3d_view(view_module) -> None:
     # Distinct active and edit object identities survive unwrapping.
     ctx = make_context_ctx()

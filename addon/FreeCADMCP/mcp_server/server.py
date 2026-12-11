@@ -45,6 +45,9 @@ import FreeCADGui
 
 from mcp_server import gui_approval, gui_dispatch, topology_query
 from mcp_server.http_server import McpHTTPServer, StreamResponse
+from mcp_server.project_scope import FolderGrant as _FolderGrant
+from mcp_server.project_scope import ProjectScope as _ProjectScope
+from mcp_server.project_scope import path_in_root
 from mcp_server.protocol import (
     CONSENT_DENIED,
     DOCUMENT_NOT_FOUND,
@@ -198,6 +201,7 @@ _LIVE_SETTINGS_KEYS = (
     "allowed_roots",
     "recovery_enabled",
     "recovery_directory",
+    "show_project_trust_warning",
 )
 
 #: Settings captured once at bind; a saved change needs a server restart,
@@ -263,7 +267,6 @@ def _client_supports_form(client_capabilities: Mapping[str, Any] | None) -> bool
 #: Released ``CacheableResult`` hints, applied as TOP-LEVEL ``ttlMs`` /
 #: ``cacheScope`` fields on complete discovery/list/resource results (there
 #: is no ``io.modelcontextprotocol/caching`` ``_meta`` key).
-CACHE_PUBLIC = {"ttlMs": 3_600_000, "cacheScope": "public"}
 CACHE_PRIVATE = {"ttlMs": 0, "cacheScope": "private"}
 
 #: Poll granularity while a retained async Future (FEM) is awaited: the
@@ -448,7 +451,8 @@ class _DocumentObserver:
     def slotFinishSaveDocument(self, doc, _filename) -> None:
         """Bump the generation and publish a resource update after a save."""
         self._server._on_document_event(doc, bump=True, publish=True)
-        if not self._server.document_in_scope(doc):
+        # Save As can move the probe source outside the grant that exposed it.
+        if self._server.project_root is not None:
             self._server._invalidate_capabilities_for_document(doc)
 
     def slotUndoDocument(self, doc) -> None:
@@ -471,6 +475,7 @@ class _Operation:
     principal: str | None
     deadline_mono: float
     deadline_s: float
+    project: _ProjectScope
     cancel_event: threading.Event = field(default_factory=threading.Event)
     deadline_noted: bool = False
     #: Dispatcher handle for submitted work (task path): lets the
@@ -480,32 +485,17 @@ class _Operation:
     #: Kept on the operation, not the context, so timeout and infrastructure
     #: error paths can still report the copy that was created.
     checkpoint: dict | None = None
-    project: _ProjectScope | None = None
     project_paths: set[str] = field(default_factory=set)
 
 
-@dataclass(frozen=True, eq=False)
-class _FolderGrant:
-    """One approval lifetime. Re-adding a revoked directory creates a new grant."""
-
-    root: str
+_ProjectVisibility = tuple[tuple[_FolderGrant, ...], tuple[str, ...]]
 
 
 @dataclass(frozen=True)
-class _ProjectScope:
-    """Approved folders and the base for relative paths at request admission."""
-
-    root: str | None = None
-    revision: int = 0
-    folders: tuple[_FolderGrant, ...] = ()
-
-
-def _path_in_root(path: str, root: str) -> bool:
-    """Test containment of canonical paths, including different Windows drives."""
-    try:
-        return os.path.normcase(os.path.commonpath([path, root])) == os.path.normcase(root)
-    except ValueError:
-        return False
+class _CapabilityProbe:
+    snapshot: dict
+    visibility: _ProjectVisibility
+    epoch: int
 
 
 class _ProjectContext:
@@ -536,6 +526,22 @@ class _ProjectContext:
         resolved = self._server.canonical_path(path, project=self.project)
         self._record_path(resolved)
         return resolved
+
+    def require_working_folder(self) -> str:
+        """Validate the admitted relative-path base and track it for cancellation."""
+        root = self.project_root
+        if root is None:
+            raise ToolError(PATH_NOT_ALLOWED, "Request approval for a project folder first.")
+        try:
+            return self.canonical_path(root)
+        except ToolError as exc:
+            if exc.code != PATH_NOT_ALLOWED:
+                raise
+            raise ToolError(
+                PATH_NOT_ALLOWED,
+                "The working folder is no longer allowed. Choose another folder.",
+                {"path": root},
+            ) from exc
 
     def require_document(self, name: str) -> Any:
         doc = self._server.require_document(name, project=self.project)
@@ -575,7 +581,7 @@ class _OpContext(_ProjectContext):
         approved_target: dict | None,
     ) -> None:
         """Bind the operation record, its cancel event, deadline and approved target."""
-        super().__init__(server, operation.project or server._project, operation)
+        super().__init__(server, operation.project, operation)
         self.cancel_event = operation.cancel_event
         self.approved_target = approved_target
         self.deadline_mono = operation.deadline_mono
@@ -757,6 +763,7 @@ class Server:
     ) -> None:
         """Adopt settings and collaborators, bind FreeCAD modules, register the tools."""
         self.settings = dict(settings) if settings is not None else load_settings(settings_path)
+        self._settings_path = settings_path
         self.signer = signer or ConsentSigner()
         self._task_store = task_store or TaskStore()
         self._registry = registry or SubscriptionRegistry(
@@ -796,7 +803,8 @@ class Server:
         self.active_solves: dict[str, dict] = {}
 
         self._static_capabilities: dict | None = None
-        self._capabilities_project = self._project
+        self._capabilities_visibility = self._project_visibility(self._project)
+        self._capabilities_epoch = 0
         self._capabilities_lock = threading.Lock()
         #: Raw handler-output schemas (capture_view): the public schema
         #: publishes metadata only; the raw one still validates ``data``.
@@ -1017,16 +1025,13 @@ class Server:
         return self._project.root
 
     def _retained_folders(self, project: _ProjectScope) -> tuple[_FolderGrant, ...]:
-        active = self._project.folders
-        return tuple(grant for grant in project.folders if grant in active)
+        return project.retained_folders(self._project)
 
     def _request_project_is_valid(self, project: _ProjectScope) -> bool:
-        if project.root is None:
-            return project is self._project
-        return bool(self._retained_folders(project))
+        return project.is_valid_for(self._project)
 
     def _project_contains(self, path: str, project: _ProjectScope) -> bool:
-        return any(_path_in_root(path, grant.root) for grant in self._retained_folders(project))
+        return any(path_in_root(path, grant.root) for grant in self._retained_folders(project))
 
     def _check_project(self, project: _ProjectScope) -> None:
         """Fail a request once it has lost its entire admitted scope."""
@@ -1043,7 +1048,7 @@ class Server:
         recovery_directory = os.path.expanduser(str(self.settings.get("recovery_directory") or ""))
         if recovery and os.path.isabs(recovery_directory) and os.path.isdir(recovery_directory):
             roots.append(recovery_directory)
-        if any(_path_in_root(real, os.path.realpath(os.path.expanduser(root))) for root in roots):
+        if any(path_in_root(real, os.path.realpath(os.path.expanduser(root))) for root in roots):
             return real
         raise ToolError(
             PATH_NOT_ALLOWED, f"path is outside the allowed roots: {path}", {"path": real}
@@ -1062,80 +1067,89 @@ class Server:
         *,
         approved_operation: _Operation | None = None,
         expected_project: _ProjectScope | None = None,
-    ) -> None:
-        """Add a local GUI grant and choose the first grant as the working folder."""
-        if self.project_folder(approved_directory) != approved_directory:
-            raise ToolError(CONSENT_DENIED, "The project folder changed. Approve it again.")
-        if any(grant.root == approved_directory for grant in self._project.folders):
-            return
-        self._change_project(
-            (*self._project.folders, _FolderGrant(approved_directory)),
-            self.project_root or approved_directory,
-            approved_operation=approved_operation,
-            expected_project=expected_project,
-        )
+    ) -> _ProjectScope:
+        """Add a local GUI grant and return the committed scope."""
+        with self._state_lock, self._ops_lock:
+            self._check_project_change(approved_operation, expected_project)
+            if self.project_folder(approved_directory) != approved_directory:
+                raise ToolError(CONSENT_DENIED, "The project folder changed. Approve it again.")
+            current = self._project
+            if any(grant.root == approved_directory for grant in current.folders):
+                return current
+            project = current.with_folders((*current.folders, _FolderGrant(approved_directory)))
+            self._change_project(project, approved_operation=approved_operation)
+        self._registry.publish_resource_updated(DOCUMENTS_RESOURCE_URI)
+        return project
 
     def revoke_project_folder(self, directory: str | None = None) -> None:
         """Remove one grant, or end all project access when no folder is given."""
-        folders = tuple(
-            grant
-            for grant in self._project.folders
-            if directory is not None and grant.root != directory
-        )
-        if folders == self._project.folders:
-            return
-        root = self.project_root
-        if not any(grant.root == root for grant in folders):
-            root = folders[0].root if folders else None
-        self._change_project(folders, root)
+        with self._state_lock, self._ops_lock:
+            self._check_project_change()
+            current = self._project
+            folders = tuple(
+                grant
+                for grant in current.folders
+                if directory is not None and grant.root != directory
+            )
+            if folders == current.folders:
+                return
+            self._change_project(current.with_folders(folders))
+        self._registry.publish_resource_updated(DOCUMENTS_RESOURCE_URI)
 
     def set_working_folder(self, directory: str) -> None:
         """Change the relative-path base for future requests within the approved set."""
-        if not any(grant.root == directory for grant in self._project.folders):
-            raise ToolError(PATH_NOT_ALLOWED, "Select an approved project folder.")
-        if directory != self.project_root:
-            self._change_project(self._project.folders, directory)
+        with self._state_lock, self._ops_lock:
+            self._check_project_change()
+            current = self._project
+            try:
+                project = current.with_working_folder(directory)
+            except ValueError as exc:
+                raise ToolError(PATH_NOT_ALLOWED, str(exc)) from exc
+            if project is current:
+                return
+            self._change_project(project)
+        self._registry.publish_resource_updated(DOCUMENTS_RESOURCE_URI)
 
-    def _change_project(
+    def _check_approval_active(self, operation: _Operation) -> None:
+        if operation.cancel_event.is_set():
+            raise ToolError(CONSENT_DENIED, "FreeCAD approval cancelled", {"reason": "cancelled"})
+        if self._clock() >= operation.deadline_mono:
+            raise ToolError(CONSENT_DENIED, "FreeCAD approval timed out", {"reason": "timeout"})
+
+    def _check_project_change(
         self,
-        folders: tuple[_FolderGrant, ...],
-        root: str | None,
-        *,
-        approved_operation: _Operation | None = None,
+        operation: _Operation | None = None,
         expected_project: _ProjectScope | None = None,
     ) -> None:
-        """Publish the local change and cancel retained work that lost its grants."""
-        with self._state_lock, self._ops_lock:
-            if self._state != "running":
-                raise ToolError(SERVER_BUSY, "Start the MCP server before selecting a project.")
-            if approved_operation is not None:
-                if approved_operation.cancel_event.is_set():
-                    raise ToolError(
-                        CONSENT_DENIED, "FreeCAD approval cancelled", {"reason": "cancelled"}
-                    )
-                if self._clock() >= approved_operation.deadline_mono:
-                    raise ToolError(
-                        CONSENT_DENIED, "FreeCAD approval timed out", {"reason": "timeout"}
-                    )
-            if expected_project is not None and expected_project is not self._project:
-                raise ToolError(
-                    CONSENT_DENIED,
-                    "The project folders changed during approval. Request approval again.",
-                    {"reason": "project_changed"},
-                )
-            self._project = _ProjectScope(root, self._project.revision + 1, folders)
-            for op in self._ops.values():
-                # The operation that obtained local approval must return its grant receipt.
-                if op is approved_operation:
-                    continue
-                if op.project is not None and (
-                    not self._request_project_is_valid(op.project)
-                    or any(
-                        not self._project_contains(path, op.project) for path in op.project_paths
-                    )
-                ):
-                    op.cancel_event.set()
-        self._registry.publish_resource_updated(DOCUMENTS_RESOURCE_URI)
+        """Check the server and approval lifetime before a project transition."""
+        if self._state != "running":
+            raise ToolError(SERVER_BUSY, "Start the MCP server before selecting a project.")
+        if operation is not None:
+            self._check_approval_active(operation)
+        if expected_project is not None and expected_project is not self._project:
+            raise ToolError(
+                CONSENT_DENIED,
+                "The project folders changed during approval. Request approval again.",
+                {"reason": "project_changed"},
+            )
+
+    def _change_project(
+        self, project: _ProjectScope, *, approved_operation: _Operation | None = None
+    ) -> None:
+        """Commit a validated scope under the state and operation locks."""
+        self._project = project
+        self._cancel_out_of_scope_operations(approved_operation)
+
+    def _cancel_out_of_scope_operations(self, approved_operation: _Operation | None = None) -> None:
+        """Cancel lost scopes and work already known to depend on a revoked path."""
+        for op in self._ops.values():
+            # The operation that obtained local approval must return its grant receipt.
+            if op is approved_operation:
+                continue
+            if not self._request_project_is_valid(op.project) or any(
+                not self._project_contains(path, op.project) for path in op.project_paths
+            ):
+                op.cancel_event.set()
 
     def track_new_document(self, doc: Any, *, project: _ProjectScope | None = None) -> None:
         """Assign an untitled document to the working folder that created it."""
@@ -1202,14 +1216,10 @@ class Server:
             )
 
     def canonical_path(self, path: Any, *, project: _ProjectScope | None = None) -> str:
-        """Realpath ``path`` and require containment in an allowed root.
+        """Resolve a path within allowed roots and any retained project grants.
 
-        The configured ``recovery_directory`` is implicitly allowed: naming
-        it once in settings is enough, so it never has to be repeated in
-        ``allowed_roots``. It widens containment only while it is an
-        absolute path to an existing directory: a relative value would
-        otherwise resolve against the process working directory, which
-        differs between the settings dialog and the FreeCAD process.
+        Relative project paths use the admitted working folder. Only outside
+        project mode is an existing absolute recovery directory implicitly allowed.
         """
 
         if not isinstance(path, str) or not path:
@@ -1222,7 +1232,9 @@ class Server:
         real = self._allowed_path(resolved, recovery=project_root is None)
         if project_root is not None and not self._project_contains(real, project):
             raise ToolError(
-                PATH_NOT_ALLOWED, f"path is outside the approved project folders: {path}"
+                PATH_NOT_ALLOWED,
+                f"path is outside the approved project folders: {path}",
+                {"path": path},
             )
         return real
 
@@ -1305,32 +1317,24 @@ class Server:
                 pass  # observer callbacks must never raise into FreeCAD
 
     def _invalidate_capabilities_for_document(self, doc: Any) -> None:
-        """Retire cached supported-types provenance when its source closes.
-
-        The static snapshot records which document the supported-types
-        probe ran in. Once that document closes the provenance is stale:
-        keep the static blocks, but mark the type list unavailable so a
-        cached read stops presenting a closed document as its source.
-        Invalidation happens at event time precisely so a cached read
-        never needs the GUI thread; a refresh recaptures through the GUI
-        path. Runs after ``_on_document_event``, so ``_doc_lock`` and
-        ``_capabilities_lock`` are never held together.
-        """
-
+        """Retire a saved or closed probe source without exposing its former name."""
         try:
             name = str(doc.Name)
         except Exception:
-            return  # a dying document may not answer; never break FreeCAD
+            name = None
         with self._capabilities_lock:
+            # Reject a probe still in transit even if it is not the cached source.
+            self._capabilities_epoch += 1
             snapshot = self._static_capabilities
-            if not snapshot or snapshot.get("supportedTypesDocument") != name:
-                return
-            tombstone = dict(snapshot)
-            tombstone["supportedTypes"] = _bounded_unavailable(
-                f"snapshot document '{name}' was closed"
-            )
-            tombstone["supportedTypesDocument"] = None
-            self._static_capabilities = tombstone
+            if snapshot and name is not None and snapshot.get("supportedTypesDocument") == name:
+                self._static_capabilities = self._without_document_types(snapshot)
+
+    @staticmethod
+    def _without_document_types(snapshot: dict) -> dict:
+        return snapshot | {
+            "supportedTypesDocument": None,
+            "supportedTypes": {"unavailable": "refresh to probe an available document"},
+        }
 
     def _register_observer(self) -> None:
         """Install the document observer with FreeCAD and record it registered."""
@@ -1406,14 +1410,15 @@ class Server:
                     )
                 ),
             )
+        project = self._project
         if refresh is not True:
             # GUI-independent: the latest successful immutable cache.
-            payload = self._discover_payload(self._capability_snapshot(), None)
+            payload = self._discover_payload(self._capability_snapshot(project), None)
             return _with_caching(
                 _rpc_result(validated["id"], complete_result(payload)),
-                CACHE_PUBLIC,
+                CACHE_PRIVATE,
             )
-        snapshot, refresh_error = self._refresh_capabilities(document)
+        snapshot, refresh_error = self._refresh_capabilities(document, project=project)
         if refresh_error is None:
             payload = self._discover_payload(snapshot, None)
             # Live document data: ttl 0, private scope.
@@ -1421,9 +1426,9 @@ class Server:
                 _rpc_result(validated["id"], complete_result(payload)),
                 CACHE_PRIVATE,
             )
-        payload = self._discover_payload(self._capability_snapshot(), refresh_error)
+        payload = self._discover_payload(self._capability_snapshot(project), refresh_error)
         payload["gui"] = _gui_health_snapshot()
-        return _rpc_result(validated["id"], complete_result(payload))
+        return _with_caching(_rpc_result(validated["id"], complete_result(payload)), CACHE_PRIVATE)
 
     def _discover_payload(self, snapshot: dict, refresh_error: dict | None) -> dict:
         """Build the discover payload: standard MCP capabilities plus the FreeCAD snapshot.
@@ -1451,7 +1456,9 @@ class Server:
             "refreshError": refresh_error,
         }
 
-    def _refresh_capabilities(self, document: str | None) -> tuple[dict, dict | None]:
+    def _refresh_capabilities(
+        self, document: str | None, *, project: _ProjectScope | None = None
+    ) -> tuple[dict, dict | None]:
         """Refresh the static capability snapshot on the GUI thread.
 
         The GUI callable only returns a candidate (or a structured
@@ -1461,24 +1468,19 @@ class Server:
         failed refresh leaves the cache untouched.
         """
 
-        project = self._project
+        project = project or self._project
 
-        def _candidate() -> dict:
-            """Capture the snapshot for the chosen document or a structured refresh error."""
+        def candidate() -> _CapabilityProbe | ToolError:
             try:
-                self._check_project(project)
-                return self._capture_scoped_capabilities(document)
+                return self._probe_capabilities(project, document)
             except ToolError as exc:
-                error: dict = {"code": exc.code, "message": exc.message}
-                if exc.details is not None:
-                    error["details"] = exc.details
-                return {"_refreshError": error}
+                return exc
 
         with self._direct_gui_scope("discover:refresh") as rejection:
             if rejection is not None:
                 return {}, {"code": GUI_DISPATCH_FAILED, "message": rejection.error}
             outcome = gui_dispatch.dispatch_to_gui(
-                _candidate,
+                candidate,
                 timeout=_PREFLIGHT_TIMEOUT_S,
                 operation_name="discover:refresh",
                 on_finished=lambda _outcome: self._maybe_finish_draining(),
@@ -1498,47 +1500,94 @@ class Server:
                 if outcome.traceback:
                     error["details"] = {"traceback": outcome.traceback}
                 return {}, error
-            candidate = outcome.value
-            if not isinstance(candidate, dict):
+            probe = outcome.value
+            if not isinstance(probe, (_CapabilityProbe, ToolError)):
                 return {}, {
                     "code": GUI_DISPATCH_FAILED,
                     "message": "capability refresh returned an invalid snapshot",
                 }
-            refresh_error = candidate.pop("_refreshError", None)
-            if refresh_error is not None:
-                return {}, refresh_error
-            with self._capabilities_lock:
-                self._static_capabilities = candidate
-                self._capabilities_project = project
-            return candidate, None
+            try:
+                if isinstance(probe, ToolError):
+                    raise probe
+                return self._publish_capability_probe(probe, project), None
+            except ToolError as exc:
+                error = {"code": exc.code, "message": exc.message}
+                if exc.details is not None:
+                    error["details"] = exc.details
+                return {}, error
 
-    def _capture_scoped_capabilities(self, document: str | None = None) -> dict:
-        """Probe types only from a document that is visible in the current scope."""
-        if document is not None:
-            return _capture_static_capabilities(self.require_document(document))
-        docs = FreeCAD.listDocuments()
-        doc = next(
-            (docs[name] for name in sorted(docs) if self.document_in_scope(docs[name])), None
+    def _project_visibility(self, project: _ProjectScope) -> _ProjectVisibility:
+        roots = tuple(
+            os.path.realpath(os.path.expanduser(root))
+            for root in self.settings.get("allowed_roots") or ()
         )
-        if self.project_root is not None and doc is None:
-            return _capture_static_capabilities(fallback_document=False)
-        return _capture_static_capabilities(doc)
+        return self._retained_folders(project), roots
 
-    def _capability_snapshot(self) -> dict:
-        """Static startup snapshot; live GUI health is reported separately.
+    def _checked_project_visibility(self, project: _ProjectScope) -> _ProjectVisibility:
+        self._check_project(project)
+        return self._project_visibility(project)
 
-        A deep copy under the capabilities lock: readers can never observe
-        a half-published refresh, and no lock is held while they use it.
-        """
+    def _require_unchanged_visibility(
+        self, project: _ProjectScope, visibility: _ProjectVisibility
+    ) -> None:
+        if self._checked_project_visibility(project) != visibility:
+            raise ToolError(
+                CONSENT_DENIED,
+                "The approved project changed. Retry the request.",
+                {"reason": "project_changed"},
+            )
 
-        with self._capabilities_lock:
+    def _visible_documents(self, project: _ProjectScope) -> dict:
+        """Enumerate open documents within the admitted scope on the GUI thread."""
+        return {
+            name: doc
+            for name, doc in FreeCAD.listDocuments().items()
+            if self.document_in_scope(doc, project=project)
+        }
+
+    def _probe_capabilities(self, project: _ProjectScope, document: str | None) -> _CapabilityProbe:
+        """Probe the admitted scope on the GUI thread and record its visibility policy."""
+        with self._state_lock, self._capabilities_lock:
+            visibility = self._checked_project_visibility(project)
+            epoch = self._capabilities_epoch
+        if document is not None:
+            doc = self.require_document(document, project=project)
+        else:
+            docs = self._visible_documents(project)
+            doc = docs[min(docs)] if docs else None
+        snapshot = (
+            _capture_static_capabilities(fallback_document=False)
+            if doc is None and project.root is not None
+            else _capture_static_capabilities(doc)
+        )
+        return _CapabilityProbe(snapshot, visibility, epoch)
+
+    def _publish_capability_probe(self, probe: _CapabilityProbe, project: _ProjectScope) -> dict:
+        """Publish a successful probe only if its source is still in scope."""
+        with self._state_lock, self._capabilities_lock:
+            self._require_unchanged_visibility(project, probe.visibility)
+            if probe.epoch != self._capabilities_epoch:
+                raise ToolError(
+                    VALIDATION_FAILED, "Open documents changed during the probe. Retry the refresh."
+                )
+            if probe.visibility == self._project_visibility(self._project):
+                self._static_capabilities = probe.snapshot
+                self._capabilities_visibility = probe.visibility
+        return copy.deepcopy(probe.snapshot)
+
+    def _capability_snapshot(self, project: _ProjectScope | None = None) -> dict:
+        """Reuse document-derived data only within the visibility policy that produced it."""
+        with self._state_lock, self._capabilities_lock:
+            project = project or self._project
             snapshot = self._static_capabilities
-            project = self._capabilities_project
-        result = copy.deepcopy(snapshot) if snapshot else {}
-        if result and self.project_root is not None and project is not self._project:
-            result["supportedTypesDocument"] = None
-            result["supportedTypes"] = {"unavailable": "refresh to probe project document types"}
-        return result
+            if snapshot and (
+                not self._request_project_is_valid(project)
+                or self._project_visibility(project) != self._capabilities_visibility
+            ):
+                # Cache reads are GUI-independent, so a different policy cannot
+                # reuse the document name or types without a fresh GUI probe.
+                snapshot = self._without_document_types(snapshot)
+        return copy.deepcopy(snapshot) if snapshot else {}
 
     def _dispatch_tools_list(self, validated: dict) -> dict:
         """Return the enabled tool definitions, privately cached (ttl 0)."""
@@ -1560,13 +1609,13 @@ class Server:
         startup/discover refresh path does.
         """
 
-        capabilities = self._capability_snapshot()
+        project = ctx.project
         if arguments.get("refresh") is True:
-            fresh = self._capture_scoped_capabilities()
-            with self._capabilities_lock:
-                self._static_capabilities = fresh
-                self._capabilities_project = self._project
-            capabilities = self._capability_snapshot()
+            capabilities = self._publish_capability_probe(
+                self._probe_capabilities(project, None), project
+            )
+        else:
+            capabilities = self._capability_snapshot(project)
         if arguments.get("detail", "compact") == "full":
             projection = capabilities
         else:
@@ -1594,12 +1643,12 @@ class Server:
         # documents tool owns the dirty rule and is imported where used.
         from mcp_server.tools.documents import _is_dirty
 
+        project = ctx.project
+        visibility = self._checked_project_visibility(project)
         active_document = getattr(FreeCAD, "ActiveDocument", None)
         documents = []
         active_name = None
-        for doc in FreeCAD.listDocuments().values():
-            if not ctx.document_in_scope(doc):
-                continue
+        for doc in self._visible_documents(project).values():
             try:
                 file_name = str(doc.FileName or "")
             except Exception:
@@ -1625,15 +1674,25 @@ class Server:
                 }
             )
         result = {"documents": documents, "activeDocument": active_name}
-        self._add_project_metadata(result)
+        self._require_unchanged_visibility(project, visibility)
+        self._add_project_metadata(result, project, visibility[0])
         return result
 
-    def _add_project_metadata(self, result: dict) -> None:
-        """Advertise the working folder and every current folder grant."""
-        project = self._project
-        if project.root is not None:
+    @staticmethod
+    def _add_project_metadata(
+        result: dict, project: _ProjectScope, folders: tuple[_FolderGrant, ...]
+    ) -> None:
+        """Describe the same grants used to produce the result."""
+        if project.root is not None and any(path_in_root(project.root, f.root) for f in folders):
             result["projectRoot"] = project.root
-            result["projectFolders"] = [grant.root for grant in project.folders]
+        if folders:
+            result["projectFolders"] = [grant.root for grant in folders]
+
+    def suppress_project_trust_warning(self) -> None:
+        """Persist the warning preference and adopt it on the running server."""
+        with self._settings_lock:
+            suppress_project_trust_warning(self._settings_path)
+            self.settings = self.settings | {"show_project_trust_warning": False}
 
     def _tool_request_project_folder(self, ctx: _OpContext, arguments: dict) -> dict:
         """Nominate a folder and apply the grant only after a local decision."""
@@ -1644,35 +1703,37 @@ class Server:
         if not reason:
             raise ToolError(VALIDATION_FAILED, "Explain why the project folder is needed.")
         directory = self.project_folder(path)
-        project = self._project
-        covered = self._project_contains(directory, project)
+        with self._state_lock:
+            self._check_project(ctx.project)
+            current = self._project
+            covered = self._project_contains(directory, ctx.project)
+            if covered:
+                # A no-op still has to satisfy the operation and scope guards.
+                self._check_project_change(ctx.operation, ctx.project)
+                committed = current
         if not covered:
-            try:
-                show_warning = load_settings()["show_project_trust_warning"]
-            except SettingsError as exc:
-                raise ToolError(VALIDATION_FAILED, str(exc)) from exc
             approved, suppress_warning = gui_approval.confirm_project_folder(
                 self.Gui,
                 directory,
                 reason=reason,
-                show_warning=show_warning,
+                show_warning=self.settings.get("show_project_trust_warning", True),
                 cancel_event=ctx.cancel_event,
                 timeout_s=min(_APPROVAL_TIMEOUT_S, ctx.deadline_mono - self._clock()),
             )
             if approved is not True:
                 raise ToolError(CONSENT_DENIED, "FreeCAD approval declined", {"reason": "declined"})
-            self.approve_project_folder(
-                directory, approved_operation=ctx.operation, expected_project=project
+            committed = self.approve_project_folder(
+                directory, approved_operation=ctx.operation, expected_project=current
             )
             if suppress_warning:
                 try:
-                    suppress_project_trust_warning()
+                    self.suppress_project_trust_warning()
                 except SettingsError as exc:
                     FreeCAD.Console.PrintError(
                         f"[MCP] Could not save the project warning preference: {exc}\n"
                     )
         result = {"folder": directory, "alreadyApproved": covered}
-        self._add_project_metadata(result)
+        self._add_project_metadata(result, committed, committed.folders)
         return result
 
     # -- tools/call -------------------------------------------------------
@@ -1716,12 +1777,15 @@ class Server:
         validate_schema(arguments, definition["inputSchema"])
 
         request_id = validated["id"]
+        project = self._project
         if name == "discover_capabilities" and arguments.get("refresh") is not True:
             # GUI-independent by design: answered from the startup snapshot
             # even while the GUI thread is stuck on other work. A refresh
             # needs the GUI thread and takes the normal blocking path.
             try:
-                payload = self._tool_discover_capabilities(self, arguments)
+                payload = self._tool_discover_capabilities(
+                    _ProjectContext(self, project), arguments
+                )
             except ToolError as exc:
                 return _rpc_result(request_id, self._error_result(exc))
             return _with_caching(
@@ -1742,7 +1806,6 @@ class Server:
                     )
                 ),
             )
-        project = self._project
         try:
             target = self._consent_phase(
                 name,
@@ -1945,8 +2008,6 @@ class Server:
         """Check the active grant or GUI decision against the current target."""
         project = ctx.project
         self._check_project(project)
-        if name in {"new_document", "run_fem"} and project.root is not None:
-            ctx.canonical_path(project.root)
         if target is None or not target.get("requires_consent"):
             return
 
@@ -1970,41 +2031,34 @@ class Server:
             return current
 
         current = check_target()
-        if self._project_covers(project, name, current):
-            self._check_project(project)
-            if ctx.cancel_event.is_set() or self._clock() >= ctx.deadline_mono:
-                raise ToolError(CONSENT_DENIED, "The approved operation is no longer active.")
-            ctx.approved_target = _target_identity(current)
-            return
-        document_identity = None
-        if document_name is not None:
-            document_identity = self.document_identity(ctx.require_document(document_name))
-        message = current.get("message") or "Confirm this operation."
-        if document_name is not None and name in {"import_model", "export"}:
-            message = f"Document: {document_name}\n\n{message}"
-        approved = gui_approval.confirm_operation(
-            self.Gui,
-            message,
-            cancel_event=ctx.cancel_event,
-            timeout_s=min(_APPROVAL_TIMEOUT_S, ctx.deadline_mono - self._clock()),
-            details_text=current.get("details_text"),
-        )
-        if approved is not True:
-            raise ToolError(CONSENT_DENIED, "FreeCAD approval declined", {"reason": "declined"})
-
-        current = check_target()
-        if document_name is not None and document_identity != self.document_identity(
-            ctx.require_document(document_name)
-        ):
-            raise ToolError(
-                CONSENT_DENIED,
-                "The document changed during approval. Retry the operation.",
-                {"reason": "target_changed"},
+        if not self._project_covers(project, name, current):
+            document_identity = None
+            if document_name is not None:
+                document_identity = self.document_identity(ctx.require_document(document_name))
+            message = current.get("message") or "Confirm this operation."
+            if document_name is not None and name in {"import_model", "export"}:
+                message = f"Document: {document_name}\n\n{message}"
+            approved = gui_approval.confirm_operation(
+                self.Gui,
+                message,
+                cancel_event=ctx.cancel_event,
+                timeout_s=min(_APPROVAL_TIMEOUT_S, ctx.deadline_mono - self._clock()),
+                details_text=current.get("details_text"),
             )
-        if ctx.cancel_event.is_set():
-            raise ToolError(CONSENT_DENIED, "FreeCAD approval cancelled", {"reason": "cancelled"})
-        if self._clock() >= ctx.deadline_mono:
-            raise ToolError(CONSENT_DENIED, "FreeCAD approval timed out", {"reason": "timeout"})
+            if approved is not True:
+                raise ToolError(CONSENT_DENIED, "FreeCAD approval declined", {"reason": "declined"})
+
+            current = check_target()
+            if document_name is not None and document_identity != self.document_identity(
+                ctx.require_document(document_name)
+            ):
+                raise ToolError(
+                    CONSENT_DENIED,
+                    "The document changed during approval. Retry the operation.",
+                    {"reason": "target_changed"},
+                )
+        self._check_approval_active(ctx.operation)
+        self._check_project(project)
         ctx.approved_target = _target_identity(current)
 
     # -- operation registry ------------------------------------------------
@@ -2865,11 +2919,12 @@ class Server:
                 f"invalid parameters: unknown resource uri: {uri}",
                 {"uri": uri},
             )
+        project = self._project
         with self._direct_gui_scope("resources/read:freecad://documents") as rejection:
             if rejection is not None:
                 raise ProtocolError(INTERNAL_ERROR, rejection.error)
             outcome = gui_dispatch.dispatch_to_gui(
-                self._read_documents,
+                lambda: self._read_documents(project),
                 timeout=_RESOURCE_READ_TIMEOUT_S,
                 operation_name="resources/read:freecad://documents",
                 on_finished=lambda _outcome: self._maybe_finish_draining(),
@@ -2900,12 +2955,12 @@ class Server:
             )
             return _with_caching(_rpc_result(validated["id"], result), CACHE_PRIVATE)
 
-    def _read_documents(self) -> dict:
-        """Collect name, label, file name and object count for every open document."""
+    def _read_documents(self, project: _ProjectScope | None = None) -> dict:
+        """Collect the resource inventory within the admitted project scope."""
+        project = project or self._project
+        visibility = self._checked_project_visibility(project)
         documents = []
-        for doc in FreeCAD.listDocuments().values():
-            if not self.document_in_scope(doc):
-                continue
+        for doc in self._visible_documents(project).values():
             try:
                 file_name = doc.FileName or ""
             except Exception:
@@ -2918,8 +2973,9 @@ class Server:
                     "objectCount": len(doc.Objects),
                 }
             )
+        self._require_unchanged_visibility(project, visibility)
         result = {"documents": documents}
-        self._add_project_metadata(result)
+        self._add_project_metadata(result, project, visibility[0])
         return result
 
     # ------------------------------------------------------------------
@@ -2966,7 +3022,10 @@ class Server:
 
     def _capture_static_capabilities(self, document: Any = None) -> None:
         """Capture and store the static capability snapshot on the GUI thread."""
-        self._static_capabilities = _capture_static_capabilities(document)
+        snapshot = _capture_static_capabilities(document)
+        with self._state_lock, self._capabilities_lock:
+            self._static_capabilities = snapshot
+            self._capabilities_visibility = self._project_visibility(self._project)
 
     # ------------------------------------------------------------------
     # Startup / shutdown
@@ -3138,7 +3197,7 @@ class Server:
         per tier as ``{"applied": [...], "restartRequired": [...]}``.
         """
 
-        with self._settings_lock:
+        with self._settings_lock, self._state_lock, self._ops_lock:
             previous = self._enabled_tool_names()
             old = self.settings
             active = dict(new_settings)
@@ -3147,8 +3206,27 @@ class Server:
                 if key in old:
                     active[key] = old[key]
             self.settings = active
-            if previous != self._enabled_tool_names():
-                self._registry.publish_tools_list_changed()
+            roots_changed = old.get("allowed_roots") != active.get("allowed_roots")
+            if roots_changed:
+                project = self._project
+                roots = self._project_visibility(project)[1]
+                folders = tuple(
+                    grant
+                    for grant in project.folders
+                    if any(path_in_root(grant.root, root) for root in roots)
+                )
+                self._change_project(project.with_folders(folders))
+                with self._capabilities_lock:
+                    self._capabilities_epoch += 1
+                    if self._static_capabilities:
+                        self._static_capabilities = self._without_document_types(
+                            self._static_capabilities
+                        )
+            changed_tools = previous != self._enabled_tool_names()
+        if changed_tools:
+            self._registry.publish_tools_list_changed()
+        if roots_changed:
+            self._registry.publish_resource_updated(DOCUMENTS_RESOURCE_URI)
         applied = sorted(
             key for key in _LIVE_SETTINGS_KEYS if old.get(key) != new_settings.get(key)
         )
