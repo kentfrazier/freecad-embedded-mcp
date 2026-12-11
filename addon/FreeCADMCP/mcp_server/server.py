@@ -1255,7 +1255,7 @@ class Server:
             if approved_folder is not None:
                 if (
                     roots.configured != self._configured_roots()
-                    or checked_grants != self._other_session_grants(None)
+                    or not self._other_session_grants(None) <= checked_grants
                 ):
                     raise ToolError(
                         CONSENT_DENIED,
