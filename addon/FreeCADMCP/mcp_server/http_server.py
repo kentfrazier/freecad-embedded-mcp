@@ -288,6 +288,7 @@ class McpHTTPServer(http.server.ThreadingHTTPServer):
         *,
         token=None,
         authenticate=None,
+        principal_is_live=None,
         host="127.0.0.1",
         port=DEFAULT_PORT,
         allowed_ips="",
@@ -336,7 +337,9 @@ class McpHTTPServer(http.server.ThreadingHTTPServer):
         # callback (imported locally to avoid an import cycle).
         from .legacy_protocol import LegacyProtocol
 
-        self.legacy = LegacyProtocol(dispatch, clock=time.monotonic)
+        self.legacy = LegacyProtocol(
+            dispatch, clock=time.monotonic, principal_is_live=principal_is_live
+        )
 
     def get_request(self):
         """Accept one connection and apply its platform write protection."""

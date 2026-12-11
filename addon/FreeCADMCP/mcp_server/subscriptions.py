@@ -270,7 +270,7 @@ class Subscription:
             self._queued_bytes = max(0, self._queued_bytes - size)
             return message
 
-    def close(self, *, final: dict[str, Any] | None = None) -> bool:
+    def close(self, *, final: dict[str, Any] | None = None, discard_pending: bool = False) -> bool:
         """Close the stream, optionally enqueueing a final result first.
 
         Idempotent; returns ``False`` when already closed. The terminal
@@ -279,6 +279,9 @@ class Subscription:
         drains the pending messages.
         """
         with self._lock:
+            if discard_pending:
+                self._queue.clear()
+                self._queued_bytes = 0
             if self._closed:
                 return False
             if final is not None:
@@ -406,9 +409,9 @@ class SubscriptionRegistry:
     def close_matching(self, matches: Callable[[str | None], bool]) -> None:
         """Close streams owned by a revoked principal."""
         with self._lock:
-            for sub in self._targets_locked(lambda sub: matches(sub.principal)):
-                self._subscriptions.pop((sub.connection_id, sub.subscription_id))
-                sub.close()
+            doomed = [key for key, sub in self._subscriptions.items() if matches(sub.principal)]
+            for key in doomed:
+                self._subscriptions.pop(key).close(discard_pending=True)
 
     def shutdown(self) -> int:
         """Deliver the final complete response to every open stream.

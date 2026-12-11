@@ -54,7 +54,7 @@ Read `references/mcp-tools.md` only when the active tool schema or a server edge
 14. Export only the intended final objects.
 15. Report tool results as evidence, not as inferred success.
 
-If discovery returns a `sessionId`, keep document names, paths, and grants with that ID. Recheck the session and inventory after reconnecting or changing endpoints. Use an internal `name` from that inventory as the object or document reference. Use millimetres unless the live property or source specifies another unit.
+If discovery returns a `sessionId`, keep document names, paths, and grants with that ID. Recheck the session and inventory after reconnecting or changing endpoints. Use only internal `name` fields from that inventory for object and document references. Display labels are for presentation. Use millimetres unless the live property or source specifies another unit.
 
 ## Choose the model strategy
 

@@ -376,3 +376,18 @@ def _fake_task(task_id: str, *, status: str) -> tasks_module.Task:
     if status == "completed":
         record.result = {"ok": True}
     return record
+
+
+def test_revocation_discards_pending_events_for_only_the_revoked_principal():
+    registry = make_registry()
+    uri = subs_module.DOCUMENTS_RESOURCE_URI
+    first, second = (
+        registry.register(owner, 1, {"resourceSubscriptions": [uri]}, principal=owner)
+        for owner in ("alice", "bob")
+    )
+    assert registry.publish_resource_updated(uri) == 2
+    registry.close_matching(lambda owner: owner == "alice")
+    with pytest.raises(SubscriptionClosed):
+        first.receive(timeout=0)
+    assert len(drain(second)) == 2
+    assert second.receive(timeout=0) is None

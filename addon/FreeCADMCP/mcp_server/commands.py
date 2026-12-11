@@ -219,7 +219,10 @@ class McpUiController(QtCore.QObject):
             settings = load_settings()
         except SettingsError:
             return None
-        return {key: settings[key] for key in ("remote_enabled", "allowed_ips", "port")}
+        return {
+            **{key: settings[key] for key in ("remote_enabled", "allowed_ips", "port")},
+            "require_agent_sessions": settings.get("require_agent_sessions", False),
+        }
 
     def settings_changed(self) -> None:
         """Re-read saved settings (after a successful settings save)."""
@@ -739,6 +742,7 @@ def _approve_project_folder(server, window, session_id=None) -> None:
         if not folder:
             return
         directory = server.project_folder(folder)
+        server.check_project_folder_available(directory, session_id)
         show_warning = server.settings.get("show_project_trust_warning", True)
         approved, suppress_warning = gui_approval.confirm_project_folder(
             FreeCADGui,
@@ -960,6 +964,7 @@ class ManageAgentSessionsCommand:
         copy_token = QtWidgets.QPushButton(_tr("Copy Token"), dialog)
         folders = QtWidgets.QPushButton(_tr("Manage Folders…"), dialog)
         revoke = QtWidgets.QPushButton(_tr("Revoke Session"), dialog)
+        revoke.setToolTip(_tr("Immediately disable this token and cancel this session's work"))
         listed_sessions = None
 
         def selected():
@@ -994,7 +999,7 @@ class ManageAgentSessionsCommand:
                 try:
                     refresh(server.create_agent_session(label))
                 except ToolError as exc:
-                    _warn(str(exc))
+                    _warn(str(exc), parent=dialog)
 
         def with_session(callback):
             session_id = selected()
@@ -1002,7 +1007,7 @@ class ManageAgentSessionsCommand:
                 try:
                     callback(session_id)
                 except ToolError as exc:
-                    _warn(str(exc))
+                    _warn(str(exc), parent=dialog)
                     refresh()
 
         def copy(session_id):
@@ -1110,7 +1115,7 @@ class MCPSettingsCommand:
         )
         recovery_enabled.setChecked(bool(settings.get("recovery_enabled", False)))
         recovery_field = QtWidgets.QLineEdit(str(settings.get("recovery_directory", "")), dialog)
-        recovery_field.setPlaceholderText(_tr("Directory for recovery copies"))
+        recovery_field.setPlaceholderText(_tr("Directory for recovery copies in shared mode"))
         recovery_error = QtWidgets.QLabel(dialog)
         recovery_error.setWordWrap(True)
         recovery_error.hide()
@@ -1162,7 +1167,11 @@ class MCPSettingsCommand:
             saved["allow_scripts"] = allow_scripts.isChecked()
             saved["show_project_trust_warning"] = project_warning.isChecked()
             saved["require_agent_sessions"] = agent_sessions.isChecked()
-            if saved["recovery_enabled"] and not saved["recovery_directory"]:
+            if (
+                saved["recovery_enabled"]
+                and not saved["require_agent_sessions"]
+                and not saved["recovery_directory"]
+            ):
                 _set_error(
                     recovery_error,
                     "Recovery: provide a directory or disable recovery copies.",

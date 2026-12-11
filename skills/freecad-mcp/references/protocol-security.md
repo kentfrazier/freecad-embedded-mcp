@@ -46,14 +46,14 @@ The settings file accepts:
 - `recovery_directory`
 - `allow_scripts`
 - `show_project_trust_warning`
+- `require_agent_sessions`
 
 Invalid settings fail closed. The settings loader generates and stores a loopback token on first use or upgrade. Network mode without a network token creates and stores one before startup.
 
 Use absolute paths under `allowed_roots` for document, import, export, and FEM file operations. With project grants, use paths relative to the working folder in `projectRoot` or absolute paths inside any of the `projectFolders` trees. Keep any recovery directory inside an approved tree. Approved Python runs with the FreeCAD user's permissions.
 
 Scripting, allowed-roots, recovery, and the project trust warning settings
-take effect on a running server as soon as they are saved. Port, network access, and allowed-IP
-changes take effect after a server restart.
+take effect on a running server as soon as they are saved. Port, network access, allowed-IP changes, and separate session mode take effect after a server restart.
 
 ## Consent
 
@@ -78,6 +78,10 @@ also need a working folder while grants are active. For
 In separate agent session mode, the FreeCAD operator creates a named session and provides a dedicated bearer token for the client configuration. `discover_capabilities` and `inspect_documents` return the authenticated `sessionId` and `sessionLabel`. Keep document names, grants, and results tied to that session. If the ID changes, call `inspect_documents` again before reusing a document name from an earlier turn.
 
 An empty `projectFolders` list in this mode means the session needs an approved folder before it can open or create documents. Use `request_project_folder` when the user authorizes work on a project. If the model is missing from the scoped inventory and its file is in one of the session's approved folders, open it by path. Use structured tools for self-contained models. This mode disables submitted Python, new FreeCAD expressions and spreadsheet formulas, and models with cross-document links.
+
+When recovery is enabled, each named session writes checkpoints to
+`.freecad-mcp-recovery` inside its selected working folder. Shared mode uses
+the configured `recovery_directory`.
 
 ## Tasks and cancellation
 

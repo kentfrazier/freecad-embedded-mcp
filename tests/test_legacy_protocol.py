@@ -1168,3 +1168,32 @@ def test_batch_overflow_rejects_only_the_excess_members(_clean_state):
     assert finals[2]["result"].get("isError") is True
     assert "Too many active operations" in finals[2]["result"]["content"][0]["text"]
     adapter._inflight = 0  # release the manual reservation
+
+
+def test_legacy_initialization_rechecks_a_credential_revoked_after_http_admission():
+    server = server_module.Server(settings={"require_agent_sessions": True})
+    server._state = "running"
+    revoked = server.create_agent_session("Revocable")
+    remaining = server.create_agent_session("Remaining")
+    principal = server._authenticate_agent(server.agent_session_token(revoked).encode("ascii"))
+    adapter = legacy.LegacyProtocol(
+        server.dispatch, principal_is_live=server._agent_principal_is_live
+    )
+    admitted, release = threading.Event(), threading.Event()
+    result = {}
+
+    def transport():
+        admitted.set()
+        assert release.wait(timeout=5.0)
+        result["reply"] = initialize(adapter, principal=principal)
+
+    client = threading.Thread(target=transport, daemon=True)
+    client.start()
+    assert admitted.wait(timeout=5.0)
+    server.revoke_agent_session(revoked)
+    adapter.revoke_principal(principal)
+    release.set()
+    client.join(timeout=5.0)
+    assert result["reply"].status == 401
+    assert not adapter._sessions
+    assert initialize(adapter, principal=f"agent:{remaining}").status == 200

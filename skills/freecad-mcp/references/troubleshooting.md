@@ -30,6 +30,10 @@ Read `details.reason` first. When `details.nextTool` exists, call that tool next
 2. If the client still cannot connect, the embedded server is not running. It lives inside FreeCAD's GUI process, so enable auto-start in MCP Settings or enable the add-on's server start for unattended runs.
 3. For HTTP 401, check that every request sends the bearer token for the running mode. Use **Connection Details…** to get the current endpoint and token.
 4. `PATH_NOT_ALLOWED` can mean the path is outside `allowed_roots` or the active folder grants, or that a relative path has no working folder. An absolute `recovery_directory` is implicitly allowed outside project mode.
+   With named sessions, check `details.reason` before requesting a grant. For
+   `session_expressions_disabled`, use literal values. For `cross_document_links`,
+   use a self-contained model. For `multiple_hard_links`, use a separate copy.
+   `file_owned_by_another_session` requires an operator to close the file before handing it over.
 
 Endpoint, modes, token, and path contract: [protocol-security.md](protocol-security.md#connection), [protocol-security.md](protocol-security.md#settings-and-path-access).
 

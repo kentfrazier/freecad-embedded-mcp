@@ -774,3 +774,54 @@ def test_definitions_are_finite_and_bound():
         check_schema(definition["outputSchema"])
         assert definition["inputSchema"]["additionalProperties"] is False
         assert definition["outputSchema"]["additionalProperties"] is False
+
+
+@pytest.mark.parametrize("operation", ["open_document", "reload_document"])
+def test_isolated_document_checks_archive_before_open_or_close(tmp_path, monkeypatch, operation):
+    ctx = FakeCtx(tmp_path)
+    ctx.isolated_session = True
+    path = ctx.write_file(ctx.allowed_root / "Existing.FCStd")
+    ctx.add_document(FakeDoc("previous", file_name=path))
+    arguments = {"path": path} if operation == "open_document" else {"document": "previous"}
+    ctx.approved_target = documents.preflight(ctx, operation, arguments)
+
+    def reject(_path):
+        assert ctx.App.calls == []
+        raise ToolError(PATH_NOT_ALLOWED, "A self-contained document is required.")
+
+    monkeypatch.setattr(documents, "check_fcstd_links", reject)
+    with pytest.raises(ToolError, match="self-contained"):
+        documents.HANDLERS[operation](ctx, arguments)
+    assert ctx.App.calls == []
+
+
+@pytest.mark.parametrize("operation", ["open_document", "reload_document"])
+def test_failed_isolated_claim_cleans_new_documents_and_preserves_error(
+    tmp_path, monkeypatch, operation
+):
+    ctx = FakeCtx(tmp_path)
+    ctx.isolated_session = True
+    path = ctx.write_file(ctx.allowed_root / "Existing.FCStd")
+    ctx.add_document(FakeDoc("keep"))
+    if operation == "reload_document":
+        ctx.add_document(FakeDoc("previous", file_name=path))
+    arguments = {"path": path} if operation == "open_document" else {"document": "previous"}
+    ctx.approved_target = documents.preflight(ctx, operation, arguments)
+    monkeypatch.setattr(documents, "check_fcstd_links", lambda _path: None)
+
+    def reject_claim(doc):
+        assert doc.Name == "existing"
+        ctx.add_document(FakeDoc("introduced"))
+        raise ToolError(
+            PATH_NOT_ALLOWED, "Cross-document link.", {"reason": "cross_document_links"}
+        )
+
+    ctx.claim_opened_document = reject_claim
+    with pytest.raises(ToolError) as result:
+        documents.HANDLERS[operation](ctx, arguments)
+    assert result.value.code == PATH_NOT_ALLOWED
+    assert result.value.details["reason"] == "cross_document_links"
+    assert result.value.details["removedFailedOpenDocuments"] == ["existing", "introduced"]
+    assert set(ctx.App.documents) == {"keep"}
+    if operation == "reload_document":
+        assert result.value.details["closedDocument"] == "previous"

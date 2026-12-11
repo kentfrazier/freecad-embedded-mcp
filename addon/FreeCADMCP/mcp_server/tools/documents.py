@@ -541,6 +541,49 @@ def _new_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     return _document_payload(ctx, doc)
 
 
+def _load_document(ctx: Any, path: str, *, closed_document: str | None = None) -> tuple[Any, bool]:
+    """Open and claim a document, cleaning up only documents this load introduced."""
+    app = ctx.App
+    before = set(app.listDocuments())
+    try:
+        doc = app.openDocument(path)
+        if getattr(ctx, "isolated_session", False):
+            ctx.claim_opened_document(doc)
+    except Exception as exc:
+        # FreeCAD may leave a partially loaded model or linked document open.
+        newly_introduced = [name for name in app.listDocuments() if name not in before]
+        cleanup_failures = []
+        for name in newly_introduced:
+            try:
+                app.closeDocument(name)
+            except Exception as cleanup_exc:
+                cleanup_failures.append(f"'{name}': {_describe(cleanup_exc)}")
+        details = (
+            dict(exc.details)
+            if isinstance(exc, ToolError) and isinstance(exc.details, dict)
+            else {}
+        )
+        if isinstance(exc, ToolError) and isinstance(exc.details, str):
+            details["cause"] = exc.details
+        details["removedFailedOpenDocuments"] = newly_introduced
+        if cleanup_failures:
+            details["cleanupFailures"] = cleanup_failures
+        if closed_document is not None:
+            details["closedDocument"] = closed_document
+            message = (
+                f"document '{closed_document}' was closed, but reopening '{path}' failed: "
+                f"{_describe(exc)}"
+            )
+        else:
+            message = f"failed to open '{path}': {_describe(exc)}"
+        if isinstance(exc, ToolError):
+            raise ToolError(
+                exc.code, exc.message if closed_document is None else message, details
+            ) from exc
+        raise ToolError(VALIDATION_FAILED, message, details) from exc
+    return doc, doc.Name in before
+
+
 def _open_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     """Open an approved .FCStd file, cleaning up a partially loaded failure."""
     canonical = _canonical_document_path(ctx, arguments.get("path"), what="open path")
@@ -549,47 +592,14 @@ def _open_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         raise ToolError(VALIDATION_FAILED, f"no such document file: '{canonical}'")
     # Bind approval to the exact canonical path this handler opens.
     _require_approved(ctx, _open_target(ctx, canonical))
-
-    isolated = getattr(ctx, "isolated_session", False)
-    if isolated:
+    if getattr(ctx, "isolated_session", False):
         check_fcstd_links(canonical)
-    app = ctx.App
-    before = set(app.listDocuments())
-    try:
-        doc = app.openDocument(canonical)
-        if isolated:
-            ctx.claim_opened_document(doc)
-    except Exception as exc:
-        # FreeCAD may leave a partially loaded document behind. Remove only
-        # documents this failed load newly introduced; preexisting documents
-        # are never touched.
-        newly_introduced: list[str] = []
-        cleanup_failures: list[str] = []
-        for doc_name in list(app.listDocuments()):
-            if doc_name in before:
-                continue
-            newly_introduced.append(doc_name)
-            try:
-                app.closeDocument(doc_name)
-            except Exception as cleanup_exc:
-                cleanup_failures.append(f"'{doc_name}': {_describe(cleanup_exc)}")
-        details: dict[str, Any] = {
-            "removedFailedOpenDocuments": newly_introduced,
-        }
-        if cleanup_failures:
-            details["cleanupFailures"] = cleanup_failures
-        if isinstance(exc, ToolError):
-            raise ToolError(exc.code, exc.message, details) from exc
-        raise ToolError(
-            VALIDATION_FAILED,
-            f"failed to open '{canonical}': {_describe(exc)}",
-            details,
-        ) from exc
+    doc, already_open = _load_document(ctx, canonical)
     payload = _document_payload(ctx, doc, path=doc.FileName)
     # FreeCAD returns the already-open document for a path that is open
     # instead of re-reading the file. Say so: the in-memory document may
     # hold unsaved changes the caller did not expect to see.
-    payload["alreadyOpen"] = doc.Name in before
+    payload["alreadyOpen"] = already_open
     return payload
 
 
@@ -696,18 +706,7 @@ def _reload_document(ctx: Any, arguments: dict[str, Any]) -> dict[str, Any]:
             f"document '{name}' was closed, but its saved file changed before reopening",
             {"reason": "target_changed", "path": path},
         )
-    try:
-        reopened = ctx.App.openDocument(path)
-    except Exception as exc:
-        # The document was already closed: report the truth instead of
-        # claiming a rollback.
-        raise ToolError(
-            VALIDATION_FAILED,
-            f"document '{name}' was closed, but reopening '{path}' failed: "
-            f"{_describe(exc)}; the document is no longer open",
-        ) from exc
-    if getattr(ctx, "isolated_session", False):
-        ctx.claim_opened_document(reopened)
+    reopened, _ = _load_document(ctx, path, closed_document=name)
     return _document_payload(ctx, reopened, path=reopened.FileName)
 
 

@@ -125,6 +125,10 @@ def _normalize_settings(raw, *, generate_token):
         if expanded not in normalized_roots:
             normalized_roots.append(expanded)
 
+    require_agent_sessions = raw.get("require_agent_sessions", False)
+    if not isinstance(require_agent_sessions, bool):
+        raise SettingsError("Invalid require_agent_sessions: must be a boolean.")
+
     recovery_enabled = raw.get("recovery_enabled", False)
     if not isinstance(recovery_enabled, bool):
         raise SettingsError(f"Invalid recovery_enabled: {recovery_enabled!r}")
@@ -132,7 +136,7 @@ def _normalize_settings(raw, *, generate_token):
     recovery_directory = raw.get("recovery_directory", "")
     if not isinstance(recovery_directory, str):
         raise SettingsError(f"Invalid recovery_directory: {recovery_directory!r}")
-    if recovery_enabled:
+    if recovery_enabled and not require_agent_sessions:
         if not recovery_directory.strip():
             raise SettingsError("recovery_enabled requires a non-empty recovery_directory.")
         expanded_directory = os.path.expanduser(recovery_directory)
@@ -145,10 +149,6 @@ def _normalize_settings(raw, *, generate_token):
     allow_scripts = raw.get("allow_scripts", False)
     if not isinstance(allow_scripts, bool):
         raise SettingsError(f"Invalid allow_scripts: {allow_scripts!r}")
-
-    require_agent_sessions = raw.get("require_agent_sessions", False)
-    if not isinstance(require_agent_sessions, bool):
-        raise SettingsError("Invalid require_agent_sessions: must be a boolean.")
 
     show_project_trust_warning = raw.get("show_project_trust_warning", True)
     if not isinstance(show_project_trust_warning, bool):

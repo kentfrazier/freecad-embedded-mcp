@@ -4166,3 +4166,166 @@ def test_agent_grants_and_revocation_follow_the_authenticated_session(tmp_path, 
     with pytest.raises(queue.Empty):
         streams[beta].events.get(timeout=0)
     assert beta_context.canonical_path("part.FCStd") == str(b_dir / "part.FCStd")
+
+
+@pytest.fixture
+def named_session_pair(tmp_path):
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    )
+    server._state = "running"
+    sessions = []
+    for label in ("alpha", "beta"):
+        folder = tmp_path / label
+        folder.mkdir()
+        identity = server.create_agent_session(label)
+        project = server.approve_project_folder(str(folder), session_id=identity)
+        sessions.append((identity, folder, project))
+    return server, sessions
+
+
+def test_overlapping_case_alias_and_draining_grant_are_refused(named_session_pair, monkeypatch):
+    from mcp_server import agent_paths
+
+    server, ((alpha, first, scope), (beta, second, _)) = named_session_pair
+    alias = first.with_name("ALPHA")
+    alias.mkdir(exist_ok=True)
+    ancestry = agent_paths.directory_ancestors
+    monkeypatch.setattr(
+        agent_paths,
+        "directory_ancestors",
+        lambda path: ancestry(str(first)) if path == str(alias) else ancestry(path),
+    )
+    with pytest.raises(protocol.ToolError) as error:
+        server.approve_project_folder(str(alias), session_id=beta)
+    assert error.value.details == {"reason": "project_overlap"}
+
+    op = server._register_operation(
+        "export",
+        kind="task",
+        task_id=None,
+        principal=f"agent:{alpha}",
+        deadline_s=10,
+        project=scope,
+    )
+    server.revoke_agent_session(alpha)
+    with pytest.raises(protocol.ToolError, match="draining work"):
+        server.approve_project_folder(str(first), session_id=beta)
+    server._remove_op(op)
+    server.approve_project_folder(str(first), session_id=beta)
+    assert server.project_status(beta)["projectFolders"] == [str(second), str(first)]
+
+
+def test_named_sessions_reject_hard_links_and_files_owned_after_revocation(named_session_pair):
+    server, ((alpha, first, scope), (beta, _, _)) = named_session_pair
+    model = first / "model.FCStd"
+    model.touch()
+    link = first / "alias.FCStd"
+    os.link(model, link)
+    with pytest.raises(protocol.ToolError) as error:
+        server.canonical_path(str(model), project=scope)
+    assert error.value.details == {"reason": "multiple_hard_links"}
+    link.unlink()
+
+    doc = FakeDoc("Owned")
+    doc.FileName = str(model)
+    FC_STATE["documents"] = {doc.Name: doc}
+    server.claim_opened_document(doc, scope)
+    server.revoke_agent_session(alpha)
+    with pytest.raises(protocol.ToolError) as owned:
+        server._guard_session_file(str(model), beta)
+    assert owned.value.details == {"reason": "file_owned_by_another_session"}
+
+
+def test_named_session_inventory_updates_and_discovery_stay_scoped(
+    tmp_path,
+    monkeypatch,
+    named_session_pair,
+):
+    server, ((alpha, first, scope_a), (beta, second, scope_b)) = named_session_pair
+    uri = "freecad://documents"
+    pending = []
+    monkeypatch.setattr(
+        server_module.QtCore.QTimer, "singleShot", lambda _delay, callback: pending.append(callback)
+    )
+    subs = []
+    docs = []
+    for session, folder, project, name in (
+        (alpha, first, scope_a, "First"),
+        (beta, second, scope_b, "Second"),
+    ):
+        doc = FakeDoc(name)
+        doc.FileName = str(folder / f"{name}.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+        FC_STATE["documents"][name] = doc
+        server.claim_opened_document(doc, project)
+        docs.append(doc)
+        sub = server._registry.register(
+            session, 1, {"resourceSubscriptions": [uri]}, principal=f"agent:{session}"
+        )
+        sub.receive(timeout=0)  # acknowledgement
+        subs.append(sub)
+        probe = server._probe_capabilities(project, None)
+        assert server._publish_capability_probe(probe, project)["supportedTypesDocument"] == name
+    assert server._capability_snapshot(scope_a)["supportedTypesDocument"] == "First"
+    assert server._capability_snapshot(scope_b)["supportedTypesDocument"] == "Second"
+
+    checks = []
+    in_scope = server.document_in_scope
+
+    def record_check(doc, *, project=None):
+        checks.append(doc.Name)
+        return in_scope(doc, project=project)
+
+    monkeypatch.setattr(server, "document_in_scope", record_check)
+    observer = server_module._DocumentObserver(server)
+    doc = docs[0]
+    for _ in range(20):
+        observer.slotRelabelDocument(doc)
+    assert checks == []
+    assert len(pending) == 1
+    pending.pop()()
+    assert checks == ["First"]
+    assert subs[0].receive(timeout=0)["params"]["uri"] == uri
+    assert subs[1].receive(timeout=0) is None
+    assert server._capability_snapshot(scope_a)["supportedTypesDocument"] == "First"
+
+    doc.FileName = str(tmp_path / "moved.FCStd")
+    observer.slotFinishSaveDocument(doc, doc.FileName)
+    assert server._capability_snapshot(scope_a).get("supportedTypesDocument") is None
+    pending.pop()()
+    assert subs[0].receive(timeout=0)["params"]["uri"] == uri
+    observer.slotRelabelDocument(doc)
+    pending.pop()()
+    assert subs[0].receive(timeout=0) is None
+    assert server._capability_snapshot(scope_b)["supportedTypesDocument"] == "Second"
+
+    FC_STATE["documents"].pop(docs[1].Name)
+    observer.slotDeletedDocument(docs[1])
+    pending.pop()()
+    assert subs[1].receive(timeout=0)["params"]["uri"] == uri
+    assert server._capability_snapshot(scope_b).get("supportedTypesDocument") is None
+    assert subs[0].receive(timeout=0) is None
+
+
+def test_named_session_tasks_and_live_roots_are_isolated(named_session_pair):
+    server, ((alpha, first, _), (beta, _, scope_b)) = named_session_pair
+    principal_a, principal_b = f"agent:{alpha}", f"agent:{beta}"
+    task = server._task_store.create("export", {}, principal=principal_a)
+    subs = [
+        server._registry.register(owner, 1, {"taskIds": [task.task_id]}, principal=owner)
+        for owner in (principal_a, principal_b)
+    ]
+    for sub in subs:
+        sub.receive(timeout=0)
+    server._publish_task_update(task.task_id, principal_a)
+    assert subs[0].receive(timeout=0)["method"] == "notifications/tasks"
+    assert subs[1].receive(timeout=0) is None
+    for method in ("tasks/get", "tasks/cancel"):
+        request = validated_view(method, {"taskId": task.task_id}, capabilities=TASKS_CAPS)
+        with pytest.raises(protocol.ProtocolError):
+            server.dispatch(request, principal_b, "beta")
+    server.apply_settings(server.settings | {"allowed_roots": [str(first)]})
+    assert server.project_status(alpha)["projectFolders"] == [str(first)]
+    assert server.project_status(beta)["projectFolders"] == []
+    assert not server._request_project_is_valid(scope_b)

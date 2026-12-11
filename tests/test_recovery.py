@@ -95,3 +95,38 @@ def test_project_recovery_requires_the_scoped_path_check(tmp_path: Path) -> None
     assert excinfo.value.details["nextAction"] == "inspect_recovery_directory"
     assert excinfo.value.details["path"] == str(outside)
     assert list(outside.iterdir()) == []
+
+
+def test_named_sessions_use_disjoint_working_directories_for_recovery(tmp_path: Path) -> None:
+    results = []
+    for name in ("alpha", "beta"):
+        root = tmp_path / name
+        root.mkdir()
+        ctx = SimpleNamespace(
+            isolated_session=True,
+            require_working_folder=lambda folder=root: str(folder),
+            canonical_path=lambda path: str(Path(path).resolve()),
+        )
+        result = Path(recovery._require_recovery_directory(ctx))
+        assert result.parent == root
+        assert result.is_dir()
+        results.append(result)
+    assert results[0] != results[1]
+
+
+def test_named_session_recovery_refuses_a_redirect_outside_its_working_folder(
+    tmp_path: Path,
+) -> None:
+    root, other = tmp_path / "project", tmp_path / "other"
+    root.mkdir()
+    other.mkdir()
+    (root / ".freecad-mcp-recovery").symlink_to(other, target_is_directory=True)
+    ctx = SimpleNamespace(
+        isolated_session=True,
+        require_working_folder=lambda: str(root),
+        canonical_path=lambda path: str(Path(path).resolve()),
+    )
+    with pytest.raises(ToolError) as result:
+        recovery._require_recovery_directory(ctx)
+    assert result.value.details["reason"] == "checkpoint_failed"
+    assert list(other.iterdir()) == []

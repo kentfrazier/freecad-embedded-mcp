@@ -2235,7 +2235,9 @@ def _plan_create(ctx: Any, doc: Any, obj_type: str, properties: dict) -> tuple[A
                     "Call discover_capabilities with detail='full' to inspect "
                     "supported types and scripting availability."
                 )
-                if bool(getattr(ctx, "settings", {}).get("allow_scripts", False)):
+                if not getattr(ctx, "isolated_session", False) and bool(
+                    getattr(ctx, "settings", {}).get("allow_scripts", False)
+                ):
                     message += " For this exact object type, use run_script with that factory."
                     # Only exact mapped types reach this branch, so the
                     # prefix never infers guidance for another Draft spelling.

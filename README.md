@@ -121,7 +121,8 @@ The **FreeCAD MCP** toolbar has one contextual action. Its label, icon, and avai
 
 The menu also provides:
 
-- **Manage Project Folders…** — approve, revoke or switch working folders.
+- **Manage Project Folders…** — approve, revoke or switch working folders in shared mode.
+- **Manage Agent Sessions…** — create or revoke individual credentials and manage their folder access in separate-session mode.
 - **End Project Access** — revoke all folder grants immediately.
 - **Connection Details…** — endpoint, access mode, bind address, allowed IPs, and the masked bearer token. The endpoint and token each have a copy button.
 - **MCP Settings…** — port, auto-start, network access, allowed IPs, allowed roots, verified recovery copies, Python access, the project folder warning, and separate agent sessions. Scripting, allowed roots, recovery settings, and the warning preference apply immediately. Port, network access, allowed IPs, and the session setting take effect on the next server start.
@@ -152,9 +153,9 @@ Each session starts with an empty document inventory and needs a folder grant be
 
 `discover_capabilities`, `inspect_documents`, and the documents resource include `sessionId` and `sessionLabel`. The ID remains stable across turns and transport reconnects while the session is active. The bearer token selects the session on every request. The profile-wide bearer token is disabled in this mode.
 
-**Revoke Session** disables its token, drops its grants, and requests cooperative cancellation of its work. Its FreeCAD documents stay open. To hand a document to a different session, save and close it in FreeCAD, then grant the new session its folder. Stopping the MCP server ends all agent sessions.
+**Revoke Session** disables its token, drops its grants, and requests cooperative cancellation of its work. Its FreeCAD documents stay open. To hand a document to a different session, save and close it in FreeCAD, then grant the new session its folder. Stopping the MCP server ends all agent sessions. Create new sessions and update client credentials after starting it again.
 
-Separate sessions restrict MCP access inside one FreeCAD process, with the desktop, trusted files, and installed add-ons running under your account. This mode disables `run_script` and new expression and spreadsheet formula submissions. It refuses models with cross-document links and files with multiple hard links. Use self-contained models from folders you trust.
+Separate sessions restrict MCP access inside one FreeCAD process, with the desktop, trusted files, and installed add-ons running under your account. This mode disables `run_script` and new expression and spreadsheet formula submissions. FreeCAD still uses process-wide GUI status and internal document name allocation. It refuses models with cross-document links and files with multiple hard links. Use self-contained models from folders you trust.
 
 ## Endpoint and security
 
@@ -182,7 +183,7 @@ Settings live in `freecad_mcp_settings.json` inside FreeCAD's user application d
 - `show_project_trust_warning`
 - `require_agent_sessions` (defaults to `false`)
 
-If you downgrade to an add-on version that rejects the `show_project_trust_warning` settings key, back up the profile settings and remove that key before starting the older server.
+If you downgrade, back up the profile settings and remove any keys the older version does not support. A version before separate sessions rejects `require_agent_sessions`, even if it was saved as `false`. Versions before project folders also reject `show_project_trust_warning`.
 
 FreeCAD generates a random loopback token on first use, including when upgrading an existing settings file. On POSIX, it writes the settings with user-only permissions and refuses settings owned by another user or writable by a group or other users. Existing network credentials stay valid in Network access mode. If network access is enabled without a network token, FreeCAD generates one before binding the listener.
 
@@ -353,7 +354,7 @@ Writes can prove their own result without an image: `expected_volume` and `expec
 
 ### Recovery checkpoints
 
-Set `recovery_enabled` and an absolute `recovery_directory` to enable verified recovery copies. With active grants, the recovery directory must be inside an approved tree. Otherwise the configured recovery directory is implicitly allowed. The server checks the document is idle, writes a temporary FCStd copy, reopens it, compares it with the live document, and publishes it without overwriting an existing file before an expensive feature mutation starts.
+Enable `recovery_enabled` to write verified checkpoints. Separate sessions write to `.freecad-mcp-recovery` in the requesting session’s admitted working folder. In shared mode, configure an absolute `recovery_directory`. With active grants, the recovery directory must be inside an approved tree. Otherwise the configured recovery directory is implicitly allowed. The server checks the document is idle, writes a temporary FCStd copy, reopens it, compares it with the live document, and publishes it without overwriting an existing file before an expensive feature mutation starts.
 
 Recovery covers `create_feature` kinds `fillet`, `chamfer`, `thickness`, `draft`, `linear_pattern`, `polar_pattern`, `mirrored`, `loft`, `pipe`, `helix`, `multi_transform`, and `scaled`. It also covers an `edit_feature` operation when the affected Body's feature chain contains an expensive feature.
 
