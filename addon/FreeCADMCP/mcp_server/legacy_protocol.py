@@ -54,6 +54,7 @@ from mcp_server.protocol import (
     METHOD_NOT_FOUND,
     SERVER_BUSY,
     SERVER_INFO,
+    SESSION_REQUEST_PRINCIPAL,
     ProtocolError,
     ToolError,
     _validate_param_headers,
@@ -450,14 +451,19 @@ class LegacyProtocol:
                 last_activity=self._clock(),
             )
             self._sessions[session_id] = session
+        server_capabilities = {"tools": {"listChanged": False}}
+        instructions = _SERVER_INSTRUCTIONS
+        if principal == SESSION_REQUEST_PRINCIPAL:
+            instructions = (
+                "Request a temporary agent session, then reconnect with its bearer token."
+            )
+        else:
+            server_capabilities["resources"] = {"subscribe": False, "listChanged": False}
         result = {
             "protocolVersion": negotiated,
-            "capabilities": {
-                "tools": {"listChanged": False},
-                "resources": {"subscribe": False, "listChanged": False},
-            },
+            "capabilities": server_capabilities,
             "serverInfo": dict(SERVER_INFO),
-            "instructions": _SERVER_INSTRUCTIONS,
+            "instructions": instructions,
         }
         return LegacyReply(
             200,

@@ -951,7 +951,7 @@ class _McpRequestHandler(http.server.BaseHTTPRequestHandler):
             self._set_write_timeout()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", "no-cache, no-store")
             self.send_header("X-Accel-Buffering", "no")
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
