@@ -547,6 +547,7 @@ class _AgentSession:
     token: str = field(repr=False)
     project: _ProjectScope
     discovery: _AgentDiscovery = field(default_factory=_AgentDiscovery)
+    revoked: threading.Event = field(default_factory=threading.Event, repr=False)
 
 
 def _agent_id(principal: str | None) -> str | None:
@@ -1157,8 +1158,10 @@ class Server:
         # Subscription admission follows this order too. Release these locks
         # before entering the legacy adapter, whose admission rechecks liveness.
         with self._subscription_admission_lock, self._state_lock, self._ops_lock:
-            if self._agent_sessions.pop(session_id, None) is None:
+            session = self._agent_sessions.pop(session_id, None)
+            if session is None:
                 return
+            session.revoked.set()
             for op in self._ops.values():
                 if op.project.session_id == session_id:
                     op.cancel_event.set()
@@ -3445,7 +3448,12 @@ class Server:
                 # from an unknown one.
                 self._task_store.get(task_id, principal=principal)
         with self._subscription_admission_lock:
-            self._project_for_principal(principal)
+            project = self._project_for_principal(principal)
+            revoked = (
+                self._require_agent_session(project.session_id).revoked
+                if project.session_id is not None
+                else None
+            )
             if len(self._registry) >= MAX_SUBSCRIPTIONS:
                 raise ToolError(
                     SERVER_BUSY,
@@ -3459,9 +3467,7 @@ class Server:
                 principal=principal,
             )
         return StreamResponse(
-            _SubscriptionStream(
-                subscription, self._agent_principal_is_live if self.require_agent_sessions else None
-            ),
+            _SubscriptionStream(subscription, revoked),
             on_disconnect=subscription.close,
         )
 
@@ -3857,14 +3863,12 @@ class _SubscriptionStream:
     are dropped), which would hang the stream forever.
     """
 
-    __slots__ = ("_principal_is_live", "_subscription")
+    __slots__ = ("_revoked", "_subscription")
 
-    def __init__(
-        self, subscription: Any, principal_is_live: Callable[[str], bool] | None = None
-    ) -> None:
+    def __init__(self, subscription: Any, revoked: threading.Event | None = None) -> None:
         """Hold one subscription as this stream's message source."""
         self._subscription = subscription
-        self._principal_is_live = principal_is_live
+        self._revoked = revoked
 
     def get(self, timeout: float | None = None) -> Any:
         """Map closure to end-of-stream and poll timeouts to ``queue.Empty`` keepalives."""

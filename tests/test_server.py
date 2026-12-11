@@ -2867,6 +2867,7 @@ class FakeHTTP:
         allowed_ips,
         remote_enabled=False,
         authenticate=None,
+        principal_is_live=None,
         service_hook=None,
     ):
         self.dispatch = dispatch
@@ -4329,3 +4330,16 @@ def test_named_session_tasks_and_live_roots_are_isolated(named_session_pair):
     assert server.project_status(alpha)["projectFolders"] == [str(first)]
     assert server.project_status(beta)["projectFolders"] == []
     assert not server._request_project_is_valid(scope_b)
+
+
+def test_ordinary_server_stop_still_drains_named_subscriptions(named_session_pair):
+    server, ((alpha, _, _), _) = named_session_pair
+    stream = server.dispatch(
+        validated_view("subscriptions/listen", {"notifications": {}}),
+        f"agent:{alpha}",
+        "alpha",
+    )
+    server.stop()
+    assert stream.events.get(timeout=0)["method"] == "notifications/subscriptions/acknowledged"
+    assert stream.events.get(timeout=0)["result"]["resultType"] == "complete"
+    assert stream.events.get(timeout=0) is None
