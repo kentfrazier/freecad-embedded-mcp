@@ -34,7 +34,6 @@ import json
 import os
 import queue
 import secrets
-import stat
 import threading
 import time
 import uuid
@@ -49,7 +48,7 @@ from PySide import QtCore
 
 from mcp_server import gui_approval, gui_dispatch, topology_query
 from mcp_server.agent_documents import check_document_links, check_session_arguments
-from mcp_server.agent_paths import file_identity, folders_overlap
+from mcp_server.agent_paths import file_identity, folders_overlap, session_file_identity
 from mcp_server.http_server import McpHTTPServer, StreamResponse
 from mcp_server.legacy_protocol import authentication_principal
 from mcp_server.project_scope import FolderGrant as _FolderGrant
@@ -397,9 +396,8 @@ class _DocumentObserver:
     Increments per-document generations on every needed document, object,
     change and save event, and publishes ``notifications/resources/updated``
     for ``freecad://documents`` to subscribers whose payload could change.
-    Callbacks never touch the GUI or the network: publishing only enqueues
-    onto bounded subscription queues, and every callback swallows errors so
-    FreeCAD's observer dispatch is never disturbed.
+    Callbacks only enqueue subscriber invalidations or defer owned-document
+    visibility checks to the next GUI turn. They do not send network data.
     """
 
     def __init__(self, server: Server) -> None:
@@ -893,6 +891,7 @@ class Server:
         self._capabilities_epoch = 0
         self._capabilities_lock = threading.Lock()
         self._owned_document_updates: dict[tuple[str, str], tuple[_DocEntry, int]] = {}
+        self._owned_document_update_scheduled = False
         #: Raw handler-output schemas (capture_view): the public schema
         #: publishes metadata only; the raw one still validates ``data``.
         self._raw_output_schemas: dict[str, dict] = {}
@@ -1275,7 +1274,7 @@ class Server:
             current = self._current_project(session_id)
             if any(grant.root == approved_directory for grant in current.folders):
                 return current
-            if checked_grants != self._other_session_grants(session_id):
+            if not self._other_session_grants(session_id) <= checked_grants:
                 raise ToolError(
                     CONSENT_DENIED,
                     "Agent folder grants changed. Request approval again.",
@@ -1283,7 +1282,7 @@ class Server:
                 )
             project = current.with_folders((*current.folders, _FolderGrant(approved_directory)))
             self._change_project(project, approved_operation=approved_operation)
-        self._publish_documents_updated(session_id)
+        self._publish_grant_change(session_id)
         return project
 
     def revoke_project_folder(
@@ -1301,7 +1300,7 @@ class Server:
             if folders == current.folders:
                 return
             self._change_project(current.with_folders(folders))
-        self._publish_documents_updated(session_id)
+        self._publish_grant_change(session_id)
 
     def set_working_folder(self, directory: str, *, session_id: str | None = None) -> None:
         """Change the relative-path base for future requests within the approved set."""
@@ -1342,8 +1341,8 @@ class Server:
             except OSError as exc:
                 raise ToolError(
                     PATH_NOT_ALLOWED,
-                    "Could not verify that agent folders are disjoint.",
-                    {"reason": "folder_identity_unavailable"},
+                    "Could not verify overlapping agent folders. Check the folder availability.",
+                    {"reason": "folder_identity_unavailable", "path": exc.filename or directory},
                 ) from exc
             if overlap:
                 raise ToolError(
@@ -1532,19 +1531,7 @@ class Server:
     def _guard_session_file(self, path: str, session_id: str) -> None:
         """Refuse file aliases and files still held open by another session."""
         try:
-            identity = None
-            try:
-                info = os.stat(path)
-                # realpath resolves symlinks, but cannot resolve hard-link aliases.
-                if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
-                    raise ToolError(
-                        PATH_NOT_ALLOWED,
-                        "Agent sessions require files with one hard link.",
-                        {"reason": "multiple_hard_links"},
-                    )
-                identity = file_identity(info)
-            except FileNotFoundError:
-                pass  # The caller may be creating a new file.
+            identity = session_file_identity(path)
             for doc in self.App.listDocuments().values():
                 owner = self._live_doc_entry(doc).session_id
                 if owner in (None, session_id):
@@ -1672,53 +1659,106 @@ class Server:
             if session is None:
                 return
             session.discovery.epoch += 1
-            schedule = not self._owned_document_updates
             self._owned_document_updates[session_id, name] = (entry, session.discovery.epoch)
-        if schedule:
+        self._schedule_owned_document_updates()
+
+    def _schedule_owned_document_updates(self) -> None:
+        with self._capabilities_lock:
+            if self._owned_document_update_scheduled or not self._owned_document_updates:
+                return
+            self._owned_document_update_scheduled = True
+        try:
             QtCore.QTimer.singleShot(0, self._flush_owned_document_updates)
+        except Exception:
+            # Keep pending work so the next observer event can schedule it again.
+            with self._capabilities_lock:
+                self._owned_document_update_scheduled = False
+
+    def _open_documents_for_observer(self) -> dict:
+        try:
+            return self.App.listDocuments()
+        except Exception:
+            return {}
+
+    def _owned_document_location(
+        self, doc: Any, entry: _DocEntry, project: _ProjectScope
+    ) -> str | None:
+        """Read native document scope on the GUI thread, outside server locks."""
+        try:
+            if doc is entry.instance and self.document_in_scope(doc, project=project):
+                return self._project_document_location(doc)
+        except Exception:
+            pass  # Native objects can disappear during document teardown.
+        return None
 
     def _flush_owned_document_updates(self) -> None:
-        """Check each affected document once after the native observer callbacks."""
+        """Check each affected document once on the GUI thread after observer callbacks."""
         with self._capabilities_lock:
             updates = dict(self._owned_document_updates)
-        try:
-            documents = self.App.listDocuments()
-        except Exception:
-            documents = {}
         notify = set()
-        for (session_id, name), (entry, _) in updates.items():
-            session = self._agent_sessions.get(session_id)
-            if session is None:
-                continue
-            doc = documents.get(name)
-            try:
-                visible = (
-                    doc is not None
-                    and doc is entry.instance
-                    and self.document_in_scope(doc, project=session.project)
-                )
-                source_path = self._project_document_location(doc) if visible else None
-            except Exception:
-                visible = False
-                source_path = None
-            if visible or entry.visible_to_session:
-                notify.add(session_id)
-            entry.visible_to_session = visible
+        try:
+            documents = self._open_documents_for_observer()
+            for (session_id, name), (entry, _) in updates.items():
+                with self._state_lock:
+                    session = self._agent_sessions.get(session_id)
+                    project = session.project if session is not None else None
+                if project is None:
+                    continue
+                source_path = self._owned_document_location(documents.get(name), entry, project)
+                with self._state_lock, self._capabilities_lock:
+                    current = self._agent_sessions.get(session_id)
+                    if current is not session or current.project is not project:
+                        continue
+                    visible = source_path is not None
+                    if visible or entry.visible_to_session:
+                        notify.add(session_id)
+                    entry.visible_to_session = visible
+                    probe = session.discovery.probe
+                    if probe and probe.snapshot.get("supportedTypesDocument") == name:
+                        session.discovery.probe = (
+                            replace(probe, source_path=source_path) if visible else None
+                        )
+        finally:
             with self._capabilities_lock:
-                probe = session.discovery.probe
-                if probe and probe.snapshot.get("supportedTypesDocument") == name:
-                    session.discovery.probe = (
-                        replace(probe, source_path=source_path) if visible else None
-                    )
-        with self._capabilities_lock:
-            for key, update in updates.items():
-                if self._owned_document_updates.get(key) is update:
-                    self._owned_document_updates.pop(key)
-            pending = bool(self._owned_document_updates)
-        if pending:
-            QtCore.QTimer.singleShot(0, self._flush_owned_document_updates)
+                for key, update in updates.items():
+                    if self._owned_document_updates.get(key) is update:
+                        self._owned_document_updates.pop(key)
+                self._owned_document_update_scheduled = False
+            self._schedule_owned_document_updates()
         for session_id in notify:
             self._publish_documents_updated(session_id)
+
+    def _publish_grant_change(self, session_id: str | None) -> None:
+        """Refresh the observer baseline before notifying clients of a GUI grant edit."""
+        if session_id is not None:
+            with self._state_lock:
+                session = self._agent_sessions.get(session_id)
+                project = session.project if session is not None else None
+            if project is None:
+                return
+            documents = self._open_documents_for_observer()
+            with self._doc_lock:
+                owned = [
+                    (name, entry)
+                    for name, entry in self._doc_entries.items()
+                    if entry.session_id == session_id
+                ]
+            visible = [
+                (
+                    entry,
+                    self._owned_document_location(documents.get(name), entry, project) is not None,
+                )
+                for name, entry in owned
+            ]
+            with self._state_lock:
+                if (
+                    self._agent_sessions.get(session_id) is not session
+                    or session.project is not project
+                ):
+                    return
+                for entry, in_scope in visible:
+                    entry.visible_to_session = in_scope
+        self._publish_documents_updated(session_id)
 
     def _publish_documents_updated(self, session_id: str | None) -> None:
         if session_id is None:
@@ -1992,18 +2032,24 @@ class Server:
 
     @staticmethod
     def _capability_source_in_scope(
-        snapshot: dict, source_path: str | None, visibility: _ProjectVisibility
+        snapshot: dict,
+        source_path: str | None,
+        visibility: _ProjectVisibility,
+        *,
+        isolated: bool = False,
     ) -> bool:
         """Check the source file's current location without reading FreeCAD objects."""
-        if not visibility.folders or snapshot.get("supportedTypesDocument") is None:
+        if not visibility.folders:
             return True
         if source_path is None:
-            return False
+            return snapshot.get("supportedTypesDocument") is None
         # Keep the original native path so a redirect along it can invalidate
         # discovery just as it would change the live document inventory.
         try:
             path = os.path.realpath(source_path)
-        except OSError:
+            if isolated:
+                session_file_identity(path)
+        except (OSError, ToolError):
             return False
         return any(path_in_root(path, root) for root in visibility.roots.resolved) and any(
             path_in_root(path, grant.root) for grant in visibility.folders
@@ -2040,7 +2086,10 @@ class Server:
         """Publish a successful probe only if its source is still in scope."""
         roots = self._capture_allowed_roots()
         source_visible = self._capability_source_in_scope(
-            probe.snapshot, probe.source_path, probe.visibility
+            probe.snapshot,
+            probe.source_path,
+            probe.visibility,
+            isolated=project.session_id is not None,
         )
         with self._state_lock, self._capabilities_lock:
             self._require_unchanged_visibility(project, probe.visibility, roots)
@@ -2105,7 +2154,7 @@ class Server:
         roots = self._capture_allowed_roots()
         snapshot = probe.snapshot
         source_visible = self._capability_source_in_scope(
-            snapshot, probe.source_path, probe.visibility
+            snapshot, probe.source_path, probe.visibility, isolated=True
         )
         with self._state_lock, self._capabilities_lock:
             if (
@@ -3449,23 +3498,27 @@ class Server:
                 self._task_store.get(task_id, principal=principal)
         with self._subscription_admission_lock:
             project = self._project_for_principal(principal)
-            revoked = (
-                self._require_agent_session(project.session_id).revoked
-                if project.session_id is not None
-                else None
-            )
-            if len(self._registry) >= MAX_SUBSCRIPTIONS:
-                raise ToolError(
-                    SERVER_BUSY,
-                    "Too many active subscriptions; close one and retry",
-                    {"reason": "subscription_limit", "limit": MAX_SUBSCRIPTIONS},
+            with self._state_lock:
+                session = self._agent_sessions.get(project.session_id)
+                if (
+                    self._state == "draining"
+                    or (self._bound and self._state != "running")
+                    or (project.session_id is not None and session is None)
+                ):
+                    raise ProtocolError(INVALID_REQUEST, "The MCP server or agent session ended.")
+                revoked = session.revoked if session is not None else None
+                if len(self._registry) >= MAX_SUBSCRIPTIONS:
+                    raise ToolError(
+                        SERVER_BUSY,
+                        "Too many active subscriptions; close one and retry",
+                        {"reason": "subscription_limit", "limit": MAX_SUBSCRIPTIONS},
+                    )
+                subscription = self._registry.register(
+                    connection_id,
+                    subscription_id,
+                    notifications,
+                    principal=principal,
                 )
-            subscription = self._registry.register(
-                connection_id,
-                subscription_id,
-                notifications,
-                principal=principal,
-            )
         return StreamResponse(
             _SubscriptionStream(subscription, revoked),
             on_disconnect=subscription.close,
@@ -3783,7 +3836,7 @@ class Server:
         return frozenset(name for name in self._definitions if self._tool_enabled(name))
 
     def apply_settings(self, new_settings: Mapping[str, Any]) -> dict:
-        """Adopt saved settings on a running server without a restart.
+        """Adopt saved settings on the GUI thread and report pending restart changes.
 
         Live-tier keys take effect immediately because the request path
         reads them from ``self.settings`` per request. Restart-tier keys
@@ -3802,6 +3855,24 @@ class Server:
                 if key in old:
                     active[key] = old[key]
             active["require_agent_sessions"] = self.require_agent_sessions
+            deferred = set()
+            if (
+                not self.require_agent_sessions
+                and new_settings.get("require_agent_sessions")
+                and new_settings.get("recovery_enabled")
+                and not os.path.isabs(
+                    os.path.expanduser(str(new_settings.get("recovery_directory") or ""))
+                )
+            ):
+                # The saved named-session mode can create its own recovery
+                # directory. Shared-mode checkpoints still use the current settings.
+                for key in ("recovery_enabled", "recovery_directory"):
+                    if old.get(key) != new_settings.get(key):
+                        deferred.add(key)
+                    if key in old:
+                        active[key] = old[key]
+                    else:
+                        active.pop(key, None)
             roots_changed = old.get("allowed_roots") != active.get("allowed_roots")
             roots = (
                 tuple(
@@ -3838,15 +3909,20 @@ class Server:
         if changed_tools:
             self._registry.publish_tools_list_changed()
         if roots_changed:
-            self._registry.publish_resource_updated(DOCUMENTS_RESOURCE_URI)
+            if self.require_agent_sessions:
+                for session_id, _label in self.agent_sessions():
+                    self._publish_grant_change(session_id)
+            else:
+                self._publish_documents_updated(None)
         applied = sorted(
             key
             for key in _LIVE_SETTINGS_KEYS
-            if old.get(key) != new_settings.get(key)
+            if old.get(key) != active.get(key)
             and (key != "allow_scripts" or not self.require_agent_sessions)
         )
         restart = sorted(
-            key for key in _RESTART_SETTINGS_KEYS if old.get(key) != new_settings.get(key)
+            deferred
+            | {key for key in _RESTART_SETTINGS_KEYS if old.get(key) != new_settings.get(key)}
         )
         return {"applied": applied, "restartRequired": restart}
 
@@ -3870,12 +3946,22 @@ class _SubscriptionStream:
         self._subscription = subscription
         self._revoked = revoked
 
+    def _discard_if_revoked(self) -> bool:
+        if self._revoked is None or not self._revoked.is_set():
+            return False
+        self._subscription.close(discard_pending=True)
+        return True
+
     def get(self, timeout: float | None = None) -> Any:
-        """Map closure to end-of-stream and poll timeouts to ``queue.Empty`` keepalives."""
+        """Return an event or end a stream whose credential has been revoked."""
+        if self._discard_if_revoked():
+            return None
         try:
             message = self._subscription.receive(timeout=timeout)
         except SubscriptionClosed:
-            return None  # normal end of stream after close/final/overflow
+            return None
+        if self._discard_if_revoked():
+            return None
         if message is None:
             # Still open and the poll timed out: transport keepalive.
             raise queue.Empty

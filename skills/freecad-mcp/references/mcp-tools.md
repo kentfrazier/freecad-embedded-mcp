@@ -232,7 +232,7 @@ Shapeless and null-shape objects are valid on FreeCAD 1.1.3: `create_object` cre
 
 An enumeration property such as `PartDesign::Pocket.Type` takes the exact string (`"Length"`), never an index.
 
-With `recovery_enabled` in settings, an expensive feature operation first writes one verified recovery copy of the document into the configured `recovery_directory` (see Recovery checkpoints). An operation is expensive when `create_feature` creates one of `fillet`, `chamfer`, `thickness`, `draft`, `linear_pattern`, `polar_pattern`, `mirrored`, `loft`, `pipe`, `helix`, `multi_transform`, or `scaled`, or when `edit_feature` edits a Body whose feature chain contains one of those types. The feature result then carries a `checkpoint` object with `path`, `document`, and `generation`.
+With `recovery_enabled` in settings, an expensive feature operation first writes a verified recovery copy of the document to the active mode’s checkpoint location (see Recovery checkpoints). An operation is expensive when `create_feature` creates one of `fillet`, `chamfer`, `thickness`, `draft`, `linear_pattern`, `polar_pattern`, `mirrored`, `loft`, `pipe`, `helix`, `multi_transform`, or `scaled`, or when `edit_feature` edits a Body whose feature chain contains one of those types. The feature result then carries a `checkpoint` object with `path`, `document`, and `generation`.
 
 ## `create_object` details
 
@@ -303,7 +303,9 @@ Use it when the location of added or removed material matters, for example to se
 
 ## Recovery checkpoints
 
-`recovery_enabled` plus an absolute `recovery_directory` turn on verified recovery copies. Outside project mode, the directory is implicitly allowed. With active folder grants, it must be inside an approved tree and `allowed_roots`. When enabled, an expensive feature operation automatically checkpoints before the transaction opens, and the document is checked idle first so a busy document is refused before an unstable copy is captured. A checkpoint is an FCStd copy written through the native `saveCopy` path, reopened, and compared with the live document before the mutation proceeds; the server never prunes or deletes previous checkpoints. A failed checkpoint refuses the mutation with `VALIDATION_FAILED`, `reason: checkpoint_failed`, and `nextAction: inspect_recovery_directory`, and removes only the staging file it created.
+Enable `recovery_enabled` for verified recovery copies. Named sessions create `.freecad-mcp-recovery` inside their admitted working folder. In shared mode, configure an absolute `recovery_directory`. Outside project mode, that directory is implicitly allowed. With active folder grants, it must be inside an approved tree and `allowed_roots`. When enabled, an expensive feature operation automatically checkpoints before the transaction opens, and the document is checked idle first so a busy document is refused before an unstable copy is captured. A checkpoint is an FCStd copy written through the native `saveCopy` path, reopened, and compared with the live document before the mutation proceeds; the server never prunes or deletes previous checkpoints. A failed checkpoint refuses the mutation with `VALIDATION_FAILED`, `reason: checkpoint_failed`, and `nextAction: inspect_recovery_directory`, and removes only the staging file it created.
+
+For `working_folder_required` or `nextAction: select_working_folder`, ask the FreeCAD operator to choose a working folder before retrying.
 
 Discovery reports `capabilities.recoveryEnabled` so clients can read the active policy.
 

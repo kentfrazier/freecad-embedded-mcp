@@ -825,3 +825,31 @@ def test_failed_isolated_claim_cleans_new_documents_and_preserves_error(
     assert set(ctx.App.documents) == {"keep"}
     if operation == "reload_document":
         assert result.value.details["closedDocument"] == "previous"
+
+
+def test_failed_load_reports_only_documents_actually_removed(tmp_path, monkeypatch):
+    ctx = FakeCtx(tmp_path)
+    path = ctx.write_file(ctx.allowed_root / "Existing.FCStd")
+    ctx.isolated_session = True
+    args = {"path": path}
+    ctx.approved_target = documents.preflight(ctx, "open_document", args)
+    monkeypatch.setattr(documents, "check_fcstd_links", lambda _path: None)
+
+    def refuse_claim(_doc):
+        ctx.add_document(FakeDoc("remaining"))
+        raise ToolError(PATH_NOT_ALLOWED, "Model claim refused.")
+
+    ctx.claim_opened_document = refuse_claim
+    close_document = ctx.App.closeDocument
+
+    def close(name):
+        if name == "remaining":
+            raise OSError("document is busy")
+        close_document(name)
+
+    monkeypatch.setattr(ctx.App, "closeDocument", close)
+    with pytest.raises(ToolError) as error:
+        documents.HANDLERS["open_document"](ctx, args)
+    assert error.value.details["removedFailedOpenDocuments"] == ["existing"]
+    assert error.value.details["remainingFailedOpenDocuments"] == ["remaining"]
+    assert "document is busy" in error.value.details["cleanupFailures"][0]

@@ -193,7 +193,7 @@ Treat bearer tokens as secrets. Each `run_script` call also requires approval in
 
 `allowed_roots` defaults to the user's home directory. It contains document paths, export destinations, and FEM working directories; it is not a sandbox for `run_script`.
 
-Recovery copies require an absolute `recovery_directory`. With active project grants, it must be within both `allowed_roots` and an approved tree. Outside project mode, the configured directory is implicitly allowed.
+Shared-mode recovery copies use an absolute `recovery_directory`. With active project grants, it must be within both `allowed_roots` and an approved tree. Outside project mode, the configured directory is implicitly allowed. Separate sessions use the working-folder checkpoint location described below.
 
 ## Protocol surface
 
@@ -354,11 +354,11 @@ Writes can prove their own result without an image: `expected_volume` and `expec
 
 ### Recovery checkpoints
 
-Enable `recovery_enabled` to write verified checkpoints. Separate sessions write to `.freecad-mcp-recovery` in the requesting session’s admitted working folder. In shared mode, configure an absolute `recovery_directory`. With active grants, the recovery directory must be inside an approved tree. Otherwise the configured recovery directory is implicitly allowed. The server checks the document is idle, writes a temporary FCStd copy, reopens it, compares it with the live document, and publishes it without overwriting an existing file before an expensive feature mutation starts.
+Enable `recovery_enabled` to write verified checkpoints. Separate sessions create `.freecad-mcp-recovery` in the requesting session’s admitted working folder and use that location for checkpoints. The `recovery_directory` setting applies in shared mode, where it must be absolute. Changes that rely on switching to separate-session recovery take effect with the required server restart. With active grants, the recovery directory must be inside an approved tree. Otherwise the configured recovery directory is implicitly allowed. The server checks the document is idle, writes a temporary FCStd copy, reopens it, compares it with the live document, and publishes it without overwriting an existing file before an expensive feature mutation starts.
 
 Recovery covers `create_feature` kinds `fillet`, `chamfer`, `thickness`, `draft`, `linear_pattern`, `polar_pattern`, `mirrored`, `loft`, `pipe`, `helix`, `multi_transform`, and `scaled`. It also covers an `edit_feature` operation when the affected Body's feature chain contains an expensive feature.
 
-The mutation is refused when the checkpoint cannot be verified. The failure reports `VALIDATION_FAILED` with `reason: checkpoint_failed` and `nextAction: inspect_recovery_directory`. Previous recovery copies are never pruned.
+The mutation is refused when the checkpoint cannot be verified. A directory or verification failure reports `VALIDATION_FAILED` with `reason: checkpoint_failed` and `nextAction: inspect_recovery_directory`. If a named session needs a working folder, FreeCAD returns `working_folder_required` with `nextAction: select_working_folder`. Checkpoints accumulate in the selected recovery location until the operator removes them.
 
 ### Consent
 

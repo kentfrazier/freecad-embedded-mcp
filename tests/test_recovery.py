@@ -130,3 +130,21 @@ def test_named_session_recovery_refuses_a_redirect_outside_its_working_folder(
         recovery._require_recovery_directory(ctx)
     assert result.value.details["reason"] == "checkpoint_failed"
     assert list(other.iterdir()) == []
+
+
+def test_named_recovery_preserves_working_folder_guidance() -> None:
+    def need_folder():
+        raise ToolError(
+            PATH_NOT_ALLOWED,
+            "Select a working folder in FreeCAD before this operation.",
+            {"reason": "working_folder_required", "nextAction": "select_working_folder"},
+        )
+
+    ctx = SimpleNamespace(isolated_session=True, require_working_folder=need_folder)
+    with pytest.raises(ToolError) as error:
+        recovery._require_recovery_directory(ctx)
+    assert error.value.code == PATH_NOT_ALLOWED
+    assert error.value.details == {
+        "reason": "working_folder_required",
+        "nextAction": "select_working_folder",
+    }

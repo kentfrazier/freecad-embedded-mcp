@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 from pathlib import Path
+
+from mcp_server.project_scope import path_in_root
+from mcp_server.protocol import PATH_NOT_ALLOWED, ToolError
 
 FileIdentity = tuple[int, int]
 
@@ -28,11 +32,48 @@ def directory_ancestors(path: str) -> tuple[FileIdentity, ...]:
     return tuple(identities)
 
 
+def session_file_identity(path: str) -> FileIdentity | None:
+    """Check a session file's link count and return its identity if it exists."""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+        raise ToolError(
+            PATH_NOT_ALLOWED,
+            "Agent sessions require files with one hard link.",
+            {"reason": "multiple_hard_links"},
+        )
+    return file_identity(info)
+
+
+def _nearest_existing_directory(path: str) -> Path:
+    """Find the ancestor that still exists when a previous grant is unavailable."""
+    directory = Path(os.path.realpath(path))
+    for candidate in directory.parents:
+        try:
+            if stat.S_ISDIR(candidate.stat().st_mode):
+                return candidate
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    raise FileNotFoundError(errno.ENOENT, "No existing ancestor of the approved folder", path)
+
+
 def folders_overlap(directory: str, other_folders: set[str]) -> bool:
-    """Compare directory ancestry using the filesystem instead of path spelling."""
+    """Compare existing directories by identity, retaining missing grant boundaries."""
     ancestry = directory_ancestors(directory)
     for other in sorted(other_folders):
-        other_ancestry = directory_ancestors(other)
-        if ancestry[0] in other_ancestry or other_ancestry[0] in ancestry:
+        if path_in_root(directory, other) or path_in_root(other, directory):
             return True
+        try:
+            other_ancestry = directory_ancestors(other)
+        except (FileNotFoundError, NotADirectoryError):
+            # A missing grant can be recreated below its nearest existing
+            # ancestor. Do not approve an alias for that ancestor or its parent.
+            existing = _nearest_existing_directory(other)
+            if ancestry[0] in directory_ancestors(os.fspath(existing)):
+                return True
+        else:
+            if ancestry[0] in other_ancestry or other_ancestry[0] in ancestry:
+                return True
     return False

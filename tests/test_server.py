@@ -4343,3 +4343,234 @@ def test_ordinary_server_stop_still_drains_named_subscriptions(named_session_pai
     assert stream.events.get(timeout=0)["method"] == "notifications/subscriptions/acknowledged"
     assert stream.events.get(timeout=0)["result"]["resultType"] == "complete"
     assert stream.events.get(timeout=0) is None
+
+
+def test_overflowed_stream_discards_pending_events_after_credential_revocation(named_session_pair):
+    server, ((alpha, _, _), _) = named_session_pair
+    uri = subs_module.DOCUMENTS_RESOURCE_URI
+    server._registry = subs_module.SubscriptionRegistry(queue_limit=2)
+    stream = server.dispatch(
+        validated_view("subscriptions/listen", {"notifications": {"resourceSubscriptions": [uri]}}),
+        f"agent:{alpha}",
+        "alpha",
+    )
+    server._publish_documents_updated(alpha)
+    server._publish_documents_updated(alpha)  # Overflow while the writer still holds the stream.
+    assert len(server._registry) == 0
+    server.revoke_agent_session(alpha)
+    assert stream.events.get(timeout=0) is None
+
+
+def test_named_subscription_admission_refuses_a_concurrent_stop(named_session_pair, monkeypatch):
+    server, ((alpha, _, _), _) = named_session_pair
+    project_for = server._project_for_principal
+    admissions = []
+
+    def stop_on_recheck(principal):
+        project = project_for(principal)
+        admissions.append(project)
+        if len(admissions) == 2:
+            server.stop()
+        return project
+
+    monkeypatch.setattr(server, "_project_for_principal", stop_on_recheck)
+    with pytest.raises(protocol.ProtocolError, match="ended"):
+        server.dispatch(
+            validated_view("subscriptions/listen", {"notifications": {}}), f"agent:{alpha}", "alpha"
+        )
+    assert len(server._registry) == 0
+
+
+@pytest.mark.parametrize("pending_directory", ["", "relative-checkpoints"])
+def test_shared_recovery_keeps_active_settings_until_a_compatible_restart(
+    tmp_path, pending_directory
+):
+    server = make_server()
+    original = str(tmp_path / "existing")
+    server.settings.update(recovery_enabled=False, recovery_directory=original)
+    pending = server.settings | {
+        "require_agent_sessions": True,
+        "recovery_enabled": True,
+        "recovery_directory": pending_directory,
+    }
+
+    result = server.apply_settings(pending)
+
+    assert result == {
+        "applied": [],
+        "restartRequired": ["recovery_directory", "recovery_enabled", "require_agent_sessions"],
+    }
+    assert server.settings["recovery_directory"] == original
+    assert server.settings["recovery_enabled"] is False
+    result = server.apply_settings(pending | {"recovery_directory": original})
+    assert result == {
+        "applied": ["recovery_enabled"],
+        "restartRequired": ["require_agent_sessions"],
+    }
+
+
+def test_named_discovery_rechecks_link_count_for_both_cached_and_pending_probes(named_session_pair):
+    server, ((_, first, project), _) = named_session_pair
+    model, alias = first / "model.FCStd", first / "alias.FCStd"
+    model.touch()
+    doc = FakeDoc("Owned")
+    doc.FileName = str(model)
+    doc.supportedTypes = lambda: ["Part::Feature"]
+    FC_STATE["documents"] = {doc.Name: doc}
+    server.claim_opened_document(doc, project)
+    probe = server._probe_capabilities(project, None)
+    server._publish_capability_probe(probe, project)
+    assert server._capability_snapshot(project)["supportedTypesDocument"] == doc.Name
+
+    os.link(model, alias)
+    assert server._read_documents(project)["documents"] == []
+    assert server._capability_snapshot(project)["supportedTypesDocument"] is None
+    with pytest.raises(protocol.ToolError, match="probe document is no longer visible"):
+        server._publish_capability_probe(probe, project)
+
+
+def test_foreign_open_file_identity_is_checked_across_path_spellings(
+    named_session_pair, monkeypatch
+):
+    server, ((_, first, scope), (beta, second, _)) = named_session_pair
+    model, alternate = first / "Model.FCStd", second / "model.FCStd"
+    model.touch()
+    alternate.touch()
+    doc = FakeDoc("Owned")
+    doc.FileName = str(model)
+    FC_STATE["documents"] = {doc.Name: doc}
+    server.claim_opened_document(doc, scope)
+    stat_file = os.stat
+
+    def case_alias(path, *args, **kwargs):
+        return stat_file(model if os.fspath(path) == str(alternate) else path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", case_alias)
+    with pytest.raises(protocol.ToolError) as error:
+        server._guard_session_file(str(alternate), beta)
+    assert error.value.details == {"reason": "file_owned_by_another_session"}
+
+
+def test_missing_grant_allows_disjoint_folders_but_reserves_existing_ancestor(
+    tmp_path,
+    named_session_pair,
+):
+    server, ((_, first, _), (beta, _, _)) = named_session_pair
+    first.rmdir()
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    scope = server.approve_project_folder(str(extra), session_id=beta)
+    assert str(extra) in [grant.root for grant in scope.folders]
+    with pytest.raises(protocol.ToolError, match="overlaps"):
+        server.approve_project_folder(str(tmp_path), session_id=beta)
+
+
+def test_grant_commit_accepts_removal_of_a_previously_checked_grant(
+    tmp_path,
+    named_session_pair,
+    monkeypatch,
+):
+    server, ((alpha, first, _), (beta, _, _)) = named_session_pair
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    check = server.check_project_folder_available
+
+    def check_then_remove(directory, session_id):
+        checked = check(directory, session_id)
+        server.revoke_project_folder(str(first), session_id=alpha)
+        return checked
+
+    monkeypatch.setattr(server, "check_project_folder_available", check_then_remove)
+    scope = server.approve_project_folder(str(extra), session_id=beta)
+    assert str(extra) in [grant.root for grant in scope.folders]
+
+
+@pytest.mark.parametrize("remove_access", ["revoke", "narrow_roots"])
+def test_owner_notifications_reconcile_grants_and_live_link_changes(
+    tmp_path,
+    named_session_pair,
+    monkeypatch,
+    remove_access,
+):
+    server, ((alpha, first, project), (beta, second, _)) = named_session_pair
+    pending = []
+    monkeypatch.setattr(
+        server_module.QtCore.QTimer, "singleShot", lambda _delay, callback: pending.append(callback)
+    )
+    uri = subs_module.DOCUMENTS_RESOURCE_URI
+    doc = FakeDoc("Owned")
+    doc.FileName = str(first / "model.FCStd")
+    FC_STATE["documents"] = {doc.Name: doc}
+    server.claim_opened_document(doc, project)
+    sub = server._registry.register(
+        "alpha", 1, {"resourceSubscriptions": [uri]}, principal=f"agent:{alpha}"
+    )
+    other = server._registry.register(
+        "beta", 1, {"resourceSubscriptions": [uri]}, principal=f"agent:{beta}"
+    )
+    sub.receive(timeout=0)
+    other.receive(timeout=0)
+    observer = server_module._DocumentObserver(server)
+
+    # A live link can make a previously visible model leave its inventory.
+    doc.Objects = [
+        types.SimpleNamespace(OutList=[types.SimpleNamespace(Document=FakeDoc("Other"))])
+    ]
+    observer.slotRelabelDocument(doc)
+    pending.pop()()
+    assert sub.receive(timeout=0)["params"]["uri"] == uri
+    assert not server._live_doc_entry(doc).visible_to_session
+    assert other.receive(timeout=0) is None
+
+    doc.Objects.clear()
+    observer.slotRelabelDocument(doc)
+    pending.pop()()
+    assert sub.receive(timeout=0)["params"]["uri"] == uri
+    if remove_access == "revoke":
+        server.revoke_project_folder(str(first), session_id=alpha)
+    else:
+        server.apply_settings(server.settings | {"allowed_roots": [str(second)]})
+    assert sub.receive(timeout=0)["params"]["uri"] == uri
+    assert not server._live_doc_entry(doc).visible_to_session
+    observer.slotRelabelDocument(doc)
+    pending.pop()()
+    assert sub.receive(timeout=0) is None
+
+    if remove_access == "narrow_roots":
+        server.apply_settings(server.settings | {"allowed_roots": [str(tmp_path)]})
+        assert sub.receive(timeout=0)["params"]["uri"] == uri
+    server.approve_project_folder(str(first), session_id=alpha)
+    assert sub.receive(timeout=0)["params"]["uri"] == uri
+    assert server._live_doc_entry(doc).visible_to_session
+    FC_STATE["documents"].pop(doc.Name)
+    observer.slotDeletedDocument(doc)
+    pending.pop()()
+    assert sub.receive(timeout=0)["params"]["uri"] == uri
+
+
+def test_owned_document_updates_can_reschedule_after_a_timer_failure(
+    named_session_pair, monkeypatch
+):
+    server, ((_alpha, first, project), _) = named_session_pair
+    pending = []
+    failed = False
+
+    def schedule(_delay, callback):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise RuntimeError("scheduler unavailable")
+        pending.append(callback)
+
+    monkeypatch.setattr(server_module.QtCore.QTimer, "singleShot", schedule)
+    doc = FakeDoc("Owned")
+    doc.FileName = str(first / "model.FCStd")
+    FC_STATE["documents"] = {doc.Name: doc}
+    server.claim_opened_document(doc, project)
+    observer = server_module._DocumentObserver(server)
+    observer.slotRelabelDocument(doc)
+    assert not server._owned_document_update_scheduled and not pending
+    observer.slotRelabelDocument(doc)
+    assert len(pending) == 1
+    pending.pop()()
+    assert not server._owned_document_updates

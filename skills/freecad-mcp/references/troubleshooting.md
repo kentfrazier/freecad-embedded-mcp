@@ -126,7 +126,7 @@ Deadlines and detached tasks: [protocol-security.md](protocol-security.md#limits
 
 A failed checkpoint refuses the mutation with `VALIDATION_FAILED`, `reason: checkpoint_failed`, and `nextAction: inspect_recovery_directory`, and removes only its staging file.
 
-1. Inspect the recovery directory before retrying; never replay the refused mutation blind.
+1. In separate-session mode, ask the operator to select a working folder when the refusal says `working_folder_required`. If the checkpoint itself failed, inspect `.freecad-mcp-recovery` in that folder. In shared mode, inspect the configured `recovery_directory` before retrying.
 2. Save each validated milestone with `save_document`; do not wait for export, and preserve the last known-good source and exports.
 3. After a relaunch, enumerate documents again: recovery can rename documents, restore older values, or leave none open.
 4. Inspect Body membership, Tip, states, and parameter values, discard stale Python object references, and save the recovered valid state before further work.

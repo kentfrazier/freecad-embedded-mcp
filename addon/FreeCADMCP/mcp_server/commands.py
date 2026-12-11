@@ -163,9 +163,8 @@ def _indicator_state(status: dict) -> dict:
 def _restart_required(saved: dict | None, status: dict) -> list[str]:
     """Return the saved connection settings a restart must still apply.
 
-    Only bind-time transport values qualify (network mode, allowed IPs,
-    port): scripting, path containment and recovery settings are applied
-    to a running server as soon as they are saved.
+    The listener and session mode keep their bind-time values. The server
+    separately reports recovery settings that depend on the pending mode.
     """
 
     if saved is None:
@@ -1251,6 +1250,10 @@ class MCPSettingsCommand:
         if applied["applied"]:
             _report_message("[MCP] Applied without restart: " + ", ".join(applied["applied"]) + ".")
         pending = _restart_required(saved, mcp_server_module.server_status())
+        if any(
+            key in applied["restartRequired"] for key in ("recovery_enabled", "recovery_directory")
+        ):
+            pending.append(_tr("recovery settings"))
         if pending:
             _report_message("[MCP] Restart the MCP server to apply: " + ", ".join(pending) + ".")
 

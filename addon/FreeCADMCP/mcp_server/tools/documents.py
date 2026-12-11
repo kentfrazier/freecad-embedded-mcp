@@ -565,7 +565,13 @@ def _load_document(ctx: Any, path: str, *, closed_document: str | None = None) -
         )
         if isinstance(exc, ToolError) and isinstance(exc.details, str):
             details["cause"] = exc.details
-        details["removedFailedOpenDocuments"] = newly_introduced
+        remaining = set(app.listDocuments())
+        details["removedFailedOpenDocuments"] = [
+            name for name in newly_introduced if name not in remaining
+        ]
+        left_open = [name for name in newly_introduced if name in remaining]
+        if left_open:
+            details["remainingFailedOpenDocuments"] = left_open
         if cleanup_failures:
             details["cleanupFailures"] = cleanup_failures
         if closed_document is not None:

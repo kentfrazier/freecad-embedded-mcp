@@ -116,3 +116,15 @@ def test_agent_session_refuses_submitted_expressions(name, arguments):
 )
 def test_agent_session_keeps_literal_edits_and_expression_clearing(name, arguments):
     agent_documents.check_session_arguments(name, arguments)
+
+
+def test_truncated_native_archive_returns_a_validation_error(tmp_path):
+    path = tmp_path / "truncated.FCStd"
+    with ZipFile(path, "w") as archive:
+        archive.writestr("Document.xml", "<Document/>")
+    with path.open("r+b") as archive:
+        archive.truncate(path.stat().st_size // 2)
+    with pytest.raises(ToolError) as error:
+        agent_documents.check_fcstd_links(str(path))
+    assert error.value.code == VALIDATION_FAILED
+    assert error.value.details == {"reason": "invalid_document_archive"}
