@@ -970,6 +970,10 @@ class ManageAgentSessionsCommand:
         header.setSectionResizeMode(actions_column, QtWidgets.QHeaderView.ResizeToContents)
         header.setSectionResizeMode(keep_column, QtWidgets.QHeaderView.ResizeToContents)
         add = QtWidgets.QPushButton(_tr("New Session…"), dialog)
+        copy_action = QtGui.QAction(_tr("Copy Token"), dialog)
+        copy_action.setShortcuts(QtGui.QKeySequence.StandardKey.Copy)
+        copy_action.setShortcutContext(QtCore.Qt.WidgetWithChildrenShortcut)
+        dialog.addAction(copy_action)
         listed_sessions = None
 
         def fit_sessions(count: int) -> None:
@@ -1052,6 +1056,7 @@ class ManageAgentSessionsCommand:
                         sessions.setCurrentItem(row)
             if layout_changed:
                 fit_sessions(len(current))
+            update_copy_action()
 
         def persistence_changed(row, column):
             nonlocal listed_sessions
@@ -1095,6 +1100,14 @@ class ManageAgentSessionsCommand:
             QtWidgets.QApplication.clipboard().setText(token)
             _show_status_bar(_tr("Agent token copied."))
 
+        def update_copy_action():
+            copy_action.setEnabled(bool(sessions.selectedItems()))
+
+        def copy_selected():
+            selected = sessions.selectedItems()
+            if selected:
+                with_session(selected[0].data(0, QtCore.Qt.UserRole), copy)
+
         def end(session_id):
             token = server.agent_session_token(session_id)
             server.revoke_agent_session(session_id)
@@ -1104,6 +1117,8 @@ class ManageAgentSessionsCommand:
             refresh()
 
         sessions.itemChanged.connect(persistence_changed)
+        sessions.itemSelectionChanged.connect(update_copy_action)
+        copy_action.triggered.connect(copy_selected)
         add.clicked.connect(create)
         close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close, parent=dialog)
         close.rejected.connect(dialog.reject)
