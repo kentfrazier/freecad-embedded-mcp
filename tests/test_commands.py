@@ -945,6 +945,13 @@ def test_manage_folders_approves_selects_and_revokes(tmp_path, monkeypatch):
     monkeypatch.setattr(commands.QtWidgets, "QListWidget", FolderList, raising=False)
     monkeypatch.setattr(commands.QtWidgets, "QListWidgetItem", Row, raising=False)
     monkeypatch.setattr(commands.QtWidgets, "QDialog", Dialog)
+
+    def show_manager(dialog, _server, refresh):
+        refresh()
+        dialog.exec()
+
+    monkeypatch.setattr(commands, "_new_manager_dialog", lambda _name: Dialog())
+    monkeypatch.setattr(commands, "_show_manager_dialog", show_manager)
     commands.ManageProjectFoldersCommand().Activated()
     assert server.project_restricted and server.project_root is None
     status = server.status()

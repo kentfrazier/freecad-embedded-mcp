@@ -689,6 +689,46 @@ class ConnectionDetailsCommand:
 # ---------------------------------------------------------------------------
 
 
+def _new_manager_dialog(name: str):
+    """Return a modeless manager or focus the one already open."""
+    window = _main_window()
+    if window is None:
+        return None
+    existing = window.findChild(QtWidgets.QDialog, name)
+    if existing is not None:
+        if existing.isMinimized():
+            existing.showNormal()
+        existing.raise_()
+        existing.activateWindow()
+        return None
+    dialog = QtWidgets.QDialog(window)
+    dialog.setObjectName(name)
+    dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+    return dialog
+
+
+def _show_manager_dialog(dialog, server, refresh) -> None:
+    """Show a manager and refresh it while the same server is running."""
+    timer = QtCore.QTimer(dialog)
+    timer.setInterval(500)
+
+    def poll():
+        if mcp_server_module.get_server() is not server or not server.status()["running"]:
+            dialog.reject()
+        else:
+            refresh()
+
+    def finished(_result):
+        timer.stop()
+        dialog.setObjectName("")  # Allow a new manager before deferred deletion runs.
+
+    dialog.finished.connect(finished)
+    timer.timeout.connect(poll)
+    refresh()
+    timer.start()
+    dialog.show()
+
+
 def _approve_project_folder(server, window, session_id=None) -> None:
     """Show the folder picker and the one-time local trust decision."""
     try:
@@ -748,12 +788,15 @@ class ManageProjectFoldersCommand:
     def Activated(self):
         server = mcp_server_module.get_server()
         if server is not None and self.IsActive():
-            _manage_project_folders(server, _main_window())
+            _manage_project_folders(server)
 
 
-def _manage_project_folders(server, parent, session_id=None) -> None:
+def _manage_project_folders(server, session_id=None) -> None:
     """Manage folder approvals for the selected session."""
-    dialog = QtWidgets.QDialog(parent)
+    name = _MANAGE_PROJECTS_COMMAND if session_id is None else f"ProjectFolders_{session_id}"
+    dialog = _new_manager_dialog(name)
+    if dialog is None:
+        return
     title = _tr("Manage Project Folders")
     if session_id is not None:
         title += " — " + server.agent_session_label(session_id)
@@ -768,6 +811,7 @@ def _manage_project_folders(server, parent, session_id=None) -> None:
     working = QtWidgets.QPushButton(_tr("Use as Working Folder"), dialog)
     revoke = QtWidgets.QPushButton(_tr("Revoke"), dialog)
     revoke_all = QtWidgets.QPushButton(_tr("Revoke All"), dialog)
+    project = {}
 
     def selection():
         item = folders.currentItem()
@@ -775,9 +819,8 @@ def _manage_project_folders(server, parent, session_id=None) -> None:
 
     def update_selection(*_args):
         selected = selection()
-        status = server.project_status(session_id)
-        approved = status.get("projectFolders", ())
-        working.setEnabled(selected is not None and selected != status["projectRoot"])
+        approved = project["projectFolders"]
+        working.setEnabled(selected is not None and selected != project["projectRoot"])
         revoke.setEnabled(selected is not None)
         revoke_all.setEnabled(bool(approved))
         parents = [
@@ -792,16 +835,24 @@ def _manage_project_folders(server, parent, session_id=None) -> None:
                     "access through {folder}."
                 ).format(folder=max(parents, key=len))
             )
-        elif approved and status["projectRoot"] is None:
+        elif approved and project["projectRoot"] is None:
             note.setText(_tr("Select a working folder to use relative paths."))
         else:
             note.setText(_tr("Relative paths use the working folder."))
 
     def refresh():
+        nonlocal project
+        try:
+            current = server.project_status(session_id)
+        except ToolError:
+            dialog.reject()  # The parent agent session was revoked.
+            return
+        if current == project:
+            return
         selected = selection()
-        status = server.project_status(session_id)
-        root = status["projectRoot"]
-        approved = status.get("projectFolders", ())
+        project = current
+        root = project["projectRoot"]
+        approved = project["projectFolders"]
         folders.clear()
         for directory in approved:
             label = (
@@ -851,8 +902,7 @@ def _manage_project_folders(server, parent, session_id=None) -> None:
     layout.addWidget(note)
     layout.addLayout(actions)
     layout.addWidget(close)
-    refresh()
-    dialog.exec()
+    _show_manager_dialog(dialog, server, refresh)
 
 
 class EndProjectAccessCommand:
@@ -899,7 +949,9 @@ class ManageAgentSessionsCommand:
         server = mcp_server_module.get_server()
         if server is None or not self.IsActive():
             return
-        dialog = QtWidgets.QDialog(_main_window())
+        dialog = _new_manager_dialog(_AGENT_SESSIONS_COMMAND)
+        if dialog is None:
+            return
         dialog.setWindowTitle(_tr("Manage Agent Sessions"))
         dialog.setMinimumWidth(520)
         sessions = QtWidgets.QListWidget(dialog)
@@ -908,6 +960,7 @@ class ManageAgentSessionsCommand:
         copy_token = QtWidgets.QPushButton(_tr("Copy Token"), dialog)
         folders = QtWidgets.QPushButton(_tr("Manage Folders…"), dialog)
         revoke = QtWidgets.QPushButton(_tr("Revoke Session"), dialog)
+        listed_sessions = None
 
         def selected():
             item = sessions.currentItem()
@@ -919,8 +972,14 @@ class ManageAgentSessionsCommand:
             copy_token.setText(_tr("Copy Token"))
 
         def refresh(selection=None):
+            nonlocal listed_sessions
+            current = server.agent_sessions()
+            if current == listed_sessions:
+                return
+            selection = selection or selected()
+            listed_sessions = current
             sessions.clear()
-            for session_id, label in server.agent_sessions():
+            for session_id, label in current:
                 row = QtWidgets.QListWidgetItem(f"{label} ({session_id[:8]})", sessions)
                 row.setData(QtCore.Qt.UserRole, session_id)
                 if session_id == selection:
@@ -963,9 +1022,7 @@ class ManageAgentSessionsCommand:
         add.clicked.connect(create)
         copy_token.clicked.connect(lambda: with_session(copy))
         folders.clicked.connect(
-            lambda: with_session(
-                lambda session_id: _manage_project_folders(server, dialog, session_id)
-            )
+            lambda: with_session(lambda session_id: _manage_project_folders(server, session_id))
         )
         revoke.clicked.connect(lambda: with_session(end))
         close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close, parent=dialog)
@@ -983,8 +1040,7 @@ class ManageAgentSessionsCommand:
         layout.addWidget(sessions)
         layout.addLayout(actions)
         layout.addWidget(close)
-        refresh()
-        dialog.exec()
+        _show_manager_dialog(dialog, server, refresh)
 
 
 class MCPSettingsCommand:

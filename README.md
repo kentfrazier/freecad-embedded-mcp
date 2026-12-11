@@ -130,7 +130,7 @@ A status-bar indicator shows the confirmed state, such as **MCP: Running (Local 
 
 ## Work in approved project folders
 
-With the server running, choose **FreeCAD MCP → Manage Project Folders…**. Use **Add Folder…** and confirm in FreeCAD to approve a directory within `allowed_roots` and its subfolders. Repeat for each folder you want to grant. Use **Use as Working Folder** to choose the base for relative paths. The status indicator shows the working folder.
+With the server running, choose **FreeCAD MCP → Manage Project Folders…**. Use **Add Folder…** and confirm in FreeCAD to approve a directory within `allowed_roots` and its subfolders. Repeat for each folder you want to grant. Use **Use as Working Folder** to choose the base for relative paths. The status indicator shows the working folder. You can leave the folder manager open while FreeCAD handles MCP requests.
 
 When you ask an agent to stop requesting individual approvals for a project, it can call `request_project_folder` with an absolute path and a short reason. FreeCAD shows the proposed folder and reason in the approval dialog. In shared mode, an approved request adds a grant for all authenticated clients of the running server, including clients that connect later. A folder already covered by a grant is reported without another prompt.
 
@@ -146,7 +146,7 @@ Use **Revoke** to remove the selected grant or **Revoke All** to return to indiv
 
 1. Enable **Require separate agent sessions** under **FreeCAD MCP → MCP Settings…** and restart the MCP server.
 2. Open **FreeCAD MCP → Manage Agent Sessions…**. Choose **New Session…**, give the agent a recognizable name, and use **Copy Token**. Configure that client's existing MCP endpoint with the copied bearer token. Create a different session and credential for each agent.
-3. Select the session and choose **Manage Folders…** to approve or revoke its folders. The agent can also call `request_project_folder`. FreeCAD identifies the requesting session in the local approval dialog.
+3. Select the session and choose **Manage Folders…** to approve or revoke its folders. The agent can also call `request_project_folder`. FreeCAD identifies the requesting session in the local approval dialog. Both managers can stay open while agents work and reflect folder grants as you approve them.
 
 Each session starts with an empty document inventory and needs a folder grant before it can work on files or create documents. Approved folder trees for different sessions must be disjoint. A session can have several folders and can access the open documents it creates or opens in those folders. A file you opened at the desktop becomes visible to a session when the session opens it through MCP under one of its grants.
 
