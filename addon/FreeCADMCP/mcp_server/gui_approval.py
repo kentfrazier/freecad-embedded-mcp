@@ -53,7 +53,7 @@ def confirm_agent_session(
     timeout_s: float,
 ) -> tuple[bool, bool]:
     """Approve a temporary session and its optional initial folder together."""
-    message = _tr('Create temporary session "{session}"?').format(
+    message = _tr('An MCP client requests a temporary session named "{session}".').format(
         session=label if label.isprintable() else repr(label)
     )
     if directory is not None:
@@ -66,7 +66,7 @@ def confirm_agent_session(
     return _confirm(
         gui,
         message,
-        title=_tr("Approve Agent Session"),
+        title=_tr("FreeCAD MCP — Session Request"),
         approve_text=_tr("Approve Session and Folder")
         if directory is not None
         else _tr("Allow Once"),
