@@ -153,9 +153,9 @@ A session with no folder grants has an empty document inventory and needs a gran
 
 `discover_capabilities`, `inspect_documents`, and the documents resource include `sessionId` and `sessionLabel`. The ID remains stable across turns and transport reconnects while the session is active. The bearer token selects the session on every request. In separate-session mode, the profile token is scoped to session requests.
 
-To let an agent request its own session, copy the **Session request token** from **Connection Details…**. With that token, the client can discover and call `request_agent_session` with a `label` and `reason`. FreeCAD asks you to approve the request. An approved session starts temporary with an empty set of folder grants.
+To let an agent request its own session, copy the **Session request token** from **Connection Details…**. With that token, the client can call `request_agent_session` with a `label`, a short `reason`, and an optional absolute folder `path`. FreeCAD shows the session name, folder, and reason in one approval prompt. The session is temporary. If you approve a folder in that prompt, FreeCAD sets it as the session’s working folder.
 
-The client reads the issued credential from `result._meta["org.freecad-mcp/sessionToken"]` and uses it as the bearer token for model requests. A legacy Streamable HTTP client initializes a new transport session with the issued token. After connecting, the agent can use `request_project_folder` to ask for project access. Use **Keep after restart** in the manager to opt a session into persistence.
+The client reads the issued credential from `result._meta["org.freecad-mcp/sessionToken"]` and uses it as the bearer token for model requests. A legacy Streamable HTTP client initializes a new transport session with the issued token. After connecting, the agent can use `request_project_folder` to ask for any additional folder access. Use **Keep after restart** in the manager to opt a session into persistence.
 
 Sessions expire when the server stops by default. Check **Keep after restart** on a row in **Manage Agent Sessions…** to keep that session’s ID, token, approved folders, and working folder. The change applies immediately. Unchecking keeps the current session active until the server stops. FreeCAD stores the selected sessions in its private profile. A missing, replaced, or disallowed folder loses its grant on restart. Use the restored grants to reopen saved models by path.
 
@@ -311,7 +311,7 @@ surface. `run_script` is hidden unless the `allow_scripts` setting is enabled.
 | --- | --- |
 | `discover_capabilities` | Report FreeCAD/OCC versions, workbenches, supported types, exporter and FEM availability, and GUI dispatch health. |
 | `inspect_documents` | List open documents with `name`, `label`, `fileName`, `objectCount`, `generation`, `dirty`, `active`, `transactionOpen`, and `editObject`, plus the `activeDocument`. |
-| `request_agent_session` | With a session request token, ask FreeCAD to create a temporary agent session. |
+| `request_agent_session` | With a session request token, ask FreeCAD to create a temporary agent session and optionally approve its first folder. |
 | `request_project_folder` | Ask for approval of a project folder in FreeCAD. Returns the approved folder and the session's active folder grants. |
 | `new_document` | Create an empty document and return its actual sanitized `Name`, `Label`, and object count. |
 | `open_document` | Open an FCStd file. |

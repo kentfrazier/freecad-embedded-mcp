@@ -575,11 +575,11 @@ def test_profile_token_can_request_only_a_locally_approved_temporary_session(tmp
     prompts = []
     approved = False
 
-    def confirm(_gui, message, **_kwargs):
-        prompts.append(message)
-        return approved
+    def confirm(_gui, label, reason, *, directory, **_kwargs):
+        prompts.append((label, reason, directory))
+        return approved, False
 
-    monkeypatch.setattr(ts.server_module.gui_approval, "confirm_operation", confirm)
+    monkeypatch.setattr(ts.server_module.gui_approval, "confirm_agent_session", confirm)
 
     def post(method, params=None, *, name=None, credential=profile_token):
         body, headers = _modern(method, 7, params)
@@ -631,10 +631,10 @@ def test_profile_token_can_request_only_a_locally_approved_temporary_session(tmp
         assert session["persistent"] is False
         assert not server.agent_session_is_persistent(session["sessionId"])
         assert server.project_status(session["sessionId"])["projectFolders"] == []
-        assert all(
-            "Plate design" in prompt and "Collaborate on the plate" in prompt for prompt in prompts
-        )
-        assert len(prompts) == 2
+        assert prompts == [
+            ("Plate design", "Collaborate on the plate", None),
+            ("Plate design", "Collaborate on the plate", None),
+        ]
 
         _, listed, _ = _read_json(post("tools/list", credential=token))
         assert "inspect_documents" in {tool["name"] for tool in listed["result"]["tools"]}
@@ -663,7 +663,9 @@ def test_legacy_enrollment_metadata_and_credential_scope(tmp_path, monkeypatch, 
     server.bind()
     waker = ts._reset_dispatcher_for_tests()
     profile_token = server.connection_token()
-    monkeypatch.setattr(ts.server_module.gui_approval, "confirm_operation", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        ts.server_module.gui_approval, "confirm_agent_session", lambda *_a, **_kw: (True, False)
+    )
 
     def initialize(token):
         auth = {"Authorization": f"Bearer {token}"}
@@ -703,6 +705,81 @@ def test_legacy_enrollment_metadata_and_credential_scope(tmp_path, monkeypatch, 
         _, listing, _ = _read_json(_post(server._http, list_call, model_headers))
         tool_names = {tool["name"] for tool in listing["result"]["tools"]}
         assert "inspect_documents" in tool_names and "request_agent_session" not in tool_names
+    finally:
+        server.stop()
+        waker.join()
+
+
+@pytest.mark.parametrize("decision", ["approve", "decline", "replaced", "overlapping"])
+def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeypatch, decision):
+    config = tmp_path / "settings.json"
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(tmp_path)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    project = tmp_path / "project"
+    project.mkdir()
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    waker = ts._reset_dispatcher_for_tests()
+    profile_token = server.connection_token()
+    prompts = []
+    if decision == "overlapping":
+        existing = server.create_agent_session("Current owner")
+        server.approve_project_folder(str(project), session_id=existing)
+    before = server.agent_sessions()
+
+    def confirm(_gui, label, reason, *, directory, show_warning, **_kwargs):
+        prompts.append((label, reason, directory, show_warning))
+        if decision == "replaced":
+            project.rename(tmp_path / "original-project")
+            project.mkdir()
+        return decision != "decline", False
+
+    monkeypatch.setattr(ts.server_module.gui_approval, "confirm_agent_session", confirm)
+    monkeypatch.setattr(
+        ts.server_module, "load_settings", lambda: {"show_project_trust_warning": True}
+    )
+
+    def call(tool, arguments, token):
+        body, headers = _modern("tools/call", 1, {"name": tool, "arguments": arguments})
+        headers["Mcp-Name"] = tool
+        headers["Authorization"] = f"Bearer {token}"
+        return _read_sse(_post(server._http, body, headers))[-1]["result"]
+
+    try:
+        result = call(
+            "request_agent_session",
+            {"label": "Plate modeler", "reason": "Edit the plate", "path": str(project)},
+            profile_token,
+        )
+        if decision != "approve":
+            error = result["structuredContent"]["error"]
+            assert error["code"] == "CONSENT_DENIED"
+            assert (
+                error["details"]["reason"]
+                == {
+                    "decline": "declined",
+                    "replaced": "target_changed",
+                    "overlapping": "project_overlap",
+                }[decision]
+            )
+            assert server.agent_sessions() == before
+            assert "org.freecad-mcp/sessionToken" not in result["_meta"]
+            if decision == "overlapping":
+                assert not prompts
+            return
+
+        session = result["structuredContent"]
+        token = result["_meta"]["org.freecad-mcp/sessionToken"]
+        assert session["persistent"] is False
+        assert session["projectRoot"] == str(project)
+        assert session["projectFolders"] == [str(project)]
+        inventory = call("inspect_documents", {}, token)["structuredContent"]
+        assert inventory["sessionId"] == session["sessionId"]
+        assert inventory["projectRoot"] == str(project)
+        assert inventory["projectFolders"] == [str(project)]
+        assert prompts == [("Plate modeler", "Edit the plate", str(project), True)]
     finally:
         server.stop()
         waker.join()

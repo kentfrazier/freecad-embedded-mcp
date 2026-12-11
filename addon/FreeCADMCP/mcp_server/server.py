@@ -1225,17 +1225,52 @@ class Server:
             raise ToolError(VALIDATION_FAILED, "Use a distinct name for each agent session.")
 
     def create_agent_session(
-        self, label: str, *, approved_operation: _Operation | None = None
+        self,
+        label: str,
+        *,
+        approved_operation: _Operation | None = None,
+        approved_folder: SavedFolder | None = None,
     ) -> str:
-        """Create a credential for one client after a local FreeCAD decision."""
+        """Publish the credential and any initial folder grant together."""
         label = " ".join(label.split())
-        with self._state_lock:
+        roots = None
+        checked_grants = frozenset()
+        if approved_folder is not None:
+            root = approved_folder.path
+            roots = self._capture_allowed_roots()
+            if (
+                SavedFolder.current(root) != approved_folder
+                or self.project_folder(root, roots=roots) != root
+            ):
+                raise ToolError(
+                    CONSENT_DENIED,
+                    "The project folder changed. Approve it again.",
+                    {"reason": "target_changed"},
+                )
+            checked_grants = self.check_project_folder_available(root, None)
+        with self._state_lock, self._ops_lock:
             self._check_agent_session_admission(label)
+            session_id = uuid.uuid4().hex
+            project = _ProjectScope(session_id=session_id)
+            if approved_folder is not None:
+                if (
+                    roots.configured != self._configured_roots()
+                    or checked_grants != self._other_session_grants(None)
+                ):
+                    raise ToolError(
+                        CONSENT_DENIED,
+                        "Agent folder grants or allowed roots changed. Request approval again.",
+                        {"reason": "project_changed"},
+                    )
+                project = _ProjectScope(
+                    root=approved_folder.path,
+                    folders=(_FolderGrant(approved_folder.path, approved_folder),),
+                    session_id=session_id,
+                )
             if approved_operation is not None:
                 self._check_local_approval(approved_operation)
-            session_id = uuid.uuid4().hex
             self._agent_sessions[session_id] = _AgentSession(
-                label, secrets.token_urlsafe(32), _ProjectScope(session_id=session_id)
+                label, secrets.token_urlsafe(32), project
             )
         return session_id
 
@@ -2634,36 +2669,61 @@ class Server:
             suppress_project_trust_warning(self._settings_path)
             self.settings = self.settings | {"show_project_trust_warning": False}
 
+    def _save_project_warning_choice(self, suppress_warning: bool) -> None:
+        if suppress_warning:
+            try:
+                self.suppress_project_trust_warning()
+            except SettingsError as exc:
+                FreeCAD.Console.PrintError(
+                    f"[MCP] Could not save the project warning preference: {exc}\n"
+                )
+
     def _tool_request_agent_session(self, ctx: _OpContext, arguments: dict) -> dict:
-        """Ask FreeCAD to approve a new temporary session for the requesting client."""
+        """Get one local approval for a temporary session and its optional first folder."""
         label = " ".join(arguments["label"].split())
         reason = " ".join(arguments["reason"].split())
         if not reason:
             raise ToolError(VALIDATION_FAILED, "Explain why an agent session is needed.")
+        folder = None
+        path = arguments.get("path")
+        if path is not None:
+            path = os.path.expanduser(path)
+            if not os.path.isabs(path) or "\x00" in path:
+                raise ToolError(VALIDATION_FAILED, "Provide an absolute project folder path.")
+            directory = self.project_folder(path)
+            folder = SavedFolder.current(directory)
+            if folder is None:
+                raise ToolError(VALIDATION_FAILED, "The project folder is no longer available.")
         with self._state_lock:
             self._check_agent_session_admission(label)
-        display_label = label if label.isprintable() else repr(label)
-        display_reason = reason if reason.isprintable() else repr(reason)
-        message = (
-            f"Create a temporary MCP session named {display_label}?\n\n"
-            f"Reason from the MCP client\n{display_reason}\n\n"
-            "Project access requires a separate approval."
-        )
-        approved = gui_approval.confirm_operation(
+        if folder is not None:
+            self.check_project_folder_available(folder.path, None)
+        approved, suppress_warning = gui_approval.confirm_agent_session(
             self.Gui,
-            message,
+            label,
+            reason,
+            directory=folder.path if folder is not None else None,
+            show_warning=folder is not None
+            and self.settings.get("show_project_trust_warning", True),
             cancel_event=ctx.cancel_event,
             timeout_s=min(_APPROVAL_TIMEOUT_S, ctx.deadline_mono - self._clock()),
         )
         if approved is not True:
             raise ToolError(CONSENT_DENIED, "FreeCAD approval declined", {"reason": "declined"})
-        session_id = self.create_agent_session(label, approved_operation=ctx.operation)
-        return {
+        session_id = self.create_agent_session(
+            label, approved_operation=ctx.operation, approved_folder=folder
+        )
+        self._save_project_warning_choice(suppress_warning)
+        result = {
             "sessionId": session_id,
             "sessionLabel": label,
             "persistent": False,
             "token": self.agent_session_token(session_id),
         }
+        if folder is not None:
+            result["projectRoot"] = folder.path
+            result["projectFolders"] = [folder.path]
+        return result
 
     def _tool_request_project_folder(self, ctx: _OpContext, arguments: dict) -> dict:
         """Nominate a folder and apply the grant only after a local decision."""
@@ -2703,13 +2763,7 @@ class Server:
                 approved_operation=ctx.operation,
                 expected_project=admitted,
             )
-            if suppress_warning:
-                try:
-                    self.suppress_project_trust_warning()
-                except SettingsError as exc:
-                    FreeCAD.Console.PrintError(
-                        f"[MCP] Could not save the project warning preference: {exc}\n"
-                    )
+            self._save_project_warning_choice(suppress_warning)
             folders = committed.folders
         result = {"folder": directory, "alreadyApproved": covered}
         self._add_project_metadata(result, committed, folders)
@@ -5013,15 +5067,16 @@ def _request_agent_session_definition() -> dict:
     return {
         "name": _SESSION_REQUEST_TOOL,
         "description": (
-            "Ask the user in FreeCAD to create a temporary agent session. "
-            "Use the bearer token from the approved result metadata for a new connection "
-            "before calling CAD tools. The session starts with no folder grants."
+            "Ask the user in FreeCAD to create a temporary agent session. Optionally include "
+            "an absolute project folder path to request a folder grant in the same prompt. "
+            "Use the issued bearer token from the result metadata for a new connection."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "label": {"type": "string", "minLength": 1, "maxLength": 80},
                 "reason": {"type": "string", "minLength": 1, "maxLength": 400},
+                "path": {"type": "string", "minLength": 1, "maxLength": 4096},
             },
             "required": ["label", "reason"],
             "additionalProperties": False,
@@ -5032,6 +5087,8 @@ def _request_agent_session_definition() -> dict:
                 "sessionId": {"type": "string"},
                 "sessionLabel": {"type": "string"},
                 "persistent": {"type": "boolean", "enum": [False]},
+                "projectRoot": {"type": "string"},
+                "projectFolders": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["sessionId", "sessionLabel", "persistent"],
             "additionalProperties": False,
