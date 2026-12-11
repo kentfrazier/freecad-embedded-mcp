@@ -52,8 +52,7 @@ Invalid settings fail closed. The settings loader generates and stores a loopbac
 
 Use absolute paths under `allowed_roots` for document, import, export, and FEM file operations. With project grants, use paths relative to the working folder in `projectRoot` or absolute paths inside any of the `projectFolders` trees. Keep any recovery directory inside an approved tree. Approved Python runs with the FreeCAD user's permissions.
 
-Scripting, allowed-roots, recovery, and the project trust warning settings
-take effect on a running server as soon as they are saved. Port, network access, allowed-IP changes, and separate session mode take effect after a server restart.
+Scripting, allowed roots, and the project trust warning settings take effect when saved. Recovery changes that need a new session mode take effect after the restart for that mode. Port, network access, allowed IPs, and separate session mode also take effect after a server restart.
 
 ## Consent
 
@@ -69,7 +68,7 @@ Expect individual consent by default for these calls:
 
 The operator selects **Allow Once** in FreeCAD. The local prompt expires after 30 seconds or at the operation deadline, whichever comes first. The tool refuses the effect when approval is unavailable, declined, cancelled, expired, or the target changes. A form-capable client first answers the fixed confirmation form. The signed `requestState` is single-use, target-bound, and valid for 300 seconds. A project change invalidates it. If the server returns `project_grant_covers_target`, send a fresh tool call without `requestState` or `inputResponses`.
 
-The operator can use **Manage Project Folders…** in the workbench to approve or revoke directory trees and choose a working folder. `inspect_documents` returns `projectRoot`, `projectFolders`, and the scoped document inventory. Grants cover opening and importing files, reloading clean documents, and overwrites in approved trees. Discarding unsaved changes and executing Python still need individual approval. Grants apply to all authenticated clients of this server. Stopping the server clears them.
+In shared mode, the operator uses **Manage Project Folders…** to approve or revoke trees and choose a working folder. In separate-session mode, they choose **Manage Folders…** for the session in **Manage Agent Sessions…**. `inspect_documents` returns `projectRoot`, `projectFolders`, and the scoped document inventory. Grants cover opening and importing files, reloading clean documents, and overwrites in approved trees. Discarding unsaved changes and executing Python still need individual approval. Shared-mode grants apply to all authenticated clients. In separate-session mode they belong to the selected session. Stopping the server clears temporary grants.
 
 If the user asks for a folder grant, call `request_project_folder` with the absolute folder path and a short reason for the operator. Local approval in FreeCAD creates the grant. Use the returned `projectFolders` and `projectRoot` before proceeding. If a working folder is no longer selected, use an absolute path inside a surviving grant or have the operator select a working folder first. `new_document` and `run_fem`
 also need a working folder while grants are active. For

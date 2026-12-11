@@ -397,7 +397,8 @@ class _DocumentObserver:
     change and save event, and publishes ``notifications/resources/updated``
     for ``freecad://documents`` to subscribers whose payload could change.
     Callbacks only enqueue subscriber invalidations or defer owned-document
-    visibility checks to the next GUI turn. They do not send network data.
+    visibility checks to the next GUI turn. A source document can change
+    a target's backlinks without a callback on that target.
     """
 
     def __init__(self, server: Server) -> None:
@@ -406,6 +407,7 @@ class _DocumentObserver:
 
     def slotCreatedDocument(self, doc) -> None:
         """Bump the new document's generation and publish a resource update."""
+        self._server._queue_link_visibility_check()
         self._server._on_document_event(doc, bump=True, publish=True)
 
     def slotDeletedDocument(self, doc) -> None:
@@ -413,6 +415,7 @@ class _DocumentObserver:
         # Deletion bumps the monotonic generation and publishes like any
         # other change; the entry is retained so stale instances of the
         # deleted document can never adopt or report a live identity.
+        self._server._queue_link_visibility_check()
         self._server._on_document_event(doc, bump=True, publish=True, deleted=True)
         if not self._server.require_agent_sessions:
             self._server._invalidate_capabilities_for_document(doc)
@@ -431,9 +434,12 @@ class _DocumentObserver:
 
     def slotRecomputedDocument(self, doc) -> None:
         """Bump the generation after a document recompute without publishing."""
+        self._server._queue_link_visibility_check()
         self._server._on_document_event(doc, bump=True, publish=False)
 
     def _on_object_event(self, obj, *, publish: bool) -> None:
+        if publish:
+            self._server._queue_link_visibility_check()
         try:
             doc = obj.Document
         except Exception:
@@ -466,6 +472,7 @@ class _DocumentObserver:
 
     def slotFinishSaveDocument(self, doc, _filename) -> None:
         """Bump the generation and publish a resource update after a save."""
+        self._server._queue_link_visibility_check()
         self._server._on_document_event(doc, bump=True, publish=True)
         # Save As can move the probe source outside the grant that exposed it.
         if self._server.project_restricted:
@@ -473,10 +480,12 @@ class _DocumentObserver:
 
     def slotUndoDocument(self, doc) -> None:
         """Bump the generation and publish a resource update after an undo."""
+        self._server._queue_link_visibility_check()
         self._server._on_document_event(doc, bump=True, publish=True)
 
     def slotRedoDocument(self, doc) -> None:
         """Bump the generation and publish a resource update after a redo."""
+        self._server._queue_link_visibility_check()
         self._server._on_document_event(doc, bump=True, publish=True)
 
 
@@ -527,7 +536,7 @@ def _working_folder_required(message: str, *, path: str | None = None) -> ToolEr
 class _CapabilityProbe:
     snapshot: dict
     visibility: _ProjectVisibility
-    epoch: int
+    epoch: tuple[int, int]
     source_path: str | None
 
 
@@ -892,6 +901,8 @@ class Server:
         self._capabilities_lock = threading.Lock()
         self._owned_document_updates: dict[tuple[str, str], tuple[_DocEntry, int]] = {}
         self._owned_document_update_scheduled = False
+        self._link_visibility_epoch = 0
+        self._checked_link_visibility_epoch = 0
         #: Raw handler-output schemas (capture_view): the public schema
         #: publishes metadata only; the raw one still validates ``data``.
         self._raw_output_schemas: dict[str, dict] = {}
@@ -1254,7 +1265,7 @@ class Server:
         approved_operation: _Operation | None = None,
         expected_project: _ProjectScope | None = None,
     ) -> _ProjectScope:
-        """Add a local GUI grant and return the committed scope."""
+        """Add a grant on the GUI thread and update native document visibility."""
         roots = self._capture_allowed_roots()
         if self.project_folder(approved_directory, roots=roots) != approved_directory:
             raise ToolError(
@@ -1288,7 +1299,7 @@ class Server:
     def revoke_project_folder(
         self, directory: str | None = None, *, session_id: str | None = None
     ) -> None:
-        """Remove one grant, or end all project access when no folder is given."""
+        """Remove grants and update native document visibility on the GUI thread."""
         with self._state_lock, self._ops_lock:
             self._check_project_change(session_id)
             current = self._current_project(session_id)
@@ -1339,11 +1350,19 @@ class Server:
             try:
                 overlap = folders_overlap(directory, {grant.root for grant in grants})
             except OSError as exc:
+                try:
+                    FreeCAD.Console.PrintWarning(
+                        f"[MCP] Could not verify folder grant {exc.filename or directory!r}: "
+                        f"{exc.strerror or type(exc).__name__}\n"
+                    )
+                except Exception:
+                    pass  # A console failure must not send the filesystem error to the client.
                 raise ToolError(
                     PATH_NOT_ALLOWED,
-                    "Could not verify overlapping agent folders. Check the folder availability.",
-                    {"reason": "folder_identity_unavailable", "path": exc.filename or directory},
-                ) from exc
+                    "Could not verify folder grants. Ask the FreeCAD operator to check "
+                    "the Report view.",
+                    {"reason": "folder_identity_unavailable"},
+                ) from None
             if overlap:
                 raise ToolError(
                     CONSENT_DENIED,
@@ -1662,9 +1681,24 @@ class Server:
             self._owned_document_updates[session_id, name] = (entry, session.discovery.epoch)
         self._schedule_owned_document_updates()
 
+    def _queue_link_visibility_check(self) -> None:
+        """Defer checks for potential backlink changes to a single GUI pass."""
+        if not self.require_agent_sessions:
+            return
+        with self._state_lock, self._capabilities_lock:
+            if not self._agent_sessions:
+                return
+            self._link_visibility_epoch += 1
+        self._schedule_owned_document_updates()
+
     def _schedule_owned_document_updates(self) -> None:
         with self._capabilities_lock:
-            if self._owned_document_update_scheduled or not self._owned_document_updates:
+            if self._owned_document_update_scheduled:
+                return
+            if (
+                not self._owned_document_updates
+                and self._checked_link_visibility_epoch == self._link_visibility_epoch
+            ):
                 return
             self._owned_document_update_scheduled = True
         try:
@@ -1695,10 +1729,20 @@ class Server:
         """Check each affected document once on the GUI thread after observer callbacks."""
         with self._capabilities_lock:
             updates = dict(self._owned_document_updates)
+            link_epoch = self._link_visibility_epoch
+            check_targets = link_epoch != self._checked_link_visibility_epoch
         notify = set()
         try:
             documents = self._open_documents_for_observer()
-            for (session_id, name), (entry, _) in updates.items():
+            entries = {key: update[0] for key, update in updates.items()}
+            if check_targets:
+                with self._doc_lock:
+                    for name, entry in self._doc_entries.items():
+                        if entry.session_id is not None and (
+                            name in documents or entry.visible_to_session
+                        ):
+                            entries.setdefault((entry.session_id, name), entry)
+            for (session_id, name), entry in entries.items():
                 with self._state_lock:
                     session = self._agent_sessions.get(session_id)
                     project = session.project if session is not None else None
@@ -1710,7 +1754,9 @@ class Server:
                     if current is not session or current.project is not project:
                         continue
                     visible = source_path is not None
-                    if visible or entry.visible_to_session:
+                    if visible != entry.visible_to_session or (
+                        visible and (session_id, name) in updates
+                    ):
                         notify.add(session_id)
                     entry.visible_to_session = visible
                     probe = session.discovery.probe
@@ -1723,6 +1769,7 @@ class Server:
                 for key, update in updates.items():
                     if self._owned_document_updates.get(key) is update:
                         self._owned_document_updates.pop(key)
+                self._checked_link_visibility_epoch = link_epoch
                 self._owned_document_update_scheduled = False
             self._schedule_owned_document_updates()
         for session_id in notify:
@@ -2055,11 +2102,12 @@ class Server:
             path_in_root(path, grant.root) for grant in visibility.folders
         )
 
-    def _capability_epoch(self, project: _ProjectScope) -> int:
-        """Read the probe generation under the state and capabilities locks."""
+    def _capability_epoch(self, project: _ProjectScope) -> tuple[int, int]:
+        """Read probe and link-visibility generations under the server locks."""
         if project.session_id is None:
-            return self._capabilities_epoch
-        return self._require_agent_session(project.session_id).discovery.epoch
+            return self._capabilities_epoch, 0
+        session = self._require_agent_session(project.session_id)
+        return session.discovery.epoch, self._link_visibility_epoch
 
     def _probe_capabilities(self, project: _ProjectScope, document: str | None) -> _CapabilityProbe:
         """Probe the admitted scope on the GUI thread and record its visibility policy."""
@@ -2151,6 +2199,7 @@ class Server:
                 snapshot = self._static_capabilities
                 return copy.deepcopy(self._without_document_types(snapshot)) if snapshot else {}
             epoch = cache.epoch
+            link_epoch = self._link_visibility_epoch
         roots = self._capture_allowed_roots()
         snapshot = probe.snapshot
         source_visible = self._capability_source_in_scope(
@@ -2160,6 +2209,8 @@ class Server:
             if (
                 cache.probe is not probe
                 or cache.epoch != epoch
+                or link_epoch != self._link_visibility_epoch
+                or link_epoch != self._checked_link_visibility_epoch
                 or (session_id, snapshot.get("supportedTypesDocument"))
                 in self._owned_document_updates
                 or not source_visible
@@ -3500,12 +3551,10 @@ class Server:
             project = self._project_for_principal(principal)
             with self._state_lock:
                 session = self._agent_sessions.get(project.session_id)
-                if (
-                    self._state == "draining"
-                    or (self._bound and self._state != "running")
-                    or (project.session_id is not None and session is None)
-                ):
-                    raise ProtocolError(INVALID_REQUEST, "The MCP server or agent session ended.")
+                if self._state == "draining" or (self._bound and self._state != "running"):
+                    raise ProtocolError(INVALID_REQUEST, "The MCP server is stopping.")
+                if project.session_id is not None and session is None:
+                    raise ProtocolError(INVALID_REQUEST, "The agent session has ended.")
                 revoked = session.revoked if session is not None else None
                 if len(self._registry) >= MAX_SUBSCRIPTIONS:
                     raise ToolError(

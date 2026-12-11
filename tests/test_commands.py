@@ -1190,3 +1190,30 @@ def test_modeless_agent_manager_revokes_only_the_selected_session(monkeypatch):
     timer.timeout.emit()
     assert not timer.running
     assert dialog.name == ""
+
+
+def test_settings_restart_message_includes_deferred_recovery(monkeypatch):
+    server = ts.make_server()
+    server._state = "running"
+    monkeypatch.setattr(server_module, "_server", server)
+    monkeypatch.setattr(commands, "load_settings", lambda: dict(SAVED_SETTINGS))
+
+    class Dialog(FakeWidget):
+        def exec(self):
+            for widget in FakeWidget.instances:
+                if widget.text().startswith(
+                    (
+                        "Require separate agent sessions",
+                        "Create recovery copies before expensive features",
+                    )
+                ):
+                    widget.setChecked(True)
+            FakeDialogButtonBox.instances[-1].accepted.emit()
+
+    monkeypatch.setattr(commands.QtWidgets, "QDialog", Dialog)
+    commands.MCPSettingsCommand().Activated()
+    assert any(
+        "Restart the MCP server to apply:" in message and "recovery settings" in message
+        for message in ts.FakeConsole.messages
+    )
+    assert not server.settings.get("recovery_enabled")

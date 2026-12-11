@@ -55,6 +55,10 @@ class FakeConsole:
         FakeConsole.messages.append(str(message))
 
     @staticmethod
+    def PrintWarning(message: str) -> None:
+        FakeConsole.messages.append(str(message))
+
+    @staticmethod
     def PrintError(message: str) -> None:
         FakeConsole.messages.append(str(message))
 
@@ -4374,7 +4378,7 @@ def test_named_subscription_admission_refuses_a_concurrent_stop(named_session_pa
         return project
 
     monkeypatch.setattr(server, "_project_for_principal", stop_on_recheck)
-    with pytest.raises(protocol.ProtocolError, match="ended"):
+    with pytest.raises(protocol.ProtocolError, match=r"stopping|ended"):
         server.dispatch(
             validated_view("subscriptions/listen", {"notifications": {}}), f"agent:{alpha}", "alpha"
         )
@@ -4574,3 +4578,144 @@ def test_owned_document_updates_can_reschedule_after_a_timer_failure(
     assert len(pending) == 1
     pending.pop()()
     assert not server._owned_document_updates
+
+
+def test_desktop_link_updates_the_target_session_without_notifying_a_sibling(
+    named_session_pair,
+    monkeypatch,
+):
+    server, ((alpha, first, project), (beta, second, project_b)) = named_session_pair
+    callbacks = []
+    monkeypatch.setattr(
+        server_module.QtCore.QTimer,
+        "singleShot",
+        lambda _delay, callback: callbacks.append(callback),
+    )
+    sub_a, sub_b = [
+        server._registry.register(
+            session,
+            1,
+            {"resourceSubscriptions": ["freecad://documents"]},
+            principal=f"agent:{session}",
+        )
+        for session in (alpha, beta)
+    ]
+    sub_a.receive(timeout=0)
+    sub_b.receive(timeout=0)
+
+    target, sibling, source = FakeDoc("Target"), FakeDoc("Sibling"), FakeDoc("DesktopAssembly")
+    for doc, folder in ((target, first), (sibling, second)):
+        doc.FileName = str(folder / "model.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+    FC_STATE["documents"] = {doc.Name: doc for doc in (target, sibling, source)}
+    server.claim_opened_document(target, project)
+    server.claim_opened_document(sibling, project_b)
+    sub_a.receive(timeout=0)
+    sub_b.receive(timeout=0)
+    for scope in (project, project_b):
+        server._publish_capability_probe(server._probe_capabilities(scope, None), scope)
+
+    part = types.SimpleNamespace(Document=target, InList=[])
+    target.Objects = [part]
+    desktop_link = types.SimpleNamespace(Document=source)
+    observer = server_module._DocumentObserver(server)
+
+    pending_probe = server._probe_capabilities(project, None)
+    part.InList = [desktop_link]
+    # FreeCAD emits this event on the source assembly, without a target callback.
+    for _ in range(20):
+        observer.slotChangedObject(desktop_link, "LinkedObject")
+    assert len(callbacks) == 1
+    assert server._capability_snapshot(project).get("supportedTypesDocument") is None
+    with pytest.raises(protocol.ToolError, match="changed during the probe"):
+        server._publish_capability_probe(pending_probe, project)
+    callbacks.pop()()
+
+    assert not server._read_documents(project)["documents"]
+    assert server._capability_snapshot(project).get("supportedTypesDocument") is None
+    assert sub_a.receive(timeout=0)["params"]["uri"] == "freecad://documents"
+    assert sub_b.receive(timeout=0) is None
+    assert server._capability_snapshot(project_b)["supportedTypesDocument"] == "Sibling"
+
+    part.InList = []
+    observer.slotDeletedObject(desktop_link)
+    callbacks.pop()()
+    assert sub_a.receive(timeout=0)["params"]["uri"] == "freecad://documents"
+    assert [row["name"] for row in server._read_documents(project)["documents"]] == ["Target"]
+    assert sub_b.receive(timeout=0) is None
+
+
+@pytest.mark.parametrize("console_available", [True, False])
+def test_folder_availability_keeps_a_foreign_path_in_operator_diagnostics(
+    tmp_path,
+    monkeypatch,
+    named_session_pair,
+    console_available,
+):
+    server, ((_, foreign, _), (beta, _, _)) = named_session_pair
+    requested = tmp_path / "requested"
+    requested.mkdir()
+
+    def unavailable(directory, other_folders):
+        assert directory == str(requested)
+        assert str(foreign) in other_folders
+        raise PermissionError(13, "Permission denied", str(foreign))
+
+    monkeypatch.setattr(server_module, "folders_overlap", unavailable)
+    if not console_available:
+
+        def refused_warning(_message):
+            raise RuntimeError("Console closed")
+
+        monkeypatch.setattr(FakeConsole, "PrintWarning", refused_warning)
+    _reset_dispatcher_for_tests()
+    stream = server.dispatch(
+        validated_view(
+            "tools/call",
+            {
+                "name": "request_project_folder",
+                "arguments": {"path": str(requested), "reason": "Work on the requested project"},
+            },
+        ),
+        f"agent:{beta}",
+        "beta",
+    )
+    result = drain_stream(stream, 2)[0]["result"]
+    error = result["structuredContent"]["error"]
+    assert error["details"] == {"reason": "folder_identity_unavailable"}
+    assert str(foreign) not in str(result)
+    assert any(str(foreign) in message for message in FakeConsole.messages) is console_available
+
+
+def test_missing_grant_reserves_an_identity_alias_of_its_existing_parent(
+    tmp_path,
+    monkeypatch,
+    named_session_pair,
+):
+    from mcp_server import agent_paths
+
+    server, ((alpha, _, _), (beta, _, _)) = named_session_pair
+    parent, alias = tmp_path / "parent", tmp_path / "alias"
+    parent.mkdir()
+    alias.mkdir()
+    granted = parent / "workspace"
+    granted.mkdir()
+    server.approve_project_folder(str(granted), session_id=alpha)
+    granted.rmdir()
+    ancestors = agent_paths.directory_ancestors
+    nearest = agent_paths._nearest_existing_directory
+    fallback = []
+
+    def same_identity(path):
+        return ancestors(str(parent)) if path == str(alias) else ancestors(path)
+
+    def record_fallback(path):
+        fallback.append(path)
+        return nearest(path)
+
+    monkeypatch.setattr(agent_paths, "directory_ancestors", same_identity)
+    monkeypatch.setattr(agent_paths, "_nearest_existing_directory", record_fallback)
+    with pytest.raises(protocol.ToolError) as error:
+        server.approve_project_folder(str(alias), session_id=beta)
+    assert error.value.details == {"reason": "project_overlap"}
+    assert str(granted) in fallback

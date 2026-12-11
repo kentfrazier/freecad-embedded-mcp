@@ -66,14 +66,17 @@ def folders_overlap(directory: str, other_folders: set[str]) -> bool:
         if path_in_root(directory, other) or path_in_root(other, directory):
             return True
         try:
-            other_ancestry = directory_ancestors(other)
-        except (FileNotFoundError, NotADirectoryError):
-            # A missing grant can be recreated below its nearest existing
-            # ancestor. Do not approve an alias for that ancestor or its parent.
-            existing = _nearest_existing_directory(other)
-            if ancestry[0] in directory_ancestors(os.fspath(existing)):
-                return True
-        else:
-            if ancestry[0] in other_ancestry or other_ancestry[0] in ancestry:
-                return True
+            try:
+                other_ancestry = directory_ancestors(other)
+            except (FileNotFoundError, NotADirectoryError):
+                # Reserve the surviving ancestor of a missing grant, including aliases.
+                existing = _nearest_existing_directory(other)
+                if ancestry[0] in directory_ancestors(os.fspath(existing)):
+                    return True
+            else:
+                if ancestry[0] in other_ancestry or other_ancestry[0] in ancestry:
+                    return True
+        except OSError as exc:
+            # Report which grant requires local attention, even if stat failed on a parent.
+            raise OSError(exc.errno, exc.strerror or str(exc), other) from exc
     return False

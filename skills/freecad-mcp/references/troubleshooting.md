@@ -34,6 +34,9 @@ Read `details.reason` first. When `details.nextTool` exists, call that tool next
    `session_expressions_disabled`, use literal values. For `cross_document_links`,
    use a self-contained model. For `multiple_hard_links`, use a separate copy.
    `file_owned_by_another_session` requires an operator to close the file before handing it over.
+   For `project_overlap`, ask the operator to choose a disjoint folder.
+   For `invalid_document_archive`, check that the model opens cleanly in FreeCAD.
+   For `folder_identity_unavailable` or `file_identity_unavailable`, ask the operator to check filesystem availability and permissions. The local Report view identifies unavailable grants.
 
 Endpoint, modes, token, and path contract: [protocol-security.md](protocol-security.md#connection), [protocol-security.md](protocol-security.md#settings-and-path-access).
 
