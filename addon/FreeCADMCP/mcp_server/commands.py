@@ -1006,7 +1006,12 @@ class ManageAgentSessionsCommand:
                     _tr("Manage folders for {session}"),
                     lambda identity: _manage_project_folders(server, identity),
                 ),
-                ("edit-delete", _tr("Revoke"), _tr("Immediately revoke the token for {session} and cancel its work"), end),
+                (
+                    "edit-delete",
+                    _tr("Revoke"),
+                    _tr("Immediately revoke the token for {session} and cancel its work"),
+                    end,
+                ),
             ):
                 button = QtWidgets.QToolButton(panel)
                 button.setAutoRaise(True)
@@ -1071,7 +1076,7 @@ class ManageAgentSessionsCommand:
                     row.setCheckState(
                         keep_column, QtCore.Qt.Unchecked if persistent else QtCore.Qt.Checked
                     )
-                _warn(str(exc))
+                _warn(str(exc), parent=dialog)
                 return
             listed_sessions = [
                 (identity, label, persistent if identity == session_id else checked)
