@@ -959,15 +959,16 @@ class ManageAgentSessionsCommand:
         empty_message = QtWidgets.QLabel(_tr("No agent sessions yet."), dialog)
         sessions = QtWidgets.QTreeWidget(dialog)
         sessions.setAccessibleName(_tr("Agent sessions"))
-        sessions.setHeaderLabels([_tr("Agent session"), _tr("Keep after restart"), _tr("Actions")])
+        actions_column, keep_column = 1, 2
+        sessions.setHeaderLabels([_tr("Agent session"), _tr("Actions"), _tr("Keep after restart")])
         sessions.setRootIsDecorated(False)
         sessions.setUniformRowHeights(True)
         header = sessions.header()
         header.setSectionsMovable(False)
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
-        header.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(actions_column, QtWidgets.QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(keep_column, QtWidgets.QHeaderView.ResizeToContents)
         add = QtWidgets.QPushButton(_tr("New Session…"), dialog)
         listed_sessions = None
 
@@ -1040,11 +1041,13 @@ class ManageAgentSessionsCommand:
                 for session_id, label, persistent in current:
                     row = QtWidgets.QTreeWidgetItem(sessions, [f"{label} ({session_id[:8]})"])
                     row.setData(0, QtCore.Qt.UserRole, session_id)
-                    row.setCheckState(1, QtCore.Qt.Checked if persistent else QtCore.Qt.Unchecked)
+                    row.setCheckState(
+                        keep_column, QtCore.Qt.Checked if persistent else QtCore.Qt.Unchecked
+                    )
                     row.setToolTip(0, label)
                     panel = row_actions(session_id, label)
-                    row.setSizeHint(2, panel.sizeHint())
-                    sessions.setItemWidget(row, 2, panel)
+                    row.setSizeHint(actions_column, panel.sizeHint())
+                    sessions.setItemWidget(row, actions_column, panel)
                     if session_id == selection:
                         sessions.setCurrentItem(row)
             if layout_changed:
@@ -1052,15 +1055,17 @@ class ManageAgentSessionsCommand:
 
         def persistence_changed(row, column):
             nonlocal listed_sessions
-            if column != 1:
+            if column != keep_column:
                 return
             session_id = row.data(0, QtCore.Qt.UserRole)
-            persistent = row.checkState(1) == QtCore.Qt.Checked
+            persistent = row.checkState(keep_column) == QtCore.Qt.Checked
             try:
                 server.set_agent_session_persistent(session_id, persistent)
             except ToolError as exc:
                 with QtCore.QSignalBlocker(sessions):
-                    row.setCheckState(1, QtCore.Qt.Unchecked if persistent else QtCore.Qt.Checked)
+                    row.setCheckState(
+                        keep_column, QtCore.Qt.Unchecked if persistent else QtCore.Qt.Checked
+                    )
                 _warn(str(exc))
                 return
             listed_sessions = [
