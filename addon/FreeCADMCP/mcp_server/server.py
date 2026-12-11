@@ -513,6 +513,7 @@ class _CapabilityProbe:
     snapshot: dict
     visibility: _ProjectVisibility
     epoch: int
+    source_path: str | None
 
 
 class _ProjectContext:
@@ -833,6 +834,7 @@ class Server:
         self.active_solves: dict[str, dict] = {}
 
         self._static_capabilities: dict | None = None
+        self._capabilities_source_path: str | None = None
         self._capabilities_visibility = self._project_visibility(
             self._project, self._capture_allowed_roots()
         )
@@ -1207,11 +1209,16 @@ class Server:
         if root is not None:
             self._live_doc_entry(doc).project_root = root
 
-    def _project_document_path(self, doc: Any) -> str | None:
+    def _project_document_location(self, doc: Any) -> str | None:
+        """Read the native file name or the folder assigned to an untitled document."""
         path = str(doc.FileName or "")
         if path:
-            return os.path.realpath(path) if os.path.isabs(path) else None
+            return path if os.path.isabs(path) else None
         return self._live_doc_entry(doc).project_root
+
+    def _project_document_path(self, doc: Any) -> str | None:
+        location = self._project_document_location(doc)
+        return os.path.realpath(location) if location is not None else None
 
     def document_in_scope(self, doc: Any, *, project: _ProjectScope | None = None) -> bool:
         """Check saved paths or the native identity of a project-created untitled document."""
@@ -1377,12 +1384,13 @@ class Server:
             name = str(doc.Name)
         except Exception:
             name = None
+        location = None
         path = None
         if saved:
             try:
-                resolved = self._project_document_path(doc)
-                if resolved is not None:
-                    path = self._allowed_path(resolved, recovery=False)
+                location = self._project_document_location(doc)
+                if location is not None:
+                    path = self._allowed_path(location, recovery=False)
             except (ToolError, AttributeError, ReferenceError, RuntimeError, OSError):
                 pass
         with self._capabilities_lock:
@@ -1394,6 +1402,9 @@ class Server:
             folders = self._capabilities_visibility.folders
             if path is None or not any(path_in_root(path, grant.root) for grant in folders):
                 self._static_capabilities = self._without_document_types(snapshot)
+                self._capabilities_source_path = None
+            else:
+                self._capabilities_source_path = location
 
     @staticmethod
     def _without_document_types(snapshot: dict) -> dict:
@@ -1626,6 +1637,25 @@ class Server:
             if self.document_in_scope(doc, project=project)
         }
 
+    @staticmethod
+    def _capability_source_in_scope(
+        snapshot: dict, source_path: str | None, visibility: _ProjectVisibility
+    ) -> bool:
+        """Check the source file's current location without reading FreeCAD objects."""
+        if not visibility.folders or snapshot.get("supportedTypesDocument") is None:
+            return True
+        if source_path is None:
+            return False
+        # Keep the original native path so a redirect along it can invalidate
+        # discovery just as it would change the live document inventory.
+        try:
+            path = os.path.realpath(source_path)
+        except OSError:
+            return False
+        return any(path_in_root(path, root) for root in visibility.roots.resolved) and any(
+            path_in_root(path, grant.root) for grant in visibility.folders
+        )
+
     def _probe_capabilities(self, project: _ProjectScope, document: str | None) -> _CapabilityProbe:
         """Probe the admitted scope on the GUI thread and record its visibility policy."""
         roots = self._capture_allowed_roots()
@@ -1637,18 +1667,30 @@ class Server:
         else:
             docs = self._visible_documents(project)
             doc = docs[min(docs)] if docs else None
+        source_path = (
+            self._project_document_location(doc) if doc is not None and visibility.folders else None
+        )
         snapshot = (
             _capture_static_capabilities(fallback_document=False)
             if doc is None and project.folders
             else _capture_static_capabilities(doc)
         )
-        return _CapabilityProbe(snapshot, visibility, epoch)
+        return _CapabilityProbe(snapshot, visibility, epoch, source_path)
 
     def _publish_capability_probe(self, probe: _CapabilityProbe, project: _ProjectScope) -> dict:
         """Publish a successful probe only if its source is still in scope."""
         roots = self._capture_allowed_roots()
+        source_visible = self._capability_source_in_scope(
+            probe.snapshot, probe.source_path, probe.visibility
+        )
         with self._state_lock, self._capabilities_lock:
             self._require_unchanged_visibility(project, probe.visibility, roots)
+            if not source_visible:
+                raise ToolError(
+                    CONSENT_DENIED,
+                    "The probe document is no longer visible. Retry the refresh.",
+                    {"reason": "project_changed"},
+                )
             if probe.epoch != self._capabilities_epoch:
                 raise ToolError(
                     VALIDATION_FAILED, "Open documents changed during the probe. Retry the refresh."
@@ -1656,23 +1698,33 @@ class Server:
             if probe.visibility == self._project_visibility(self._project, roots):
                 self._static_capabilities = probe.snapshot
                 self._capabilities_visibility = probe.visibility
+                self._capabilities_source_path = probe.source_path
         return copy.deepcopy(probe.snapshot)
 
     def _capability_snapshot(self, project: _ProjectScope | None = None) -> dict:
         """Reuse document-derived data only within the visibility policy that produced it."""
+        with self._capabilities_lock:
+            snapshot = self._static_capabilities
+            visibility = self._capabilities_visibility
+            source_path = self._capabilities_source_path
+            epoch = self._capabilities_epoch
+        if not snapshot:
+            return {}
         roots = self._capture_allowed_roots()
+        source_visible = self._capability_source_in_scope(snapshot, source_path, visibility)
         with self._state_lock, self._capabilities_lock:
             project = project or self._project
-            snapshot = self._static_capabilities
-            if snapshot and (
-                not self._request_project_is_valid(project)
+            if (
+                # A save, close, or another refresh can supersede what we checked.
+                epoch != self._capabilities_epoch
+                or snapshot is not self._static_capabilities
+                or not source_visible
+                or not self._request_project_is_valid(project)
                 or roots.configured != self._configured_roots()
-                or self._project_visibility(project, roots) != self._capabilities_visibility
+                or self._project_visibility(project, roots) != visibility
             ):
-                # Cache reads are GUI-independent, so a different policy cannot
-                # reuse the document name or types without a fresh GUI probe.
                 snapshot = self._without_document_types(snapshot)
-        return copy.deepcopy(snapshot) if snapshot else {}
+        return copy.deepcopy(snapshot)
 
     def _dispatch_tools_list(self, validated: dict) -> dict:
         """Return the enabled tool definitions, privately cached (ttl 0)."""
@@ -3130,6 +3182,7 @@ class Server:
         with self._state_lock, self._capabilities_lock:
             self._static_capabilities = snapshot
             self._capabilities_visibility = self._project_visibility(self._project, roots)
+            self._capabilities_source_path = None
 
     # ------------------------------------------------------------------
     # Startup / shutdown
@@ -3333,6 +3386,7 @@ class Server:
                             self._static_capabilities = self._without_document_types(
                                 self._static_capabilities
                             )
+                            self._capabilities_source_path = None
                 changed_tools = previous != self._enabled_tool_names()
         if changed_tools:
             self._registry.publish_tools_list_changed()

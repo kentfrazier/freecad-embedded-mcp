@@ -1568,6 +1568,78 @@ def test_approval_rejects_a_live_root_change_after_path_validation(project_serve
     assert server.status()["projectFolders"] == [str(project)]
 
 
+def test_scoped_discovery_rechecks_the_probe_document_when_its_path_redirects(
+    project_server,
+    monkeypatch,
+):
+    server, project = project_server
+    inside, alias = project / "part.FCStd", project / "current.FCStd"
+    outside = project.parent / "other.FCStd"
+    for path in (inside, outside):
+        path.touch()
+    alias.symlink_to(inside)
+    doc = FakeDoc("ProjectSource")
+    doc.FileName = str(inside)
+    doc.supportedTypes = lambda: ["Part::Feature"]
+    FC_STATE["documents"] = {doc.Name: doc}
+    admitted = server._project
+    server._publish_capability_probe(server._probe_capabilities(admitted, None), admitted)
+
+    # An in-scope Save As retains the probe and updates its native source path.
+    doc.FileName = str(alias)
+    server_module._DocumentObserver(server).slotFinishSaveDocument(doc, doc.FileName)
+    assert server._capability_snapshot()["supportedTypesDocument"] == doc.Name
+    probe = server._probe_capabilities(admitted, None)
+    alias.unlink()
+    alias.symlink_to(outside)
+    assert server._read_documents()["documents"] == []
+
+    realpath = os.path.realpath
+
+    def resolve_without_locks(path, *args, **kwargs):
+        if str(path) == str(alias):
+            assert not server._state_lock.locked()
+            assert not server._capabilities_lock.locked()
+        return realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", resolve_without_locks)
+    result = dispatch(server, "server/discover")["result"]
+    assert result["supportedTypesDocument"] is None
+    assert doc.Name not in str(result["freecadSnapshot"])
+    for detail in ("compact", "full"):
+        response = dispatch(
+            server,
+            "tools/call",
+            {
+                "name": "discover_capabilities",
+                "arguments": {"detail": detail},
+            },
+        )
+        capabilities = response["result"]["structuredContent"]["capabilities"]
+        assert doc.Name not in str(capabilities)
+
+    with pytest.raises(protocol.ToolError, match="probe document is no longer visible") as error:
+        server._publish_capability_probe(probe, admitted)
+    assert error.value.details == {"reason": "project_changed"}
+
+
+def test_scope_probe_resolves_untitled_document_assigned_folder(project_server):
+    server, project = project_server
+    doc = FakeDoc("UntitledProbe")
+    doc.supportedTypes = lambda: ["Part::Feature"]
+    server.track_new_document(doc)
+    FC_STATE["documents"] = {doc.Name: doc}
+    admitted = server._project
+    server._publish_capability_probe(server._probe_capabilities(admitted, None), admitted)
+    assert server._capability_snapshot()["supportedTypesDocument"] == doc.Name
+
+    moved = project.parent / "moved"
+    project.rename(moved)
+    project.symlink_to(moved, target_is_directory=True)
+    assert server._read_documents()["documents"] == []
+    assert server._capability_snapshot()["supportedTypesDocument"] is None
+
+
 def test_discovery_cache_survives_working_folder_change_but_not_save_as(project_server):
     server, project = project_server
     another = project.parent / "another"
