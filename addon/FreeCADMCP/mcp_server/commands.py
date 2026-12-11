@@ -956,7 +956,7 @@ class ManageAgentSessionsCommand:
         if dialog is None:
             return
         dialog.setWindowTitle(_tr("Manage Agent Sessions"))
-        dialog.setMinimumWidth(520)
+        empty_message = QtWidgets.QLabel(_tr("No agent sessions yet."), dialog)
         sessions = QtWidgets.QTreeWidget(dialog)
         sessions.setAccessibleName(_tr("Agent sessions"))
         sessions.setHeaderLabels([_tr("Agent session"), _tr("Keep after restart")])
@@ -972,6 +972,21 @@ class ManageAgentSessionsCommand:
         revoke = QtWidgets.QPushButton(_tr("Revoke Session"), dialog)
         revoke.setToolTip(_tr("Immediately disable this token and cancel this session's work"))
         listed_sessions = None
+
+        def show_sessions(has_sessions: bool) -> None:
+            empty_message.setVisible(not has_sessions)
+            for widget in (note, sessions, copy_token, folders, revoke):
+                widget.setVisible(has_sessions)
+            if has_sessions:
+                footer.removeWidget(add)
+                actions.insertWidget(0, add)
+            else:
+                actions.removeWidget(add)
+                footer.insertWidget(0, add)
+                add.setFocus()
+            dialog.setMinimumWidth(520 if has_sessions else 340)
+            layout.activate()
+            dialog.adjustSize()
 
         def selected():
             item = sessions.currentItem()
@@ -991,6 +1006,7 @@ class ManageAgentSessionsCommand:
             if current == listed_sessions:
                 return
             selection = selection or selected()
+            layout_changed = listed_sessions is None or bool(current) != bool(listed_sessions)
             listed_sessions = current
             with QtCore.QSignalBlocker(sessions):
                 sessions.clear()
@@ -1000,6 +1016,8 @@ class ManageAgentSessionsCommand:
                     row.setCheckState(1, QtCore.Qt.Checked if persistent else QtCore.Qt.Unchecked)
                     if session_id == selection:
                         sessions.setCurrentItem(row)
+            if layout_changed:
+                show_sessions(bool(current))
             update_selection()
 
         def persistence_changed(row, column):
@@ -1065,13 +1083,17 @@ class ManageAgentSessionsCommand:
         )
         note.setWordWrap(True)
         actions = QtWidgets.QHBoxLayout()
-        for button in (add, copy_token, folders, revoke):
+        for button in (copy_token, folders, revoke):
             actions.addWidget(button)
+        footer = QtWidgets.QHBoxLayout()
+        footer.addStretch(1)
+        footer.addWidget(close)
         layout = QtWidgets.QVBoxLayout(dialog)
+        layout.addWidget(empty_message)
         layout.addWidget(note)
         layout.addWidget(sessions)
         layout.addLayout(actions)
-        layout.addWidget(close)
+        layout.addLayout(footer)
         _show_manager_dialog(dialog, server, refresh)
 
 
