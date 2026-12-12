@@ -5065,10 +5065,172 @@ def test_link_recheck_stays_bounded_and_keeps_the_previous_cache(
     assert payload == {}
     assert error["code"] == (
         protocol.GUI_DISPATCH_FAILED
-        if pending_result in {"deadline", "failed_flush"}
+        if pending_result == "failed_flush"
         else protocol.VALIDATION_FAILED
     )
+    if pending_result in {"deadline", "no_budget"}:
+        assert error["details"] == {"reason": "deadline_exceeded"}
     assert len(calls) == (1 if pending_result in {"deadline", "no_budget"} else 2)
     assert server._require_agent_session(alpha).discovery.probe is previous
     server._flush_owned_document_updates()
     assert server._capability_snapshot(scope)["supportedTypesDocument"] == "Old"
+
+
+@pytest.mark.parametrize("activate_replacement", [False, True])
+@pytest.mark.parametrize("refresh_replacement", [False, True])
+def test_same_name_document_updates_follow_the_probed_lifetime(
+    named_session_pair,
+    activate_replacement,
+    refresh_replacement,
+):
+    server, ((alpha, folder, scope), _) = named_session_pair
+    observer = server_module._DocumentObserver(server)
+
+    def open_model(path, type_id):
+        doc = FakeDoc("Model")
+        doc.FileName = str(folder / path)
+        doc.supportedTypes = lambda: [type_id]
+        FC_STATE["documents"][doc.Name] = doc
+        observer.slotCreatedDocument(doc)
+        server.claim_opened_document(doc, scope)
+        return doc
+
+    old = open_model("old.FCStd", "Part::Box")
+    server._flush_owned_document_updates()
+    cache = server._require_agent_session(alpha).discovery
+    server._publish_capability_probe(server._probe_capabilities(scope, old.Name), scope)
+    assert cache.probe.source_entry is server._live_doc_entry(old)
+
+    FC_STATE["documents"].pop(old.Name)
+    observer.slotDeletedDocument(old)
+    replacement = open_model("replacement.FCStd", "Part::Sphere")
+    if activate_replacement:
+        observer.slotActivateDocument(replacement)
+    assert server._capability_snapshot(scope)["supportedTypesDocument"] is None
+    if refresh_replacement:
+        probe = server._probe_capabilities(scope, replacement.Name)
+        server._publish_capability_probe(probe, scope)
+
+    server._flush_owned_document_updates()
+
+    if refresh_replacement:
+        assert cache.probe is probe
+        assert server._capability_snapshot(scope)["supportedTypes"] == ["Part::Sphere"]
+    else:
+        assert cache.probe is None
+        assert server._capability_snapshot(scope).get("supportedTypesDocument") is None
+
+
+@pytest.mark.parametrize("entrypoint", ["server/discover", "discover_capabilities"])
+@pytest.mark.parametrize("deferred_link_check", [False, True])
+def test_deadline_during_source_check_refuses_cache_publication(
+    named_session_pair,
+    monkeypatch,
+    entrypoint,
+    deferred_link_check,
+):
+    server, ((alpha, folder, scope), _) = named_session_pair
+    old, fresh = FakeDoc("Old"), FakeDoc("Fresh")
+    FC_STATE["documents"] = {doc.Name: doc for doc in (old, fresh)}
+    for doc in (old, fresh):
+        doc.FileName = str(folder / f"{doc.Name}.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+        server.claim_opened_document(doc, scope)
+    server._publish_capability_probe(server._probe_capabilities(scope, old.Name), scope)
+    cache = server._require_agent_session(alpha).discovery
+    previous = cache.probe
+
+    now = [100.0]
+    monkeypatch.setattr(server, "_clock", lambda: now[0])
+    monkeypatch.setattr(server_module, "_PREFLIGHT_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(server_module, "_deadline_for", lambda *_args: 1.0)
+    checks = []
+    source_in_scope = server._capability_source_in_scope
+
+    def check_source(snapshot, source_path, *args, **kwargs):
+        visible = source_in_scope(snapshot, source_path, *args, **kwargs)
+        if source_path == fresh.FileName:
+            checks.append(source_path)
+            if not deferred_link_check or len(checks) == 2:
+                now[0] += 1.0
+        return visible
+
+    def dispatch_then_link_event(fn, **kwargs):
+        value = fn()
+        if deferred_link_check and isinstance(value, server_module._CapabilityProbe):
+            server._queue_link_visibility_check()
+        outcome = gui_dispatch.Outcome(value=value)
+        on_finished = kwargs.get("on_finished")
+        if on_finished is not None:
+            on_finished(outcome)
+        return outcome
+
+    monkeypatch.setattr(server, "_capability_source_in_scope", check_source)
+    monkeypatch.setattr(gui_dispatch, "dispatch_to_gui", dispatch_then_link_event)
+    if entrypoint == "server/discover":
+        reply = server.dispatch(
+            validated_view("server/discover", {"document": "Fresh", "refresh": True}),
+            f"agent:{alpha}",
+            "alpha",
+        )["result"]
+        error = reply["refreshError"]
+        assert reply["supportedTypesDocument"] == "Old"
+    else:
+        stream = server.dispatch(
+            validated_view(
+                "tools/call", {"name": "discover_capabilities", "arguments": {"refresh": True}}
+            ),
+            f"agent:{alpha}",
+            "alpha",
+        )
+        error = drain_stream(stream, 2)[0]["result"]["structuredContent"]["error"]
+    assert error["code"] == protocol.VALIDATION_FAILED
+    assert error["details"] == {"reason": "deadline_exceeded"}
+    assert len(checks) == (2 if deferred_link_check else 1)
+    assert cache.probe is previous
+
+
+@pytest.mark.parametrize("refusal", ["cancelled", "draining"])
+def test_discovery_tool_refuses_publication_after_gui_completion(
+    named_session_pair,
+    monkeypatch,
+    refusal,
+):
+    server, ((alpha, folder, scope), _) = named_session_pair
+    doc = FakeDoc("Model")
+    doc.FileName = str(folder / "model.FCStd")
+    doc.supportedTypes = lambda: ["Part::Box"]
+    FC_STATE["documents"] = {doc.Name: doc}
+    server.claim_opened_document(doc, scope)
+    cache = server._require_agent_session(alpha).discovery
+    server._publish_capability_probe(server._probe_capabilities(scope, doc.Name), scope)
+    previous = cache.probe
+    doc.supportedTypes = lambda: ["Part::Sphere"]
+    server._bound = True
+
+    def dispatch_then_refuse(fn, *, cancel_event, on_finished, **_kwargs):
+        outcome = gui_dispatch.Outcome(value=fn())
+        on_finished(outcome)
+        if refusal == "cancelled":
+            cancel_event.set()
+        else:
+            # Hold shutdown in the draining phase until the worker attempts publication.
+            server._state = "draining"
+        return outcome
+
+    monkeypatch.setattr(gui_dispatch, "dispatch_to_gui", dispatch_then_refuse)
+    stream = server.dispatch(
+        validated_view(
+            "tools/call", {"name": "discover_capabilities", "arguments": {"refresh": True}}
+        ),
+        f"agent:{alpha}",
+        "alpha",
+    )
+    error = drain_stream(stream, 2)[0]["result"]["structuredContent"]["error"]
+    if refusal == "cancelled":
+        assert error["code"] == protocol.CONSENT_DENIED
+        assert error["details"] == {"reason": "cancelled"}
+    else:
+        assert error["code"] == protocol.GUI_DISPATCH_FAILED
+        assert "draining" in error["message"]
+    assert cache.probe is previous

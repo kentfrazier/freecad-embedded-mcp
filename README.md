@@ -473,7 +473,7 @@ The CI workflow runs the lock check, Ruff lint, Ruff format check, add-on compil
 
 | Area | Changes |
 | --- | --- |
-| **Architecture** | One embedded server speaks MCP over Streamable HTTP (JSON-RPC + SSE) at `http://127.0.0.1:9876/mcp`. Clients connect directly using the endpoint and bearer token from **Connection Details…**. |
+| **Architecture** | One embedded server speaks MCP over Streamable HTTP (JSON-RPC + SSE) at `http://127.0.0.1:9876/mcp`. **Connection Details…** shows the endpoint and the shared-mode bearer token. In separate-session mode, copy the client’s token from **Manage Agent Sessions…**. |
 | **Protocol** | XML-RPC with ad-hoc dictionaries became the MCP JSON-RPC wire protocol, version `2026-07-28`, with request-metadata headers, capability negotiation, and session-based support for the 2025 Streamable HTTP revisions. |
 | **Tools** | Fifteen loosely typed tools became a structured surface validated against JSON input and output schemas, with structured error codes and paginated results. `run_script` is opt-in through the `allow_scripts` setting. `execute_code` became `run_script`; `get_view` became `capture_view`; `get_rpc_status` became `discover_capabilities`; `inspect_documents` was added for live document inventory; `create_objects` adds atomic 1–32 object creation. |
 | **Security** | Both modes require bearer authentication. Local mode binds loopback and checks Host/Origin. Network mode binds all interfaces and has an optional CIDR allow-list. Shared mode uses the profile credential, and separate-session mode uses individual session credentials. File paths follow `allowed_roots` and active grants. Recovery writes to the configured directory in shared mode and the session working folder in separate-session mode. |

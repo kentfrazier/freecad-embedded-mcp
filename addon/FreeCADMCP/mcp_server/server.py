@@ -581,6 +581,14 @@ class _ProbeLinkVisibilityPending(ToolError):
         )
 
 
+def _capability_deadline_error() -> ToolError:
+    return ToolError(
+        VALIDATION_FAILED,
+        "Capability refresh could not finish within its deadline. Retry the refresh.",
+        {"reason": "deadline_exceeded"},
+    )
+
+
 @dataclass
 class _AgentDiscovery:
     """Session-local probe and generation, guarded by the capabilities lock."""
@@ -859,7 +867,7 @@ class _OpContext(_ProjectContext):
         return self.operation.checkpoint
 
 
-@dataclass
+@dataclass(eq=False)
 class _DocEntry:
     """Lifetime identity of one in-session document instance.
 
@@ -875,6 +883,7 @@ class _DocEntry:
     project_root: str | None = None
     session_id: str | None = None
     visible_to_session: bool = False
+    retired: bool = False
 
 
 class Server:
@@ -940,7 +949,7 @@ class Server:
         )
         self._capabilities_epoch = 0
         self._capabilities_lock = threading.Lock()
-        self._owned_document_updates: dict[tuple[str, str], tuple[_DocEntry, bool]] = {}
+        self._owned_document_updates: dict[_DocEntry, tuple[str, bool]] = {}
         self._owned_document_update_scheduled = False
         self._link_visibility_epoch = 0
         self._checked_link_visibility_epoch = 0
@@ -1125,7 +1134,7 @@ class Server:
                 # First sighting (e.g. open before observer registration).
                 entry = _DocEntry(uid=uuid.uuid4().hex, instance=doc, generation=0)
                 self._doc_entries[name] = entry
-            elif entry.instance is not doc:
+            elif entry.instance is not doc or entry.retired:
                 raise ToolError(
                     VALIDATION_FAILED,
                     f"document '{name}' is no longer the current instance",
@@ -1686,45 +1695,57 @@ class Server:
                 )
             if name is None:
                 return
-        with self._doc_lock:
+        replaced = None
+        # Cache readers must see retirement even before the deferred GUI pass.
+        with self._capabilities_lock, self._doc_lock:
             entry = self._doc_entries.get(name)
             if entry is None:
                 entry = _DocEntry(uid=uuid.uuid4().hex, instance=doc, generation=0)
                 self._doc_entries[name] = entry
             elif entry.instance is not doc:
+                if deleted:
+                    return
                 # Same-name reopen: new lifetime identity, monotonic count.
+                if not entry.retired:
+                    replaced = entry
+                    replaced.retired = True
                 entry = _DocEntry(
                     uid=uuid.uuid4().hex,
                     instance=doc,
                     generation=entry.generation + 1,
                 )
                 self._doc_entries[name] = entry
+            elif entry.retired:
+                return
+            if deleted:
+                entry.retired = True
             if bump:
                 entry.generation += 1
-        if publish:
-            try:
+        try:
+            if replaced is not None and replaced.session_id is not None:
+                self._queue_owned_document_update(name, replaced, invalidate=True)
+            if publish:
                 session_id = entry.session_id
                 if session_id is None and not self.require_agent_sessions:
                     self._publish_documents_updated(None)
                 elif session_id is not None:
-                    self._queue_owned_document_update(session_id, name, entry, invalidate=bump)
-            except Exception:
-                pass  # observer callbacks must never raise into FreeCAD
+                    self._queue_owned_document_update(name, entry, invalidate=bump)
+        except Exception:
+            pass  # observer callbacks must never raise into FreeCAD
 
     def _queue_owned_document_update(
-        self, session_id: str, name: str, entry: _DocEntry, *, invalidate: bool
+        self, name: str, entry: _DocEntry, *, invalidate: bool
     ) -> None:
         """Queue a document update, keeping activation separate from model changes."""
         with self._state_lock, self._capabilities_lock:
-            session = self._agent_sessions.get(session_id)
+            session = self._agent_sessions.get(entry.session_id)
             if session is None:
                 return
             if invalidate:
                 session.discovery.epoch += 1
-            key = (session_id, name)
-            previous = self._owned_document_updates.get(key)
-            self._owned_document_updates[key] = (
-                entry,
+            previous = self._owned_document_updates.get(entry)
+            self._owned_document_updates[entry] = (
+                name,
                 invalidate or bool(previous and previous[1]),
             )
         self._schedule_owned_document_updates()
@@ -1782,15 +1803,16 @@ class Server:
         notify = set()
         try:
             documents = self._open_documents_for_observer()
-            entries = {key: update[0] for key, update in updates.items()}
+            entries = {entry: name for entry, (name, _) in updates.items()}
             if check_targets:
                 with self._doc_lock:
                     for name, entry in self._doc_entries.items():
                         if entry.session_id is not None and (
                             name in documents or entry.visible_to_session
                         ):
-                            entries.setdefault((entry.session_id, name), entry)
-            for (session_id, name), entry in entries.items():
+                            entries.setdefault(entry, name)
+            for entry, name in entries.items():
+                session_id = entry.session_id
                 with self._state_lock:
                     session = self._agent_sessions.get(session_id)
                     project = session.project if session is not None else None
@@ -1803,13 +1825,13 @@ class Server:
                         continue
                     visible = source_path is not None
                     visibility_changed = visible != entry.visible_to_session
-                    if visibility_changed and not visible:
+                    if visibility_changed and not visible and not entry.retired:
                         session.discovery.epoch += 1
-                    if visibility_changed or (visible and (session_id, name) in updates):
+                    if visibility_changed or (visible and entry in updates):
                         notify.add(session_id)
                     entry.visible_to_session = visible
                     probe = session.discovery.probe
-                    if probe and probe.snapshot.get("supportedTypesDocument") == name:
+                    if probe and probe.source_entry is entry:
                         if not visible:
                             session.discovery.probe = None
                         elif probe.source_path != source_path:
@@ -2083,22 +2105,21 @@ class Server:
     ) -> dict:
         """Commit after at most one extra GUI pass to settle link visibility."""
         try:
-            return self._publish_capability_probe(probe, project, cancel_event=cancel_event)
+            return self._publish_capability_probe(
+                probe, project, deadline_mono=deadline, cancel_event=cancel_event
+            )
         except _ProbeLinkVisibilityPending:
             remaining = deadline - self._clock()
-            if remaining <= 0:
-                raise ToolError(
-                    GUI_DISPATCH_FAILED,
-                    "Capability refresh timed out while checking linked documents.",
-                ) from None
             # A nearly expired read must not mark the whole GUI stuck while
             # running an ordinary, already scheduled visibility pass.
             if remaining < _MIN_LINK_VISIBILITY_WAIT_S:
-                raise
+                raise _capability_deadline_error() from None
             self._wait_for_capability_work(
                 self._flush_owned_document_updates, remaining, cancel_event
             )
-            return self._publish_capability_probe(probe, project, cancel_event=cancel_event)
+            return self._publish_capability_probe(
+                probe, project, deadline_mono=deadline, cancel_event=cancel_event
+            )
 
     def _configured_roots(self) -> tuple[str, ...]:
         return tuple(self.settings.get("allowed_roots") or ())
@@ -2223,6 +2244,7 @@ class Server:
         probe: _CapabilityProbe,
         project: _ProjectScope,
         *,
+        deadline_mono: float | None = None,
         cancel_event: threading.Event | None = None,
     ) -> dict:
         """Publish a successful probe only if its source is still in scope."""
@@ -2241,19 +2263,22 @@ class Server:
                     "Capability refresh cancelled.",
                     {"reason": "cancelled"},
                 )
+            if deadline_mono is not None and self._clock() >= deadline_mono:
+                raise _capability_deadline_error()
             self._check_probe_visibility(probe, project, roots, source_visible)
-            if probe.epoch != self._capability_epoch(project):
+            source_entry = probe.source_entry
+            if probe.epoch != self._capability_epoch(project) or (
+                source_entry is not None and source_entry.retired
+            ):
                 raise ToolError(
                     VALIDATION_FAILED, "Open documents changed during the probe. Retry the refresh."
                 )
-            if probe.source_entry is not None and probe.link_epoch != self._link_visibility_epoch:
+            if source_entry is not None and probe.link_epoch != self._link_visibility_epoch:
                 if self._checked_link_visibility_epoch != self._link_visibility_epoch:
                     raise _ProbeLinkVisibilityPending()
                 # The observer may already have marked this source hidden before
                 # the probe observed it. Matching epochs alone are insufficient.
-                self._check_probe_visibility(
-                    probe, project, roots, probe.source_entry.visible_to_session
-                )
+                self._check_probe_visibility(probe, project, roots, source_entry.visible_to_session)
             current = self._current_project(project.session_id)
             if probe.visibility == self._project_visibility(current, roots):
                 if project.session_id is None:
@@ -2309,14 +2334,14 @@ class Server:
             snapshot, probe.source_path, probe.visibility, isolated=True
         )
         with self._state_lock, self._capabilities_lock:
-            update = self._owned_document_updates.get(
-                (session_id, snapshot.get("supportedTypesDocument"))
-            )
+            source_entry = probe.source_entry
+            update = self._owned_document_updates.get(source_entry)
             if (
                 cache.probe is not probe
                 or cache.epoch != epoch
                 or link_epoch != self._link_visibility_epoch
                 or link_epoch != self._checked_link_visibility_epoch
+                or (source_entry is not None and source_entry.retired)
                 or (update is not None and update[1])
                 or not source_visible
                 or not self._request_project_is_valid(project)
