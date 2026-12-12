@@ -124,8 +124,8 @@ The menu also provides:
 - **Manage Project Folders…** — approve, revoke or switch working folders in shared mode.
 - **Manage Agent Sessions…** — create or revoke individual credentials and manage their folder access in separate-session mode.
 - **End Project Access** — revoke all folder grants immediately.
-- **Connection Details…** — endpoint, access mode, bind address, allowed IPs, and the masked bearer token. The endpoint and token each have a copy button.
-- **MCP Settings…** — port, auto-start, network access, allowed IPs, allowed roots, verified recovery copies, Python access, the project folder warning, and separate agent sessions. Scripting, allowed roots, recovery settings, and the warning preference apply immediately. Port, network access, allowed IPs, and the session setting take effect on the next server start.
+- **Connection Details…** — endpoint, access mode, bind address, and allowed IPs. Shared mode shows the profile token here. Separate sessions use credentials from **Manage Agent Sessions…**.
+- **MCP Settings…** — port, auto-start, network access, allowed IPs, allowed roots, verified recovery copies, Python access, the project folder warning, and separate agent sessions. Scripting, allowed roots, recovery settings, and the warning preference apply when saved. Recovery changes that depend on switching to separate sessions take effect with that restart. Port, network access, allowed IPs, and the session setting take effect on the next server start.
 
 A status-bar indicator shows the confirmed state, such as **MCP: Running (Local only)**, **MCP: Running (Network enabled)**, **MCP: Running — GUI blocked**, **MCP: Starting**, **MCP: Stopping (N operations)**, or **MCP: Stopped**, and opens **Connection Details…** when clicked.
 
@@ -149,7 +149,7 @@ Use **Revoke** to remove the selected grant or **Revoke All** to return to indiv
 2. Open **FreeCAD MCP → Manage Agent Sessions…**. Choose **New Session…**, give the agent a recognizable name, and use **Copy Token**. Configure that client's existing MCP endpoint with the copied bearer token. Create a different session and credential for each agent.
 3. Select the session and choose **Manage Folders…** to approve or revoke its folders. The agent can also call `request_project_folder`. FreeCAD identifies the requesting session in the local approval dialog. Both managers can stay open while agents work and reflect folder grants as you approve them.
 
-Each session starts with an empty document inventory and needs a folder grant before it can work on files or create documents. Approved folder trees for different sessions must be disjoint. A session can have several folders and can access the open documents it creates or opens in those folders. A file you opened at the desktop becomes visible to a session when the session opens it through MCP under one of its grants.
+Each session starts with an empty document inventory and needs a folder grant before it can work on files or create documents. Approved folder trees for different sessions must be disjoint. Use one filesystem view per project, since bind mounts can present separate views of the same tree. If an existing grant cannot be verified, the FreeCAD Report view identifies it. Restore access or revoke that grant before approving additional folders. A session can have several folders and can access the open documents it creates or opens in those folders. A file you opened at the desktop becomes visible to a session when the session opens it through MCP under one of its grants.
 
 `discover_capabilities`, `inspect_documents`, and the documents resource include `sessionId` and `sessionLabel`. The ID remains stable across turns and transport reconnects while the session is active. The bearer token selects the session on every request. The profile-wide bearer token is disabled in this mode.
 
@@ -220,9 +220,9 @@ The transport accepts up to 64 HTTP connections and 32 active SSE streams. It li
 
 ## Connecting an MCP client
 
-Start the MCP server in FreeCAD and open **Connection Details…** from the workbench menu or status indicator. Copy the endpoint and bearer token. The examples use the default Local only endpoint, `http://127.0.0.1:9876/mcp`. With **Network access**, use the displayed network endpoint or the loopback URL from the same machine, together with the displayed network token.
+Start the MCP server and copy the endpoint from **Connection Details…**. In shared mode, copy the profile bearer token there too. In separate-session mode, copy the individual credential from **Manage Agent Sessions…**. The examples use the default Local only endpoint, `http://127.0.0.1:9876/mcp`. With **Network access**, use the displayed network endpoint or the loopback URL from the same machine.
 
-Send `Authorization: Bearer <token>` on every request, including session initialization. If an existing local client receives HTTP 401 after upgrading, add the bearer token from **Connection Details…** to its configuration.
+Send `Authorization: Bearer <token>` on every request, including session initialization. For HTTP 401 after upgrading, check that the client uses the credential for the active mode.
 
 ### Claude Code
 

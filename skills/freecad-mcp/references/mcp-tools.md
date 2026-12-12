@@ -60,6 +60,11 @@ setting is enabled. Document tools return the actual sanitized
 | `run_fem` | Modern CalculiX solve; returns a VTK result summary | `document`, `analysis`; optional `timeout_s` (default 600) |
 | `run_script` | Arbitrary Python on the GUI thread in a persistent session namespace | `code`; optional `session_id` (default `"default"`), `timeout_s` (default 90) |
 
+If a native open or reload fails after introducing documents, inspect
+`removedFailedOpenDocuments` and `remainingFailedOpenDocuments` in the error
+details. For a reload that already closed the original, `closedDocument`
+names it. Refresh inventory before retrying.
+
 `run_script` is opt-in: it is registered but hidden unless
 `allow_scripts: true` is saved in `freecad_mcp_settings.json` (or the
 settings dialog checkbox is enabled). Saving the setting applies it to a

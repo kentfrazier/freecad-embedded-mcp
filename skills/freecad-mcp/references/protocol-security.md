@@ -52,7 +52,7 @@ Invalid settings fail closed. The settings loader generates and stores a loopbac
 
 Use absolute paths under `allowed_roots` for document, import, export, and FEM file operations. With project grants, use paths relative to the working folder in `projectRoot` or absolute paths inside any of the `projectFolders` trees. Keep any recovery directory inside an approved tree. Approved Python runs with the FreeCAD user's permissions.
 
-Scripting, allowed roots, and the project trust warning settings take effect when saved. Recovery changes that need a new session mode take effect after the restart for that mode. Port, network access, allowed IPs, and separate session mode also take effect after a server restart.
+Scripting, allowed roots, recovery, and the project trust warning settings take effect when saved. Recovery changes that need a new session mode take effect after the restart for that mode. Port, network access, allowed IPs, and separate session mode also take effect after a server restart.
 
 ## Consent
 

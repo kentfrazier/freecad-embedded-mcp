@@ -390,6 +390,21 @@ def _check_freecad_version() -> None:
     raise RuntimeError(f"{requirement}; found {found}")
 
 
+# Ordinary value edits do not change dependency edges. Unknown property
+# kinds, expressions, and structural events still trigger a visibility check.
+_LINK_NEUTRAL_PROPERTY_TYPES = frozenset(
+    {
+        "App::PropertyAngle",
+        "App::PropertyBool",
+        "App::PropertyFloat",
+        "App::PropertyInteger",
+        "App::PropertyLength",
+        "App::PropertyPlacement",
+        "App::PropertyVector",
+    }
+)
+
+
 class _DocumentObserver:
     """Plain Python FreeCAD document observer (no invented superclass).
 
@@ -434,11 +449,10 @@ class _DocumentObserver:
 
     def slotRecomputedDocument(self, doc) -> None:
         """Bump the generation after a document recompute without publishing."""
-        self._server._queue_link_visibility_check()
         self._server._on_document_event(doc, bump=True, publish=False)
 
-    def _on_object_event(self, obj, *, publish: bool) -> None:
-        if publish:
+    def _on_object_event(self, obj, *, publish: bool, check_links: bool = True) -> None:
+        if publish and check_links:
             self._server._queue_link_visibility_check()
         try:
             doc = obj.Document
@@ -458,8 +472,20 @@ class _DocumentObserver:
         """Bump the generation before an object change without publishing."""
         self._on_object_event(obj, publish=False)
 
-    def slotChangedObject(self, obj, _property_name) -> None:
-        """Bump the document's generation and publish a resource update."""
+    def slotChangedObject(self, obj, property_name) -> None:
+        """Record the change and reconcile links for properties that may carry them."""
+        check_links = True
+        if self._server.require_agent_sessions and property_name != "ExpressionEngine":
+            try:
+                check_links = (
+                    obj.getTypeIdOfProperty(property_name) not in _LINK_NEUTRAL_PROPERTY_TYPES
+                )
+            except Exception:
+                pass  # An unavailable property type cannot rule out a link change.
+        self._on_object_event(obj, publish=True, check_links=check_links)
+
+    def slotRemoveDynamicProperty(self, obj, _property_name) -> None:
+        """Reconcile the source and target after a dynamic property disappears."""
         self._on_object_event(obj, publish=True)
 
     def slotRecomputedObject(self, obj) -> None:
@@ -1359,8 +1385,7 @@ class Server:
                     pass  # A console failure must not send the filesystem error to the client.
                 raise ToolError(
                     PATH_NOT_ALLOWED,
-                    "Could not verify folder grants. Ask the FreeCAD operator to check "
-                    "the Report view.",
+                    "Could not verify a folder grant. The FreeCAD Report view identifies it.",
                     {"reason": "folder_identity_unavailable"},
                 ) from None
             if overlap:
@@ -1754,9 +1779,10 @@ class Server:
                     if current is not session or current.project is not project:
                         continue
                     visible = source_path is not None
-                    if visible != entry.visible_to_session or (
-                        visible and (session_id, name) in updates
-                    ):
+                    visibility_changed = visible != entry.visible_to_session
+                    if visibility_changed:
+                        session.discovery.epoch += 1
+                    if visibility_changed or (visible and (session_id, name) in updates):
                         notify.add(session_id)
                     entry.visible_to_session = visible
                     probe = session.discovery.probe
@@ -1976,20 +2002,21 @@ class Server:
     def _refresh_capabilities(
         self, document: str | None, *, project: _ProjectScope | None = None
     ) -> tuple[dict, dict | None]:
-        """Refresh the static capability snapshot on the GUI thread.
+        """Refresh shared or session-owned types on the GUI thread.
 
-        The GUI callable only returns a candidate (or a structured
-        ToolError payload); the waiting caller publishes it under the
-        capabilities lock ONLY after a successful Outcome, so a late
-        result from a timed-out dispatch can never reach the cache. A
-        failed refresh leaves the cache untouched.
+        The shared refresh publishes only after a successful dispatcher outcome.
+        A named refresh publishes in its own GUI turn so a later job in another
+        session cannot invalidate it. Its cache write uses the same deadline.
         """
-
         project = project or self._project
+        deadline = time.monotonic() + _PREFLIGHT_TIMEOUT_S
 
         def candidate() -> _CapabilityProbe | ToolError:
             try:
-                return self._probe_capabilities(project, document)
+                probe = self._probe_capabilities(project, document)
+                if project.session_id is not None:
+                    self._publish_capability_probe(probe, project, deadline_mono=deadline)
+                return probe
             except ToolError as exc:
                 return exc
 
@@ -2026,6 +2053,8 @@ class Server:
             try:
                 if isinstance(probe, ToolError):
                     raise probe
+                if project.session_id is not None:
+                    return self._read_completed_session_probe(probe, project), None
                 return self._publish_capability_probe(probe, project), None
             except ToolError as exc:
                 error = {"code": exc.code, "message": exc.message}
@@ -2130,7 +2159,41 @@ class Server:
         )
         return _CapabilityProbe(snapshot, visibility, epoch, source_path)
 
-    def _publish_capability_probe(self, probe: _CapabilityProbe, project: _ProjectScope) -> dict:
+    def _check_probe_visibility(
+        self,
+        probe: _CapabilityProbe,
+        project: _ProjectScope,
+        roots: _AllowedRoots,
+        source_visible: bool,
+    ) -> None:
+        """Check a verified source and scope while the state lock is held."""
+        self._require_unchanged_visibility(project, probe.visibility, roots)
+        if not source_visible:
+            raise ToolError(
+                CONSENT_DENIED,
+                "The probe document is no longer visible. Retry the refresh.",
+                {"reason": "project_changed"},
+            )
+
+    def _read_completed_session_probe(
+        self, probe: _CapabilityProbe, project: _ProjectScope
+    ) -> dict:
+        """Return the completed GUI read if its grant and file policy still permit it."""
+        roots = self._capture_allowed_roots()
+        source_visible = self._capability_source_in_scope(
+            probe.snapshot, probe.source_path, probe.visibility, isolated=True
+        )
+        with self._state_lock, self._capabilities_lock:
+            self._check_probe_visibility(probe, project, roots, source_visible)
+            if probe.epoch[0] != self._capability_epoch(project)[0]:
+                raise ToolError(
+                    VALIDATION_FAILED, "Open documents changed during the probe. Retry the refresh."
+                )
+        return copy.deepcopy(probe.snapshot)
+
+    def _publish_capability_probe(
+        self, probe: _CapabilityProbe, project: _ProjectScope, *, deadline_mono: float | None = None
+    ) -> dict:
         """Publish a successful probe only if its source is still in scope."""
         roots = self._capture_allowed_roots()
         source_visible = self._capability_source_in_scope(
@@ -2139,17 +2202,16 @@ class Server:
             probe.visibility,
             isolated=project.session_id is not None,
         )
+        snapshot = copy.deepcopy(probe.snapshot)
         with self._state_lock, self._capabilities_lock:
-            self._require_unchanged_visibility(project, probe.visibility, roots)
-            if not source_visible:
-                raise ToolError(
-                    CONSENT_DENIED,
-                    "The probe document is no longer visible. Retry the refresh.",
-                    {"reason": "project_changed"},
-                )
+            self._check_probe_visibility(probe, project, roots, source_visible)
             if probe.epoch != self._capability_epoch(project):
                 raise ToolError(
                     VALIDATION_FAILED, "Open documents changed during the probe. Retry the refresh."
+                )
+            if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                raise ToolError(
+                    GUI_DISPATCH_FAILED, "Capability refresh timed out before publishing."
                 )
             current = self._current_project(project.session_id)
             if probe.visibility == self._project_visibility(current, roots):
@@ -2159,7 +2221,7 @@ class Server:
                     self._capabilities_source_path = probe.source_path
                 else:
                     self._require_agent_session(project.session_id).discovery.probe = probe
-        return copy.deepcopy(probe.snapshot)
+        return snapshot
 
     def _capability_snapshot(self, project: _ProjectScope | None = None) -> dict:
         """Reuse document-derived data only within the visibility policy that produced it."""

@@ -4719,3 +4719,131 @@ def test_missing_grant_reserves_an_identity_alias_of_its_existing_parent(
         server.approve_project_folder(str(alias), session_id=beta)
     assert error.value.details == {"reason": "project_overlap"}
     assert str(granted) in fallback
+
+
+def test_removing_dynamic_link_restores_the_source_owner_inventory(named_session_pair, monkeypatch):
+    server, ((alpha, first, scope), _) = named_session_pair
+    callbacks = []
+    monkeypatch.setattr(
+        server_module.QtCore.QTimer,
+        "singleShot",
+        lambda _delay, callback: callbacks.append(callback),
+    )
+    source = FakeDoc("OwnedAssembly")
+    source.FileName = str(first / "assembly.FCStd")
+    desktop = FakeDoc("DesktopTarget")
+    FC_STATE["documents"] = {doc.Name: doc for doc in (source, desktop)}
+    server.claim_opened_document(source, scope)
+    sub = server._registry.register(
+        "alpha", 1, {"resourceSubscriptions": ["freecad://documents"]}, principal=f"agent:{alpha}"
+    )
+    sub.receive(timeout=0)
+    observer = server_module._DocumentObserver(server)
+    holder = types.SimpleNamespace(
+        Document=source, OutList=[types.SimpleNamespace(Document=desktop)]
+    )
+    source.Objects = [holder]
+    observer.slotChangedObject(holder, "TemporaryReference")
+    callbacks.pop()()
+    assert sub.receive(timeout=0)["params"]["uri"] == "freecad://documents"
+    assert server._read_documents(scope)["documents"] == []
+
+    # Native FreeCAD may emit only the dynamic-property removal callback.
+    observer.slotRemoveDynamicProperty(holder, "TemporaryReference")
+    holder.OutList = []
+    callbacks.pop()()
+    assert sub.receive(timeout=0)["params"]["uri"] == "freecad://documents"
+    assert [row["name"] for row in server._read_documents(scope)["documents"]] == ["OwnedAssembly"]
+
+
+def test_sibling_gui_work_after_a_named_http_probe_does_not_interrupt_its_refresh(
+    named_session_pair,
+    monkeypatch,
+):
+    server, ((alpha, first, _), (_, second, scope_b)) = named_session_pair
+    for name, folder, scope in (
+        ("Alpha", first, server._current_project(alpha)),
+        ("Beta", second, scope_b),
+    ):
+        doc = FakeDoc(name)
+        doc.FileName = str(folder / "model.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+        FC_STATE["documents"][name] = doc
+        server.claim_opened_document(doc, scope)
+    observer = server_module._DocumentObserver(server)
+
+    def dispatch_then_edit(fn, **_kwargs):
+        outcome = gui_dispatch.Outcome(value=fn())
+        observer.slotCreatedObject(types.SimpleNamespace(Document=FC_STATE["documents"]["Beta"]))
+        return outcome
+
+    monkeypatch.setattr(gui_dispatch, "dispatch_to_gui", dispatch_then_edit)
+    reply = server.dispatch(
+        validated_view("server/discover", {"refresh": True}), f"agent:{alpha}", "alpha"
+    )["result"]
+    assert reply["refreshError"] is None
+    assert reply["supportedTypesDocument"] == "Alpha"
+
+
+def test_ordinary_desktop_value_edit_does_not_request_a_link_visibility_scan(
+    named_session_pair,
+    monkeypatch,
+):
+    server, _ = named_session_pair
+    callbacks = []
+    monkeypatch.setattr(
+        server_module.QtCore.QTimer,
+        "singleShot",
+        lambda _delay, callback: callbacks.append(callback),
+    )
+    desktop = FakeDoc("Desktop")
+    obj = types.SimpleNamespace(
+        Document=desktop, getTypeIdOfProperty=lambda _name: "App::PropertyPlacement"
+    )
+    server_module._DocumentObserver(server).slotChangedObject(obj, "Placement")
+    assert callbacks == []
+    assert server._link_visibility_epoch == server._checked_link_visibility_epoch
+
+
+def test_named_probe_cannot_publish_after_its_deadline(named_session_pair):
+    server, ((alpha, first, scope), _) = named_session_pair
+    doc = FakeDoc("Owned")
+    doc.FileName = str(first / "model.FCStd")
+    doc.supportedTypes = lambda: ["Part::Feature"]
+    FC_STATE["documents"] = {doc.Name: doc}
+    server.claim_opened_document(doc, scope)
+    probe = server._probe_capabilities(scope, None)
+    with pytest.raises(protocol.ToolError, match="timed out before publishing"):
+        server._publish_capability_probe(probe, scope, deadline_mono=0.0)
+    assert server._require_agent_session(alpha).discovery.probe is None
+
+
+def test_grant_ancestry_preserves_unavailable_grant_root_for_local_diagnostics(
+    tmp_path,
+    monkeypatch,
+):
+    from mcp_server import agent_paths
+
+    requested = tmp_path / "requested"
+    requested.mkdir()
+    foreign = tmp_path / "parent" / "foreign"
+    ancestors = agent_paths.directory_ancestors
+
+    def verify(path):
+        if path == str(foreign):
+            raise PermissionError(13, "Parent not available", str(foreign.parent))
+        return ancestors(path)
+
+    monkeypatch.setattr(agent_paths, "directory_ancestors", verify)
+    with pytest.raises(OSError) as error:
+        agent_paths.folders_overlap(str(requested), {str(foreign)})
+    assert error.value.filename == str(foreign)
+
+
+def test_revoked_named_session_cannot_open_another_subscription(named_session_pair):
+    server, ((alpha, _, _), _) = named_session_pair
+    server.revoke_agent_session(alpha)
+    with pytest.raises(protocol.ProtocolError, match="The agent session has ended"):
+        server.dispatch(
+            validated_view("subscriptions/listen", {"notifications": {}}), f"agent:{alpha}", "alpha"
+        )
