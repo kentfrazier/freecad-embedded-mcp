@@ -260,6 +260,7 @@ class LegacyProtocol:
         self._lock = threading.Lock()
         self._sessions: dict[str, _LegacySession] = {}
         self._inflight = 0
+        self._enrollment_inflight = False
         self._shutdown = False
 
     # ------------------------------------------------------------------
@@ -731,13 +732,26 @@ class LegacyProtocol:
             self._prune_locked()
             if request_id in session.active_requests:
                 return _error_reply(400, INVALID_REQUEST, "duplicate active request id")
-            if self._inflight >= MAX_INFLIGHT_LEGACY_REQUESTS:
+            if self._tool_call_room_locked(session) <= 0:
                 return LegacyReply(200, self._busy_tool_payload(session, request_id))
-            active = _ActiveRequest(request_id=request_id)
-            session.active_requests[request_id] = active
-            session.active += 1
-            self._inflight += 1
+            active = self._reserve_tool_call_locked(session, request_id)
         return self._spawn_stream(session, [(message, active)])
+
+    def _tool_call_room_locked(self, session: _LegacySession) -> int:
+        """Count the remaining reservations for this credential's pool."""
+        if session.principal == SESSION_REQUEST_PRINCIPAL:
+            return 0 if self._enrollment_inflight else 1
+        return max(0, MAX_INFLIGHT_LEGACY_REQUESTS - self._inflight)
+
+    def _reserve_tool_call_locked(self, session: _LegacySession, request_id: Any) -> _ActiveRequest:
+        active = _ActiveRequest(request_id=request_id)
+        session.active_requests[request_id] = active
+        session.active += 1
+        if session.principal == SESSION_REQUEST_PRINCIPAL:
+            self._enrollment_inflight = True
+        else:
+            self._inflight += 1
+        return active
 
     def _spawn_stream(
         self,
@@ -860,7 +874,10 @@ class LegacyProtocol:
                 if session.active_requests.get(active.request_id) is active:
                     del session.active_requests[active.request_id]
                 session.active -= 1
-                self._inflight -= 1
+                if session.principal == SESSION_REQUEST_PRINCIPAL:
+                    self._enrollment_inflight = False
+                else:
+                    self._inflight -= 1
 
     def _run_tool_call(
         self,
@@ -1160,23 +1177,22 @@ class LegacyProtocol:
             for member in notifications:
                 self._route_notification(session, member)
             return LegacyReply(202, None)
-        # Reserve every request slot BEFORE routing notifications, so a
+        # Reserve admitted tool slots before routing notifications, so a
         # cancellation in the same batch finds its request registered and
         # can prevent it from ever starting.
         call_members = [m for m in requests if m["method"] == "tools/call"]
         reserved: list[tuple[dict, _ActiveRequest]] = []
         with self._lock:
+            if session.closed:
+                return _error_reply(404, INVALID_REQUEST, UNKNOWN_SESSION_MESSAGE)
+            if self._shutdown:
+                return _error_reply(503, INTERNAL_ERROR, "server is shutting down")
             for member in requests:
                 if member["id"] in session.active_requests:
                     return _error_reply(400, INVALID_REQUEST, "duplicate active request id")
-            free = MAX_INFLIGHT_LEGACY_REQUESTS - self._inflight
-            overflow: list[dict] = []
-            reservable = min(len(call_members), max(0, free))
+            reservable = min(len(call_members), self._tool_call_room_locked(session))
             for member in call_members[:reservable]:
-                active = _ActiveRequest(request_id=member["id"])
-                session.active_requests[member["id"]] = active
-                session.active += 1
-                self._inflight += 1
+                active = self._reserve_tool_call_locked(session, member["id"])
                 reserved.append((member, active))
             overflow = call_members[reservable:]
         for member in notifications:
@@ -1214,6 +1230,16 @@ class LegacyProtocol:
 
     def _busy_tool_payload(self, session: _LegacySession, request_id: Any) -> dict:
         """Build the SERVER_BUSY tool-error payload for a refused call."""
+        if session.principal == SESSION_REQUEST_PRINCIPAL:
+            return _tool_error_response(
+                request_id,
+                session.version,
+                ToolError(
+                    SERVER_BUSY,
+                    "A session request is already pending in FreeCAD. Wait for it to finish.",
+                    {"reason": "session_request_pending"},
+                ),
+            )
         return _tool_error_response(
             request_id,
             session.version,

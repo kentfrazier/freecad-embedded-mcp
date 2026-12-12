@@ -157,7 +157,7 @@ To let an agent request its own session, copy the **Session request token** from
 
 The client reads the issued credential from `result._meta["org.freecad-mcp/sessionToken"]` and uses it as the bearer token for model requests. A legacy Streamable HTTP client closes the enrollment transport with its request token and initializes a new transport with the issued token. For clients that cannot read result metadata or switch bearer tokens, create the session in **Manage Agent Sessions…** and copy its token manually. After connecting, the agent can use `request_project_folder` for additional folder access.
 
-FreeCAD handles one enrollment request at a time. If approval succeeds and the client misses the result, the approved session remains visible in **Manage Agent Sessions…**. The operator can copy its token to reconnect or revoke it before retrying. Legacy enrollment can use up to four transport sessions in a separate pool from model transports.
+FreeCAD handles one enrollment approval at a time. If approval succeeds and the client misses the result, verify the existing session in **Manage Agent Sessions…** before copying its token or revoking it. For a different request, choose a new name. Legacy enrollment can use up to four transport sessions and reserves at most one tool call across those sessions and their batches. Model transports have their own capacity.
 
 If you distributed a request token from an earlier development build that reused the shared credential, rotate that profile credential before switching to shared access.
 
@@ -185,6 +185,7 @@ Settings live in `freecad_mcp_settings.json` inside FreeCAD's user application d
 - `port`
 - `local_token` (Local only)
 - `token` (Network access)
+- `session_request_seed` (private secret generated for enrollment)
 - `auto_start`
 - `remote_enabled`
 - `allowed_ips`
@@ -196,11 +197,13 @@ Settings live in `freecad_mcp_settings.json` inside FreeCAD's user application d
 - `show_project_trust_warning`
 - `require_agent_sessions` (defaults to `false`)
 
-If you downgrade, back up the profile settings and remove any keys the older version does not support. A version before separate sessions rejects `require_agent_sessions`, even if it was saved as `false`. Versions before project folders also reject `show_project_trust_warning`. Versions without saved root boundaries reject `allowed_roots_resolved`.
+If you downgrade, back up the profile settings and remove any keys the older version does not support. Versions before enrollment reject `session_request_seed`. Versions before separate sessions reject `require_agent_sessions`, even if it was saved as `false`. Versions before project folders also reject `show_project_trust_warning`. Versions without saved root boundaries reject `allowed_roots_resolved`.
 
 FreeCAD generates a random loopback token on first use, including when upgrading an existing settings file. On POSIX, it writes the settings with user-only permissions and refuses settings owned by another user or writable by a group or other users. Existing network credentials stay valid in Network access mode. If network access is enabled without a network token, FreeCAD generates one before binding the listener.
 
 To rotate the loopback token, stop the MCP server, remove `local_token` from the settings file, then start the server and update your clients.
+
+To rotate the Local and Network session request tokens, stop the MCP server, remove `session_request_seed` from the settings file, then start the server and copy the new request token from **Connection Details…**.
 
 Treat bearer tokens as secrets. Each `run_script` call also requires approval in FreeCAD. Approved code executes with the FreeCAD user's privileges and can access files outside the allowed roots and project grants.
 

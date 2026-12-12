@@ -407,6 +407,7 @@ SAVED_SETTINGS = {
     "port": 9876,
     "local_token": "saved-loopback-token",
     "token": "saved-token-value",
+    "session_request_seed": "r" * 43,
     "auto_start": False,
     "remote_enabled": False,
     "allowed_ips": "127.0.0.1",

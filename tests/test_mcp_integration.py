@@ -892,11 +892,14 @@ def test_enrollment_credential_stays_distinct_after_switching_to_shared_mode(tmp
                 "port": 0,
                 "remote_enabled": remote,
                 "allowed_ips": "127.0.0.1",
-                "require_agent_sessions": True,
+                "require_agent_sessions": False,
             }
         ),
         encoding="utf-8",
     )
+    old_shared = load_settings(config)
+    assert "session_request_seed" not in old_shared
+    save_settings(old_shared | {"require_agent_sessions": True}, config)
     original = ts.server_module.Server(settings_path=config)
     original.bind()
     shared_token = original.settings["token" if remote else "local_token"]
@@ -908,6 +911,8 @@ def test_enrollment_credential_stays_distinct_after_switching_to_shared_mode(tmp
         return _read_json(_post(server._http, body, headers))
 
     try:
+        assert original.settings["session_request_seed"] != old_shared["local_token"]
+        assert request_token != original.settings["session_request_seed"]
         assert request_token != shared_token
         status, result, _ = list_tools(original, request_token)
         assert status == 200
@@ -1002,12 +1007,15 @@ def test_profile_token_can_request_only_a_locally_approved_temporary_session(tmp
             (args["label"], "Collaborate on the plate", None),
             (args["label"], "Collaborate on the plate", None),
         ]
+        monkeypatch.setattr(ts.server_module, "MAX_AGENT_SESSIONS", 1)
         retry = _read_sse(call(args))[-1]["result"]
         assert retry["structuredContent"]["error"]["details"] == {
             "reason": "session_exists",
             "nextAction": "manage_agent_sessions",
         }
         assert "org.freecad-mcp/sessionToken" not in retry["_meta"]
+        full = _read_sse(call({**args, "label": "Another session"}))[-1]["result"]
+        assert full["structuredContent"]["error"]["code"] == "SERVER_BUSY"
         assert len(prompts) == 2
 
         _, listed, _ = _read_json(post("tools/list", credential=token))

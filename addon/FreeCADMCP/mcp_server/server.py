@@ -237,6 +237,7 @@ _RESTART_SETTINGS_KEYS = (
     "allowed_ips",
     "local_token",
     "token",
+    "session_request_seed",
     "require_agent_sessions",
 )
 _AGENT_PRINCIPAL_PREFIX = "agent:"
@@ -1255,18 +1256,19 @@ class Server:
             raise ToolError(VALIDATION_FAILED, "Use printable characters in the session name.")
         if not self.require_agent_sessions or self._state != "running":
             raise ToolError(SERVER_BUSY, "Start the MCP server with separate sessions enabled.")
-        if len(self._agent_sessions) >= MAX_AGENT_SESSIONS:
-            raise ToolError(SERVER_BUSY, "Revoke a session before creating another.")
         if any(
             session.label.casefold() == label.casefold()
             for session in self._agent_sessions.values()
         ):
             raise ToolError(
                 VALIDATION_FAILED,
-                "A session already has this name. In Manage Agent Sessions, "
-                "copy its token or revoke it before retrying.",
+                "A session already has this name. Verify it is the session you requested before "
+                "copying its token or revoking it in Manage Agent Sessions. "
+                "Choose a different name for a new request.",
                 {"reason": "session_exists", "nextAction": "manage_agent_sessions"},
             )
+        if len(self._agent_sessions) >= MAX_AGENT_SESSIONS:
+            raise ToolError(SERVER_BUSY, "Revoke a session before creating another.")
 
     def create_agent_session(
         self,

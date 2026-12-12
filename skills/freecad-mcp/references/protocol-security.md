@@ -88,7 +88,7 @@ If the client lists only `request_agent_session`, it is connected with a session
 
 After FreeCAD approves, use `result._meta["org.freecad-mcp/sessionToken"]` as the bearer for model calls. For legacy transport, close the enrollment connection using its request credential and initialize a new session with the issued credential. The agent session starts temporary. The result includes `projectRoot` and `projectFolders` if the operator granted a folder. If the client cannot use result metadata or switch credentials, the operator can create a session and copy its token in **Manage Agent Sessions…**.
 
-Only one enrollment request can be pending. If a retry reports `session_exists`, ask the operator to copy the token for the existing session or revoke it in **Manage Agent Sessions…** before retrying. Legacy enrollment transports use a separate pool of four slots.
+Only one enrollment approval can be pending. If a retry reports `session_exists`, ask the operator to verify the intended session in **Manage Agent Sessions…** before copying its token or revoking it. Choose a different name for a new request. Legacy enrollment transports use a separate pool of four transport slots and one tool call reservation.
 
 ## Tasks and cancellation
 
