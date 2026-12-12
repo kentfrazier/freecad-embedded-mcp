@@ -429,9 +429,8 @@ class _DocumentObserver:
 
     def slotDeletedDocument(self, doc) -> None:
         """Bump and publish the deletion, then retire cached supported-types provenance."""
-        # Deletion bumps the monotonic generation and publishes like any
-        # other change; the entry is retained so stale instances of the
-        # deleted document can never adopt or report a live identity.
+        # Keep the retired entry for pending updates and to recognize a
+        # creation callback on the same object during Revert.
         self._server._queue_link_visibility_check()
         self._server._on_document_event(doc, bump=True, publish=True, deleted=True)
         if not self._server.require_agent_sessions:
@@ -871,10 +870,11 @@ class _OpContext(_ProjectContext):
 class _DocEntry:
     """Lifetime identity of one in-session document instance.
 
-    Each lifetime gets a fresh ``uid``, including a same-instance Revert.
-    ``generation`` is monotonic per name across replacements. A retired
-    entry can finish pending observer updates but no longer identifies a
-    live document.
+    Each lifetime gets a fresh ``uid``. Revert starts a new lifetime when
+    FreeCAD emits document deletion and creation callbacks. With only
+    object callbacks, ``generation`` advances within the same lifetime.
+    Generations are monotonic per name. A retired entry can finish pending
+    observer updates but no longer identifies a live document.
     """
 
     uid: str
