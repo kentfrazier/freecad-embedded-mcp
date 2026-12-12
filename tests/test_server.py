@@ -5150,7 +5150,7 @@ def test_revert_starts_a_new_document_lifetime_in_shared_mode():
     assert server.document_identity(doc) != uid
 
 
-def test_close_and_flush_keep_document_identity_and_generation_history(named_session_pair):
+def test_close_and_flush_rejects_stale_identity_and_preserves_generation(named_session_pair):
     server, ((_, folder, scope), _) = named_session_pair
     observer = server_module._DocumentObserver(server)
     old = FakeDoc("Model")
@@ -5158,13 +5158,16 @@ def test_close_and_flush_keep_document_identity_and_generation_history(named_ses
     FC_STATE["documents"][old.Name] = old
     observer.slotCreatedDocument(old)
     server.claim_opened_document(old, scope)
+    # A reset followed by the reopen callbacks must fall below this baseline.
+    observer.slotBeforeRecomputeDocument(old)
+    observer.slotRecomputedDocument(old)
     previous_generation = server.document_generation(old)
 
     del FC_STATE["documents"][old.Name]
     observer.slotDeletedDocument(old)
     server._flush_owned_document_updates()
 
-    with pytest.raises(protocol.ToolError):
+    with pytest.raises(protocol.ToolError, match="no longer the current instance"):
         server.document_identity(old)
 
     reopened = FakeDoc(old.Name)
