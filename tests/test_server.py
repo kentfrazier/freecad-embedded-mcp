@@ -5078,10 +5078,12 @@ def test_link_recheck_stays_bounded_and_keeps_the_previous_cache(
 
 @pytest.mark.parametrize("activate_replacement", [False, True])
 @pytest.mark.parametrize("refresh_replacement", [False, True])
+@pytest.mark.parametrize("same_instance", [False, True], ids=["reopen", "revert"])
 def test_same_name_document_updates_follow_the_probed_lifetime(
     named_session_pair,
     activate_replacement,
     refresh_replacement,
+    same_instance,
 ):
     server, ((alpha, folder, scope), _) = named_session_pair
     observer = server_module._DocumentObserver(server)
@@ -5099,19 +5101,34 @@ def test_same_name_document_updates_follow_the_probed_lifetime(
     server._flush_owned_document_updates()
     cache = server._require_agent_session(alpha).discovery
     server._publish_capability_probe(server._probe_capabilities(scope, old.Name), scope)
-    assert cache.probe.source_entry is server._live_doc_entry(old)
+    old_entry = server._live_doc_entry(old)
+    assert cache.probe.source_entry is old_entry
 
-    FC_STATE["documents"].pop(old.Name)
-    observer.slotDeletedDocument(old)
-    replacement = open_model("replacement.FCStd", "Part::Sphere")
+    if same_instance:
+        # File > Revert keeps the native document object and replaces its contents.
+        observer.slotDeletedDocument(old)
+        assert server._read_documents(scope)["documents"] == []
+        replacement = old
+        replacement.supportedTypes = lambda: ["Part::Sphere"]
+        observer.slotCreatedDocument(replacement)
+    else:
+        FC_STATE["documents"].pop(old.Name)
+        observer.slotDeletedDocument(old)
+        replacement = open_model("replacement.FCStd", "Part::Sphere")
     if activate_replacement:
         observer.slotActivateDocument(replacement)
+    current_entry = server._live_doc_entry(replacement)
+    assert current_entry.uid != old_entry.uid
+    assert current_entry.generation > old_entry.generation
+    assert server.require_document(replacement.Name, project=scope) is replacement
     assert server._capability_snapshot(scope)["supportedTypesDocument"] is None
     if refresh_replacement:
         probe = server._probe_capabilities(scope, replacement.Name)
         server._publish_capability_probe(probe, scope)
 
     server._flush_owned_document_updates()
+    assert not old_entry.visible_to_session
+    assert current_entry.visible_to_session
 
     if refresh_replacement:
         assert cache.probe is probe
@@ -5119,6 +5136,35 @@ def test_same_name_document_updates_follow_the_probed_lifetime(
     else:
         assert cache.probe is None
         assert server._capability_snapshot(scope).get("supportedTypesDocument") is None
+
+
+def test_revert_starts_a_new_document_lifetime_in_shared_mode():
+    server = make_server()
+    observer = server_module._DocumentObserver(server)
+    doc = FakeDoc("Model")
+    FC_STATE["documents"][doc.Name] = doc
+    observer.slotCreatedDocument(doc)
+    uid = server.document_identity(doc)
+    observer.slotDeletedDocument(doc)
+    observer.slotCreatedDocument(doc)
+    assert server.document_identity(doc) != uid
+
+
+def test_retired_open_document_blocks_only_its_own_file(named_session_pair):
+    server, ((_, folder, owner), (_, other_folder, sibling)) = named_session_pair
+    doc = FakeDoc("RetiringModel")
+    doc.FileName = str(folder / "model.FCStd")
+    FC_STATE["documents"][doc.Name] = doc
+    server.claim_opened_document(doc, owner)
+    server_module._DocumentObserver(server).slotDeletedDocument(doc)
+
+    unrelated = str(other_folder / "part.FCStd")
+    assert server.canonical_path(unrelated, project=sibling) == unrelated
+    with pytest.raises(protocol.ToolError) as refusal:
+        server.canonical_path(doc.FileName, project=owner)
+    assert refusal.value.code == protocol.PATH_NOT_ALLOWED
+    assert refusal.value.details == {"reason": "file_owned_by_another_session"}
+    assert doc.Name not in refusal.value.message
 
 
 @pytest.mark.parametrize("entrypoint", ["server/discover", "discover_capabilities"])

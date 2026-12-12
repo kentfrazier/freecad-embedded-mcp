@@ -425,7 +425,7 @@ class _DocumentObserver:
     def slotCreatedDocument(self, doc) -> None:
         """Bump the new document's generation and publish a resource update."""
         self._server._queue_link_visibility_check()
-        self._server._on_document_event(doc, bump=True, publish=True)
+        self._server._on_document_event(doc, bump=True, publish=True, created=True)
 
     def slotDeletedDocument(self, doc) -> None:
         """Bump and publish the deletion, then retire cached supported-types provenance."""
@@ -871,10 +871,10 @@ class _OpContext(_ProjectContext):
 class _DocEntry:
     """Lifetime identity of one in-session document instance.
 
-    ``uid`` is a fresh UUID per document instance, so a closed document
-    reopened under the same ``Name`` can never validate stale identity- or
-    generation-bound tokens. ``generation`` is monotonic per name across
-    replacements and never resets to zero.
+    Each lifetime gets a fresh ``uid``, including a same-instance Revert.
+    ``generation`` is monotonic per name across replacements. A retired
+    entry can finish pending observer updates but no longer identifies a
+    live document.
     """
 
     uid: str
@@ -1601,8 +1601,12 @@ class Server:
         try:
             identity = session_file_identity(path)
             for doc in self.App.listDocuments().values():
-                owner = self._live_doc_entry(doc).session_id
-                if owner in (None, session_id):
+                try:
+                    entry = self._live_doc_entry(doc)
+                except ToolError:
+                    # Ownership can be unavailable as the native document reloads.
+                    entry = None
+                if entry is not None and entry.session_id in (None, session_id):
                     continue
                 # Revoking a credential leaves its document ownership intact.
                 filename = str(doc.FileName or "")
@@ -1670,17 +1674,15 @@ class Server:
     # ------------------------------------------------------------------
 
     def _on_document_event(
-        self, doc: Any, *, bump: bool, publish: bool, deleted: bool = False
+        self,
+        doc: Any,
+        *,
+        bump: bool,
+        publish: bool,
+        created: bool = False,
+        deleted: bool = False,
     ) -> None:
-        """Observer callback: generation bump + replacement detection.
-
-        A document event for a different instance under a known name means
-        that document was closed and reopened: the entry is replaced with a
-        fresh lifetime UUID while the generation counter continues
-        monotonically. Deleted documents keep their entry (with its final
-        generation), so stale instances fail identity lookups and no
-        generation ever resets to zero.
-        """
+        """Track document lifetimes and keep each name's generation monotonic."""
 
         try:
             name = doc.Name
@@ -1716,7 +1718,17 @@ class Server:
                 )
                 self._doc_entries[name] = entry
             elif entry.retired:
-                return
+                if not created:
+                    return
+                # FreeCAD's Revert emits delete and create on the same object.
+                # Start a fresh lifetime while preserving that document's owner.
+                entry = replace(
+                    entry,
+                    uid=uuid.uuid4().hex,
+                    visible_to_session=False,
+                    retired=False,
+                )
+                self._doc_entries[name] = entry
             if deleted:
                 entry.retired = True
             if bump:
@@ -1787,6 +1799,8 @@ class Server:
         self, doc: Any, entry: _DocEntry, project: _ProjectScope
     ) -> str | None:
         """Read native document scope on the GUI thread, outside server locks."""
+        if entry.retired:
+            return None
         try:
             if doc is entry.instance and self.document_in_scope(doc, project=project):
                 return self._project_document_location(doc)
