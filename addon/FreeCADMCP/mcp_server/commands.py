@@ -27,6 +27,7 @@ from mcp_server.protocol import ToolError
 from mcp_server.settings import (
     SettingsError,
     SettingsWriteAfterPrune,
+    connection_credential,
     load_settings,
     save_settings,
 )
@@ -517,7 +518,7 @@ def _connection_details(status: dict, saved: dict | None) -> dict:
 
     state = status.get("state")
     connection = status.get("connection") or {}
-    if not connection and saved is not None:
+    if not status.get("port") and saved is not None:
         connection = {
             "remote_enabled": saved.get("remote_enabled", False),
             "allowed_ips": saved.get("allowed_ips", ""),
@@ -577,10 +578,7 @@ class ConnectionDetailsCommand:
             saved = None
 
         model = _connection_details(status, saved)
-        saved_token = ""
-        if saved is not None:
-            key = "token" if saved.get("remote_enabled") else "local_token"
-            saved_token = saved.get(key, "")
+        saved_token = connection_credential(saved) if saved is not None else ""
         token = active.connection_token() if active is not None else saved_token
         if saved_token and token != saved_token and not model["restart_required"]:
             model["restart_required"].append("authentication")

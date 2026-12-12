@@ -740,6 +740,32 @@ def test_connection_details_shows_saved_local_endpoint_and_token_when_stopped(mo
     assert token_field.text() == SAVED_SETTINGS["local_token"]
 
 
+@pytest.mark.parametrize("state", ["draining", "stopped"])
+@pytest.mark.parametrize("saved_separate", [False, True])
+def test_connection_details_uses_saved_mode_and_credential_together(
+    monkeypatch, state, saved_separate
+):
+    saved = dict(SAVED_SETTINGS, require_agent_sessions=saved_separate)
+    status = _status(state=state)
+    status["connection"].update(
+        remote_enabled=True, require_agent_sessions=not saved_separate, configured_port=7654
+    )
+    monkeypatch.setattr(server_module, "server_status", lambda: status)
+    monkeypatch.setattr(commands, "load_settings", lambda: saved)
+
+    model = commands._connection_details(status, saved)
+    assert model["agent_sessions"] is saved_separate
+    assert model["mode"] == "Local only"
+    assert model["endpoint"] == "http://127.0.0.1:9876/mcp"
+
+    commands.ConnectionDetailsCommand().Activated()
+    token_field = next(
+        widget for widget in FakeWidget.instances if widget.echoMode() == FakeWidget.Password
+    )
+    assert token_field.text() == commands.connection_credential(saved)
+    assert (token_field.text() != saved["local_token"]) is saved_separate
+
+
 def test_connection_details_network_mode_uses_configured_port_when_stopped(monkeypatch):
     monkeypatch.setattr(commands, "_network_host", lambda: "192.168.1.50")
     status = _status(

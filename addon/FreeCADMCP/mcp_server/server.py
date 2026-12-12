@@ -92,6 +92,7 @@ from mcp_server.protocol import (
 )
 from mcp_server.settings import (
     SettingsError,
+    connection_credential,
     default_settings_path,
     load_settings,
     suppress_project_trust_warning,
@@ -1250,6 +1251,8 @@ class Server:
         """Check session creation under the server state lock."""
         if not 1 <= len(label) <= 80:
             raise ToolError(VALIDATION_FAILED, "Enter a session name of 1 to 80 characters.")
+        if not label.isprintable():
+            raise ToolError(VALIDATION_FAILED, "Use printable characters in the session name.")
         if not self.require_agent_sessions or self._state != "running":
             raise ToolError(SERVER_BUSY, "Start the MCP server with separate sessions enabled.")
         if len(self._agent_sessions) >= MAX_AGENT_SESSIONS:
@@ -1274,10 +1277,11 @@ class Server:
         if approved_folder is not None:
             root = approved_folder.path
             roots = self._capture_allowed_roots()
-            if (
-                SavedFolder.current(root) != approved_folder
-                or self.project_folder(root, roots=roots) != root
-            ):
+            try:
+                current_root = self.project_folder(root, roots=roots)
+            except ToolError:
+                current_root = None
+            if current_root != root or SavedFolder.current(root) != approved_folder:
                 raise ToolError(
                     CONSENT_DENIED,
                     "The project folder changed. Approve it again.",
@@ -1515,8 +1519,8 @@ class Server:
         return None
 
     def _authenticate_agent(self, candidate: bytes) -> str | None:
-        profile_token = self.connection_token()
-        if profile_token and hmac.compare_digest(candidate, profile_token.encode("utf-8")):
+        request_token = self.connection_token()
+        if request_token and hmac.compare_digest(candidate, request_token.encode("utf-8")):
             if self._agent_principal_is_live(SESSION_REQUEST_PRINCIPAL):
                 return SESSION_REQUEST_PRINCIPAL
             return None
@@ -3010,7 +3014,13 @@ class Server:
             path = os.path.expanduser(path)
             if not os.path.isabs(path) or "\x00" in path:
                 raise ToolError(VALIDATION_FAILED, "Provide an absolute project folder path.")
-            directory = self.project_folder(path)
+            try:
+                directory = self.project_folder(path)
+            except ToolError as exc:
+                # The enrollment credential does not convey folder access.
+                raise ToolError(
+                    exc.code, "The requested project folder is not available for approval."
+                ) from None
             folder = SavedFolder.current(directory)
             if folder is None:
                 raise ToolError(VALIDATION_FAILED, "The project folder is no longer available.")
@@ -4660,10 +4670,8 @@ class Server:
         }
 
     def connection_token(self) -> str:
-        """Return the profile credential for requests or shared-mode access."""
-        settings = self.settings
-        key = "token" if settings.get("remote_enabled") else "local_token"
-        return settings.get(key, "")
+        """Return the credential shown in Connection Details for this mode."""
+        return connection_credential(self.settings)
 
     def _enabled_tool_names(self) -> frozenset[str]:
         """Return the tools currently exposed on the wire."""

@@ -377,7 +377,8 @@ def test_agent_credentials_scope_resources_across_connections(tmp_path, monkeypa
         beta_token = server.agent_session_token(beta)
         assert alpha_token != beta_token
         shared_token = load_settings(config)["local_token"]
-        status, result, _ = request(shared_token, "server/discover")
+        assert request(shared_token, "server/discover")[0] == 401
+        status, result, _ = request(server.connection_token(), "server/discover")
         assert status == 200
         assert result["result"]["capabilities"] == {"tools": {"listChanged": False}}
         assert "freecadSnapshot" not in result["result"]
@@ -881,6 +882,52 @@ def test_legacy_initialize_rechecks_saved_profile_after_reading_the_request(tmp_
         server.stop()
 
 
+@pytest.mark.parametrize("remote", [False, True])
+def test_enrollment_credential_stays_distinct_after_switching_to_shared_mode(tmp_path, remote):
+    config = tmp_path / "settings.json"
+    config.write_text(
+        json.dumps(
+            {
+                "port": 0,
+                "remote_enabled": remote,
+                "allowed_ips": "127.0.0.1",
+                "require_agent_sessions": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    original = ts.server_module.Server(settings_path=config)
+    original.bind()
+    shared_token = original.settings["token" if remote else "local_token"]
+    request_token = original.connection_token()
+
+    def list_tools(server, credential):
+        body, headers = _modern("tools/list", 1)
+        headers["Authorization"] = f"Bearer {credential}"
+        return _read_json(_post(server._http, body, headers))
+
+    try:
+        assert request_token != shared_token
+        status, result, _ = list_tools(original, request_token)
+        assert status == 200
+        assert [tool["name"] for tool in result["result"]["tools"]] == ["request_agent_session"]
+        assert list_tools(original, shared_token)[0] == 401
+    finally:
+        original.stop()
+
+    save_settings(load_settings(config) | {"require_agent_sessions": False}, config)
+    shared = ts.server_module.Server(settings_path=config)
+    shared.bind()
+    try:
+        assert shared.connection_token() == shared_token
+        assert list_tools(shared, request_token)[0] == 401
+        status, result, _ = list_tools(shared, shared_token)
+        assert status == 200
+        assert "inspect_documents" in {tool["name"] for tool in result["result"]["tools"]}
+    finally:
+        shared.stop()
+
+
 def test_profile_token_can_request_only_a_locally_approved_temporary_session(tmp_path, monkeypatch):
     config = tmp_path / "settings.json"
     config.write_text(json.dumps({"port": 0, "require_agent_sessions": True}), encoding="utf-8")
@@ -929,8 +976,10 @@ def test_profile_token_can_request_only_a_locally_approved_temporary_session(tmp
         ):
             assert _read_json(post(method, params, name=name))[0] == 404
 
-        args = {"label": "Plate design", "reason": "Collaborate on the plate"}
+        args = {"label": "Conception de pièce · 設計", "reason": "Collaborate on the plate"}
         assert _read_json(call({**args, "persistent": True}))[0] == 400
+        invalid = _read_sse(call({**args, "label": "Plate\u202edesign"}))[-1]["result"]
+        assert invalid["structuredContent"]["error"]["code"] == "VALIDATION_FAILED"
         assert prompts == []
         declined = _read_sse(call(args))[-1]["result"]
         assert declined["structuredContent"]["error"]["code"] == "CONSENT_DENIED"
@@ -944,13 +993,13 @@ def test_profile_token_can_request_only_a_locally_approved_temporary_session(tmp
         token = result["_meta"]["org.freecad-mcp/sessionToken"]
         assert token != profile_token
         assert token not in repr(result["content"]) and token not in repr(session)
-        assert session["sessionLabel"] == "Plate design"
+        assert session["sessionLabel"] == args["label"]
         assert session["persistent"] is False
         assert not server.agent_session_is_persistent(session["sessionId"])
         assert server.project_status(session["sessionId"])["projectFolders"] == []
         assert prompts == [
-            ("Plate design", "Collaborate on the plate", None),
-            ("Plate design", "Collaborate on the plate", None),
+            (args["label"], "Collaborate on the plate", None),
+            (args["label"], "Collaborate on the plate", None),
         ]
 
         _, listed, _ = _read_json(post("tools/list", credential=token))
@@ -1027,15 +1076,26 @@ def test_legacy_enrollment_metadata_and_credential_scope(tmp_path, monkeypatch, 
         waker.join()
 
 
-@pytest.mark.parametrize("decision", ["approve", "decline", "replaced", "overlapping"])
+@pytest.mark.parametrize(
+    "decision", ["approve", "decline", "replaced", "overlapping", "redirected", "cancelled"]
+)
 def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeypatch, decision):
     config = tmp_path / "settings.json"
+    workspace = tmp_path / "workspace"
     config.write_text(
-        json.dumps({"port": 0, "allowed_roots": [str(tmp_path)], "require_agent_sessions": True}),
+        json.dumps({"port": 0, "allowed_roots": [str(workspace)], "require_agent_sessions": True}),
         encoding="utf-8",
     )
-    project = tmp_path / "project"
-    project.mkdir()
+    project = workspace / "project"
+    project.mkdir(parents=True)
+    outside = tmp_path / "other"
+    if decision == "redirected":
+        project.rmdir()
+        outside.mkdir()
+        try:
+            project.symlink_to(outside, target_is_directory=True)
+        except OSError:
+            pytest.skip("Directory symlinks are unavailable")
     server = ts.server_module.Server(settings_path=config)
     server.bind()
     waker = ts._reset_dispatcher_for_tests()
@@ -1046,11 +1106,13 @@ def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeyp
         server.approve_project_folder(str(project), session_id=existing)
     before = server.agent_sessions()
 
-    def confirm(_gui, label, reason, *, directory, show_warning, **_kwargs):
+    def confirm(_gui, label, reason, *, directory, show_warning, cancel_event, **_kwargs):
         prompts.append((label, reason, directory, show_warning))
         if decision == "replaced":
-            project.rename(tmp_path / "original-project")
+            project.rename(workspace / "original-project")
             project.mkdir()
+        if decision == "cancelled":
+            cancel_event.set()
         return decision != "decline", False
 
     monkeypatch.setattr(ts.server_module.gui_approval, "confirm_agent_session", confirm)
@@ -1070,6 +1132,11 @@ def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeyp
             {"label": "Plate modeler", "reason": "Edit the plate", "path": str(project)},
             profile_token,
         )
+        if decision == "redirected":
+            assert result["structuredContent"]["error"]["code"] == "PATH_NOT_ALLOWED"
+            assert str(outside) not in repr(result)
+            assert not prompts and not server.agent_sessions()
+            return
         if decision != "approve":
             error = result["structuredContent"]["error"]
             assert error["code"] == "CONSENT_DENIED"
@@ -1079,6 +1146,7 @@ def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeyp
                     "decline": "declined",
                     "replaced": "target_changed",
                     "overlapping": "project_overlap",
+                    "cancelled": "cancelled",
                 }[decision]
             )
             assert server.agent_sessions() == before

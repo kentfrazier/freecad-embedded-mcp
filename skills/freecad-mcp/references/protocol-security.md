@@ -76,13 +76,17 @@ also need a working folder while grants are active. For
 
 In separate agent session mode, the FreeCAD operator creates a named session and provides a dedicated bearer token for the client configuration. `discover_capabilities` and `inspect_documents` return the authenticated `sessionId` and `sessionLabel`. Keep document names, grants, and results tied to that session. If the ID changes, call `inspect_documents` again before reusing a document name from an earlier turn. When the operator checks **Keep after restart**, the session keeps its identity and valid folder grants across server restarts. Reopen saved models by path if they are missing from the inventory.
 
-If the client lists only `request_agent_session`, it is connected with a session request token. Call that tool with an agent `label` and a short `reason`. If the user has asked for access to a specific project, include its absolute folder `path` so FreeCAD can approve the session and folder together. After FreeCAD approval, read the issued bearer from the protocol result’s `_meta["org.freecad-mcp/sessionToken"]` and configure it as the credential for model calls. Legacy clients initialize a new transport session with the issued credential. The resulting agent session starts temporary. The approved result includes `projectRoot` and `projectFolders` when the user granted a folder.
-
 An empty `projectFolders` list in this mode means the session needs an approved folder before it can open or create documents. Use `request_project_folder` when the user authorizes work on a project. If the model is missing from the scoped inventory and its file is in one of the session's approved folders, open it by path. Use structured tools for self-contained models. This mode disables submitted Python, new FreeCAD expressions and spreadsheet formulas, and models with cross-document links.
 
 When recovery is enabled, each named session writes checkpoints to
 `.freecad-mcp-recovery` inside its selected working folder. Shared mode uses
 the configured `recovery_directory`.
+
+### Session enrollment
+
+If the client lists only `request_agent_session`, it is connected with a session request token. This credential works only for enrollment in separate-session mode. Call the tool with an agent `label` and a short `reason`. If the user has authorized a project, include its absolute folder `path` so FreeCAD can approve the session and folder together.
+
+After FreeCAD approves, use `result._meta["org.freecad-mcp/sessionToken"]` as the bearer for model calls. For legacy transport, close the enrollment connection using its request credential and initialize a new session with the issued credential. The agent session starts temporary. The result includes `projectRoot` and `projectFolders` if the operator granted a folder. If the client cannot use result metadata or switch credentials, the operator can create a session and copy its token in **Manage Agent Sessions…**.
 
 ## Tasks and cancellation
 

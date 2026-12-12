@@ -14,6 +14,7 @@ never interpreted as v2 auto-start consent. Secrets are written atomically
 (temp file + ``os.replace``) with user-only permissions.
 """
 
+import hmac
 import json
 import os
 import re
@@ -56,6 +57,22 @@ class SettingsError(Exception):
 
 class SettingsWriteAfterPrune(SettingsError):
     """Saved grants changed before the settings update failed."""
+
+
+def connection_credential(settings) -> str:
+    """Return the shared bearer or a separate enrollment-only credential."""
+    network = bool(settings.get("remote_enabled"))
+    token = settings.get("token" if network else "local_token", "")
+    if not token or not settings.get("require_agent_sessions"):
+        return token
+    # The generated loopback secret also protects network enrollment when
+    # the operator supplies their own network bearer.
+    secret = settings.get("local_token", "")
+    if not secret:
+        return ""
+    purpose = b"freecad-mcp/session-request/v1/"
+    scope = b"network\0" + token.encode("utf-8") if network else b"loopback"
+    return "request_" + hmac.digest(secret.encode("ascii"), purpose + scope, "sha256").hex()
 
 
 def default_settings_path():
