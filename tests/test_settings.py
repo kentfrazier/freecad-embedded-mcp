@@ -403,3 +403,21 @@ def test_parse_allowed_networks_membership():
     assert ipaddress.ip_address("192.168.1.7") in networks[1]
     assert not any(ipaddress.ip_address("10.1.2.3") in network for network in networks)
     assert not any(ipaddress.ip_address("::1") in network for network in networks)
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_agent_session_mode_round_trips_and_allows_scoped_recovery(tmp_path, separate):
+    path = tmp_path / "settings.json"
+    settings = valid_settings(require_agent_sessions=separate, recovery_enabled=True)
+    if not separate:
+        settings["recovery_directory"] = str(tmp_path / "recovery")
+    save_settings(settings, path)
+    loaded = load_settings(path)
+    assert loaded["require_agent_sessions"] is separate
+    assert loaded["recovery_enabled"] is True
+    assert loaded["recovery_directory"] == settings.get("recovery_directory", "")
+
+
+def test_agent_session_mode_requires_a_boolean(tmp_path):
+    with pytest.raises(SettingsError, match="require_agent_sessions"):
+        save_settings(valid_settings(require_agent_sessions="true"), tmp_path / "settings.json")

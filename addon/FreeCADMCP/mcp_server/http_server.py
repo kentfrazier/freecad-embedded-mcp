@@ -10,7 +10,7 @@ Construction API::
 
     server = McpHTTPServer(
         dispatch,                    # (message, principal, connection_id) -> dict | StreamResponse
-        token="...",                 # bearer token required in either mode
+        token="...",                 # shared bearer token
         host="127.0.0.1",            # bind "0.0.0.0" when remote_enabled
         port=9876,                   # 0 binds an OS-assigned port; see .port
         allowed_ips="",              # peer allow-list; empty = any peer
@@ -25,8 +25,10 @@ Construction API::
 and returns the full JSON-RPC response dict, or a :class:`StreamResponse` for
 SSE replies. ``dispatch`` may raise ``protocol.ProtocolError``; the transport
 maps it to an HTTP status and wraps it as a JSON-RPC error response. The
-principal is a non-reversible fingerprint of the bearer token;
-``connection_id`` is unique per TCP connection.
+default principal is a non-reversible fingerprint of the bearer token. An
+optional ``authenticate`` callback resolves a bearer credential to a named
+principal or returns ``None`` to reject it. ``connection_id`` is unique per TCP
+connection.
 """
 
 import base64
@@ -285,6 +287,8 @@ class McpHTTPServer(http.server.ThreadingHTTPServer):
         dispatch,
         *,
         token=None,
+        authenticate=None,
+        principal_is_live=None,
         host="127.0.0.1",
         port=DEFAULT_PORT,
         allowed_ips="",
@@ -300,10 +304,11 @@ class McpHTTPServer(http.server.ThreadingHTTPServer):
         service_hook=None,
     ):
         """Validate mode configuration, bind the socket and build the legacy adapter."""
-        if not isinstance(token, str) or not token.strip():
+        self.authenticate = authenticate
+        if authenticate is None and (not isinstance(token, str) or not token.strip()):
             raise ValueError("MCP HTTP requires a non-empty bearer token")
         self.dispatch = dispatch
-        self._token = token.strip().encode("utf-8")
+        self._token = token.strip().encode("utf-8") if token else b""
         # Non-reversible principal fingerprint; never log the token itself.
         self.principal = "sha256:" + sha256(self._token).hexdigest()[:32]
         self.allowed_networks = parse_allowed_networks(allowed_ips)
@@ -332,7 +337,9 @@ class McpHTTPServer(http.server.ThreadingHTTPServer):
         # callback (imported locally to avoid an import cycle).
         from .legacy_protocol import LegacyProtocol
 
-        self.legacy = LegacyProtocol(dispatch, clock=time.monotonic)
+        self.legacy = LegacyProtocol(
+            dispatch, clock=time.monotonic, principal_is_live=principal_is_live
+        )
 
     def get_request(self):
         """Accept one connection and apply its platform write protection."""
@@ -676,7 +683,8 @@ class _McpRequestHandler(http.server.BaseHTTPRequestHandler):
             return self._reject_forbidden("Host header is not the loopback endpoint", close=True)
         if not self.server.remote_enabled and not self._origin_allowed():
             return self._reject_forbidden("Origin header is not allowed", close=True)
-        if not self._authorized():
+        principal = self._authenticated_principal()
+        if principal is None:
             return self._reject_unauthorized(close=True)
 
         if self.command == "POST":
@@ -698,7 +706,7 @@ class _McpRequestHandler(http.server.BaseHTTPRequestHandler):
             # transports explicitly allow GET 405.
             return self._send_json(405, None, extra_headers=(("Allow", "POST, DELETE"),))
         if self.command == "DELETE":
-            return self._handle_delete()
+            return self._handle_delete(principal)
         if self.command != "POST":
             return self._send_rpc_error(404, -32601, "Method not found.")
 
@@ -748,16 +756,14 @@ class _McpRequestHandler(http.server.BaseHTTPRequestHandler):
                     -32600,
                     "MCP-Session-Id is not accepted together with modern protocol metadata.",
                 )
-            return self._run_modern(message, lowered)
+            return self._run_modern(message, lowered, principal)
         if isinstance(message, list) and session_id is None:
             # JSON arrays are only valid as legacy 2025-03-26 batches;
             # modern validation supplies the envelope error.
-            return self._run_modern(message, lowered)
-        return self._emit_legacy_reply(
-            self.server.legacy.handle(message, lowered, self.server.principal)
-        )
+            return self._run_modern(message, lowered, principal)
+        return self._emit_legacy_reply(self.server.legacy.handle(message, lowered, principal))
 
-    def _run_modern(self, message, lowered):
+    def _run_modern(self, message, lowered, principal):
         """Validate and dispatch a modern-era message; notifications answer 202."""
         request_id = self._extract_request_id(message) if isinstance(message, dict) else None
         is_notification = isinstance(message, dict) and "id" not in message
@@ -771,7 +777,7 @@ class _McpRequestHandler(http.server.BaseHTTPRequestHandler):
             return self._send_json(202, None)
 
         try:
-            outcome = self.server.dispatch(validated, self.server.principal, self.connection_id)
+            outcome = self.server.dispatch(validated, principal, self.connection_id)
         except ProtocolError as exc:
             return self._send_protocol_error(exc, request_id)
         except Exception:
@@ -784,13 +790,13 @@ class _McpRequestHandler(http.server.BaseHTTPRequestHandler):
             return self._send_rpc_error(500, -32603, "Unexpected server error.")
         self._send_json(200, outcome)
 
-    def _handle_delete(self):
+    def _handle_delete(self, principal):
         """Explicit legacy session termination (204/404/400)."""
 
         session_id = self._lowered_headers().get("mcp-session-id")
         if session_id is None:
             return self._send_rpc_error(400, -32600, "An MCP-Session-Id header is required.")
-        if self.server.legacy.delete_session(session_id, self.server.principal):
+        if self.server.legacy.delete_session(session_id, principal):
             return self._send_json(204, None)
         return self._send_rpc_error(404, -32600, "unknown or expired MCP session")
 
@@ -863,18 +869,20 @@ class _McpRequestHandler(http.server.BaseHTTPRequestHandler):
         allowed = {f"http://{name}:{port}" for name in _LOOPBACK_HOSTS}
         return origin.strip().lower() in allowed
 
-    def _authorized(self):
-        """Compare bearer credentials against the token in constant time."""
+    def _authenticated_principal(self) -> str | None:
+        """Resolve the authenticated identity for this request."""
         auth = self.headers.get("Authorization")
         if not isinstance(auth, str):
-            return False
+            return None
         scheme, _, credentials = auth.partition(" ")
-        if scheme.lower() != "bearer" or not credentials:
-            return False
-        return hmac.compare_digest(
-            credentials.strip().encode("utf-8"),
-            self.server._token,
-        )
+        if scheme.lower() != "bearer" or not credentials.strip():
+            return None
+        candidate = credentials.strip().encode("utf-8")
+        if self.server.authenticate is not None:
+            return self.server.authenticate(candidate)
+        if hmac.compare_digest(candidate, self.server._token):
+            return self.server.principal
+        return None
 
     def _content_type_is_json(self):
         """Return True when the Content-Type media type is application/json."""

@@ -204,6 +204,14 @@ class _ActiveRequest:
     consent_waiter: _PendingElicitation | None = None
 
 
+_LEGACY_PRINCIPAL_SEPARATOR = ":legacy:"
+
+
+def authentication_principal(principal: str) -> str:
+    """Return the credential's principal without the consent-session suffix."""
+    return principal.partition(_LEGACY_PRINCIPAL_SEPARATOR)[0]
+
+
 @dataclass
 class _LegacySession:
     """Server-side state for one legacy client session."""
@@ -224,7 +232,7 @@ class _LegacySession:
     def dispatch_principal(self) -> str:
         """Session-bound principal so consent state cannot cross sessions."""
 
-        return f"{self.principal}:legacy:{self.session_id}"
+        return f"{self.principal}{_LEGACY_PRINCIPAL_SEPARATOR}{self.session_id}"
 
 
 class LegacyProtocol:
@@ -241,10 +249,12 @@ class LegacyProtocol:
         dispatch: Callable[[dict, str, Any], Any],
         *,
         clock: Callable[[], float] = time.monotonic,
+        principal_is_live: Callable[[str], bool] | None = None,
     ) -> None:
         """Adopt the modern dispatch callback and start with no sessions."""
         self._dispatch = dispatch
         self._clock = clock
+        self._principal_is_live = principal_is_live
         self._lock = threading.Lock()
         self._sessions: dict[str, _LegacySession] = {}
         self._inflight = 0
@@ -307,6 +317,17 @@ class LegacyProtocol:
         for waiter in waiters:
             waiter.event.set()
         return True
+
+    def revoke_principal(self, principal: str) -> None:
+        """End the transport sessions attached to a revoked agent credential."""
+        with self._lock:
+            session_ids = [
+                session.session_id
+                for session in self._sessions.values()
+                if session.principal == principal
+            ]
+        for session_id in session_ids:
+            self.delete_session(session_id, principal)
 
     def shutdown(self) -> None:
         """Prevent new work and wake every consent wait.
@@ -400,6 +421,20 @@ class LegacyProtocol:
         )
         session_id = secrets.token_urlsafe(32)
         with self._lock:
+            if self._shutdown:
+                return _error_reply(503, INTERNAL_ERROR, "The MCP server is stopping.")
+            # Revocation drops the credential before taking this adapter lock
+            # to remove sessions. Registration either sees the revoke or is
+            # included in that removal.
+            if self._principal_is_live is not None and not self._principal_is_live(principal):
+                return LegacyReply(
+                    401,
+                    error_response(
+                        ProtocolError(INVALID_REQUEST, "The agent session has ended."),
+                        message["id"],
+                    ),
+                    headers=(("WWW-Authenticate", "Bearer"),),
+                )
             self._prune_locked()
             if len(self._sessions) >= MAX_LEGACY_SESSIONS:
                 return _error_reply(503, INTERNAL_ERROR, SESSION_LIMIT_MESSAGE)

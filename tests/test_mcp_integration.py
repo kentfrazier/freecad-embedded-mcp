@@ -337,3 +337,110 @@ def test_apply_settings_toggles_run_script_over_real_http(wired_server):
     status, body, _response_headers = _read_json(_post(http, message, headers))
     assert status == 200
     assert "run_script" in [tool["name"] for tool in body["result"]["tools"]]
+
+
+def test_agent_credentials_scope_resources_across_connections(tmp_path, monkeypatch):
+    config = tmp_path / "settings.json"
+    config.write_text(
+        json.dumps(
+            {
+                "port": 0,
+                "allowed_roots": [str(tmp_path)],
+                "allow_scripts": True,
+                "require_agent_sessions": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    waker = ts._reset_dispatcher_for_tests()
+    transport = server._http
+
+    def request(token, method, params=None, target=None):
+        body, headers = _modern(method, 1, params)
+        if target is not None:
+            headers["Mcp-Name"] = target
+        return _read_json(_post(transport, body, {**headers, "Authorization": f"Bearer {token}"}))
+
+    def inventory(token):
+        uri = "freecad://documents"
+        status, body, _ = request(token, "resources/read", {"uri": uri}, uri)
+        assert status == 200
+        return json.loads(body["result"]["contents"][0]["text"])
+
+    try:
+        alpha = server.create_agent_session("Alpha")
+        beta = server.create_agent_session("Beta")
+        alpha_token = server.agent_session_token(alpha)
+        beta_token = server.agent_session_token(beta)
+        assert alpha_token != beta_token
+        shared_token = load_settings(config)["local_token"]
+        assert request(shared_token, "server/discover")[0] == 401
+        assert request(alpha, "server/discover")[0] == 401
+        for token, identity in ((alpha_token, alpha), (beta_token, beta)):
+            state = inventory(token)
+            assert state["sessionId"] == identity
+            assert state["projectFolders"] == state["documents"] == []
+            assert request(token, "server/discover")[1]["result"]["sessionId"] == identity
+            assert "run_script" not in {
+                tool["name"] for tool in request(token, "tools/list")[1]["result"]["tools"]
+            }
+
+        alpha_dir = tmp_path / "alpha"
+        beta_dir = tmp_path / "beta"
+        alpha_dir.mkdir()
+        beta_dir.mkdir()
+        server.approve_project_folder(str(alpha_dir), session_id=alpha)
+        server.approve_project_folder(str(beta_dir), session_id=beta)
+        docs = [ts.FakeDoc("Alpha"), ts.FakeDoc("Beta"), ts.FakeDoc("Desktop")]
+        monkeypatch.setitem(ts.FC_STATE, "documents", {doc.Name: doc for doc in docs})
+        monkeypatch.setitem(ts.FC_STATE, "active_document", docs[0])
+        for doc, session_id in zip(docs[:2], (alpha, beta), strict=True):
+            server.track_new_document(doc, project=server._current_project(session_id))
+
+        for token, identity, name, folder in (
+            (alpha_token, alpha, "Alpha", alpha_dir),
+            (beta_token, beta, "Beta", beta_dir),
+        ):
+            state = inventory(token)
+            assert state["sessionId"] == identity
+            assert state["projectFolders"] == [str(folder)]
+            assert [doc["name"] for doc in state["documents"]] == [name]
+            body, headers = _modern("tools/call", 2, {"name": "inspect_documents"})
+            payload = _read_sse(
+                _post(
+                    transport,
+                    body,
+                    {
+                        **headers,
+                        "Authorization": f"Bearer {token}",
+                        "Mcp-Name": "inspect_documents",
+                    },
+                )
+            )[-1]["result"]["structuredContent"]
+            assert [doc["name"] for doc in payload["documents"]] == [name]
+            assert payload["activeDocument"] == ("Alpha" if identity == alpha else None)
+            assert payload["sessionId"] == identity
+
+        legacy = _initialize("2025-11-25")
+        _, _, headers = _read_json(
+            _post(transport, legacy, {"Authorization": f"Bearer {alpha_token}"})
+        )
+        legacy_session = headers["mcp-session-id"]
+        status, _, _ = _read_json(
+            _post(
+                transport,
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                {"Authorization": f"Bearer {beta_token}", "Mcp-Session-Id": legacy_session},
+            )
+        )
+        assert status == 404
+
+        server.revoke_agent_session(alpha)
+        assert legacy_session not in transport.legacy._sessions
+        assert request(alpha_token, "server/discover")[0] == 401
+        assert inventory(beta_token)["sessionId"] == beta
+    finally:
+        server.stop()
+        waker.join()

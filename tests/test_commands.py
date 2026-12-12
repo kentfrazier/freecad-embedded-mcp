@@ -945,6 +945,13 @@ def test_manage_folders_approves_selects_and_revokes(tmp_path, monkeypatch):
     monkeypatch.setattr(commands.QtWidgets, "QListWidget", FolderList, raising=False)
     monkeypatch.setattr(commands.QtWidgets, "QListWidgetItem", Row, raising=False)
     monkeypatch.setattr(commands.QtWidgets, "QDialog", Dialog)
+
+    def show_manager(dialog, _server, refresh):
+        refresh()
+        dialog.exec()
+
+    monkeypatch.setattr(commands, "_new_manager_dialog", lambda _name: Dialog())
+    monkeypatch.setattr(commands, "_show_manager_dialog", show_manager)
     commands.ManageProjectFoldersCommand().Activated()
     assert server.project_restricted and server.project_root is None
     status = server.status()
@@ -1049,3 +1056,164 @@ def test_confirm_project_folder_explains_scope_in_plain_text(
         )
         == expected
     )
+
+
+@pytest.mark.parametrize(
+    ("saved", "running"), [(False, False), (True, True), (False, True), (True, False)]
+)
+def test_session_mode_restart_indicator_compares_saved_and_active_settings(
+    monkeypatch, saved, running
+):
+    monkeypatch.setattr(
+        commands, "load_settings", lambda: SAVED_SETTINGS | {"require_agent_sessions": saved}
+    )
+    controller = object.__new__(commands.McpUiController)
+    controller._settings = controller._load_settings()
+    status = _status(state="running")
+    status["connection"]["require_agent_sessions"] = running
+
+    assert ("Restart required" in controller._tooltip(status)) is (saved != running)
+
+
+def test_session_folder_overlap_is_reported_before_the_trust_prompt(tmp_path, monkeypatch):
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    )
+    server._state = "running"
+    owner = server.create_agent_session("Owner")
+    other = server.create_agent_session("Other")
+    server.approve_project_folder(str(tmp_path), session_id=owner)
+    dialog = FakeWidget()
+    monkeypatch.setattr(
+        commands.QtWidgets,
+        "QFileDialog",
+        types.SimpleNamespace(getExistingDirectory=lambda *_args: str(tmp_path)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        commands.gui_approval,
+        "confirm_project_folder",
+        lambda *_a, **_k: pytest.fail("overlapping folder prompted for trust"),
+    )
+
+    commands._approve_project_folder(server, dialog, other)
+
+    parent, _, message = FakeMessageBox.warnings[-1]
+    assert parent is dialog
+    assert "overlaps" in message
+    assert not server.project_status(other)["projectFolders"]
+
+
+def test_modeless_agent_manager_revokes_only_the_selected_session(monkeypatch):
+    server = server_module.Server(settings={"require_agent_sessions": True})
+    server._state = "running"
+    first, second = (server.create_agent_session(name) for name in ("First", "Second"))
+    monkeypatch.setattr(server_module, "_server", server)
+    window = _make_window(monkeypatch, [])
+    monkeypatch.setattr(window, "findChild", lambda *_a: None, raising=False)
+    monkeypatch.setattr(commands.QtCore.Qt, "UserRole", 32, raising=False)
+    monkeypatch.setattr(commands.QtCore.Qt, "WA_DeleteOnClose", 55, raising=False)
+    monkeypatch.setattr(
+        FakeWidget, "setToolTip", lambda self, text: setattr(self, "tip", text), raising=False
+    )
+    monkeypatch.setattr(FakeClipboard, "text", lambda: "", raising=False)
+    monkeypatch.setattr(FakeLayout, "addLayout", lambda *_a: None, raising=False)
+
+    class Dialog(FakeWidget):
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.finished = FakeSignal()
+            self.shown = False
+
+        def setObjectName(self, name):
+            self.name = name
+
+        def setAttribute(self, attribute):
+            assert attribute == commands.QtCore.Qt.WA_DeleteOnClose
+
+        def show(self):
+            self.shown = True
+
+        def reject(self):
+            self.finished.emit(0)
+
+    class SessionList(FakeWidget):
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.rows = []
+            self.selected = None
+            self.currentItemChanged = FakeSignal()
+
+        def setAccessibleName(self, _name):
+            pass
+
+        def currentItem(self):
+            return self.selected
+
+        def setCurrentItem(self, row):
+            previous, self.selected = self.selected, row
+            self.currentItemChanged.emit(row, previous)
+
+        def clear(self):
+            self.rows.clear()
+            self.setCurrentItem(None)
+
+    class Row:
+        def __init__(self, _label, sessions):
+            sessions.rows.append(self)
+
+        def setData(self, _role, session):
+            self.session = session
+
+        def data(self, _role):
+            return self.session
+
+    monkeypatch.setattr(commands.QtWidgets, "QDialog", Dialog)
+    monkeypatch.setattr(commands.QtWidgets, "QListWidget", SessionList, raising=False)
+    monkeypatch.setattr(commands.QtWidgets, "QListWidgetItem", Row, raising=False)
+    monkeypatch.setattr(commands.QtWidgets, "QVBoxLayout", lambda *_a: FakeLayout(), raising=False)
+
+    commands.ManageAgentSessionsCommand().Activated()
+    dialog = next(widget for widget in FakeWidget.instances if isinstance(widget, Dialog))
+    sessions = next(widget for widget in FakeWidget.instances if isinstance(widget, SessionList))
+    revoke = next(widget for widget in FakeWidget.instances if widget.text() == "Revoke Session")
+    timer = FakeTimer.instances[-1]
+    assert dialog.shown and timer.running
+    assert not revoke.isEnabled()
+    sessions.setCurrentItem(sessions.rows[0])
+    assert revoke.isEnabled() and "Immediately" in revoke.tip
+    revoke.clicked.emit()
+    assert server.agent_sessions() == [(second, "Second")]
+    assert first != second and len(sessions.rows) == 1
+
+    monkeypatch.setattr(server_module, "_server", None)
+    timer.timeout.emit()
+    assert not timer.running
+    assert dialog.name == ""
+
+
+def test_settings_restart_message_includes_deferred_recovery(monkeypatch):
+    server = ts.make_server()
+    server._state = "running"
+    monkeypatch.setattr(server_module, "_server", server)
+    monkeypatch.setattr(commands, "load_settings", lambda: dict(SAVED_SETTINGS))
+
+    class Dialog(FakeWidget):
+        def exec(self):
+            for widget in FakeWidget.instances:
+                if widget.text().startswith(
+                    (
+                        "Require separate agent sessions",
+                        "Create recovery copies before expensive features",
+                    )
+                ):
+                    widget.setChecked(True)
+            FakeDialogButtonBox.instances[-1].accepted.emit()
+
+    monkeypatch.setattr(commands.QtWidgets, "QDialog", Dialog)
+    commands.MCPSettingsCommand().Activated()
+    assert any(
+        "Restart the MCP server to apply:" in message and "recovery settings" in message
+        for message in ts.FakeConsole.messages
+    )
+    assert not server.settings.get("recovery_enabled")

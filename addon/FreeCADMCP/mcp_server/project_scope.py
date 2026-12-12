@@ -46,6 +46,12 @@ class ProjectScope:
     root: str | None = None
     revision: int = 0
     folders: tuple[FolderGrant, ...] = ()
+    session_id: str | None = None
+
+    @property
+    def restricted(self) -> bool:
+        """Named sessions with no grants still have a restricted scope."""
+        return self.session_id is not None or bool(self.folders)
 
     def retained_folders(self, current: ProjectScope) -> tuple[FolderGrant, ...]:
         """Keep only approvals whose original lifetime is still active."""

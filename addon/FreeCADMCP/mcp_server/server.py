@@ -29,22 +29,28 @@ import base64
 import binascii
 import concurrent.futures
 import copy
+import hmac
 import json
 import os
 import queue
+import secrets
 import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import FreeCAD
 import FreeCADGui
+from PySide import QtCore
 
 from mcp_server import gui_approval, gui_dispatch, topology_query
+from mcp_server.agent_documents import check_document_links, check_session_arguments
+from mcp_server.agent_paths import file_identity, folders_overlap, session_file_identity
 from mcp_server.http_server import McpHTTPServer, StreamResponse
+from mcp_server.legacy_protocol import authentication_principal
 from mcp_server.project_scope import FolderGrant as _FolderGrant
 from mcp_server.project_scope import ProjectScope as _ProjectScope
 from mcp_server.project_scope import path_in_root, resolve_project_path
@@ -207,7 +213,16 @@ _LIVE_SETTINGS_KEYS = (
 
 #: Settings captured once at bind; a saved change needs a server restart,
 #: so the active settings keep the bind-time value until then.
-_RESTART_SETTINGS_KEYS = ("port", "remote_enabled", "allowed_ips", "local_token", "token")
+_RESTART_SETTINGS_KEYS = (
+    "port",
+    "remote_enabled",
+    "allowed_ips",
+    "local_token",
+    "token",
+    "require_agent_sessions",
+)
+_MAX_AGENT_SESSIONS = 32
+_AGENT_PRINCIPAL_PREFIX = "agent:"
 
 
 def _tool_annotations(name: str) -> dict[str, bool]:
@@ -243,6 +258,7 @@ ASYNC_TIMEOUT_MIN_S = 1.0
 ASYNC_TIMEOUT_MAX_S = 3600.0
 
 _PREFLIGHT_TIMEOUT_S = 30.0
+_MIN_LINK_VISIBILITY_WAIT_S = 0.1
 _APPROVAL_TIMEOUT_S = 30.0
 _RESOURCE_READ_TIMEOUT_S = 10.0
 
@@ -375,15 +391,31 @@ def _check_freecad_version() -> None:
     raise RuntimeError(f"{requirement}; found {found}")
 
 
+# Ordinary value edits do not change dependency edges. Unknown property
+# kinds, expressions, and structural events still trigger a visibility check.
+_LINK_NEUTRAL_PROPERTY_TYPES = frozenset(
+    {
+        "App::PropertyAngle",
+        "App::PropertyBool",
+        "App::PropertyFloat",
+        "App::PropertyInteger",
+        "App::PropertyLength",
+        "App::PropertyPlacement",
+        "App::PropertyVector",
+        "Part::PropertyPartShape",
+    }
+)
+
+
 class _DocumentObserver:
     """Plain Python FreeCAD document observer (no invented superclass).
 
     Increments per-document generations on every needed document, object,
     change and save event, and publishes ``notifications/resources/updated``
     for ``freecad://documents`` to subscribers whose payload could change.
-    Callbacks never touch the GUI or the network: publishing only enqueues
-    onto bounded subscription queues, and every callback swallows errors so
-    FreeCAD's observer dispatch is never disturbed.
+    Callbacks only enqueue subscriber invalidations or defer owned-document
+    visibility checks to the next GUI turn. A source document can change
+    a target's backlinks without a callback on that target.
     """
 
     def __init__(self, server: Server) -> None:
@@ -392,15 +424,18 @@ class _DocumentObserver:
 
     def slotCreatedDocument(self, doc) -> None:
         """Bump the new document's generation and publish a resource update."""
-        self._server._on_document_event(doc, bump=True, publish=True)
+        self._server._queue_link_visibility_check()
+        self._server._on_document_event(doc, bump=True, publish=True, created=True)
 
     def slotDeletedDocument(self, doc) -> None:
         """Bump and publish the deletion, then retire cached supported-types provenance."""
-        # Deletion bumps the monotonic generation and publishes like any
-        # other change; the entry is retained so stale instances of the
-        # deleted document can never adopt or report a live identity.
-        self._server._on_document_event(doc, bump=True, publish=True)
-        self._server._invalidate_capabilities_for_document(doc)
+        # Retain the entry after pending updates finish. It keeps stale
+        # instances from adopting a new identity and preserves the generation
+        # across reopen. It also identifies a Revert on the same object.
+        self._server._queue_link_visibility_check()
+        self._server._on_document_event(doc, bump=True, publish=True, deleted=True)
+        if not self._server.require_agent_sessions:
+            self._server._invalidate_capabilities_for_document(doc)
 
     def slotRelabelDocument(self, doc) -> None:
         """Bump the relabeled document's generation and publish a resource update."""
@@ -418,7 +453,9 @@ class _DocumentObserver:
         """Bump the generation after a document recompute without publishing."""
         self._server._on_document_event(doc, bump=True, publish=False)
 
-    def _on_object_event(self, obj, *, publish: bool) -> None:
+    def _on_object_event(self, obj, *, publish: bool, check_links: bool = True) -> None:
+        if publish and check_links:
+            self._server._queue_link_visibility_check()
         try:
             doc = obj.Document
         except Exception:
@@ -437,8 +474,20 @@ class _DocumentObserver:
         """Bump the generation before an object change without publishing."""
         self._on_object_event(obj, publish=False)
 
-    def slotChangedObject(self, obj, _property_name) -> None:
-        """Bump the document's generation and publish a resource update."""
+    def slotChangedObject(self, obj, property_name) -> None:
+        """Record the change and reconcile links for properties that may carry them."""
+        check_links = True
+        if self._server.require_agent_sessions and property_name != "ExpressionEngine":
+            try:
+                check_links = (
+                    obj.getTypeIdOfProperty(property_name) not in _LINK_NEUTRAL_PROPERTY_TYPES
+                )
+            except Exception:
+                pass  # An unavailable property type cannot rule out a link change.
+        self._on_object_event(obj, publish=True, check_links=check_links)
+
+    def slotRemoveDynamicProperty(self, obj, _property_name) -> None:
+        """Reconcile the source and target after a dynamic property disappears."""
         self._on_object_event(obj, publish=True)
 
     def slotRecomputedObject(self, obj) -> None:
@@ -451,6 +500,7 @@ class _DocumentObserver:
 
     def slotFinishSaveDocument(self, doc, _filename) -> None:
         """Bump the generation and publish a resource update after a save."""
+        self._server._queue_link_visibility_check()
         self._server._on_document_event(doc, bump=True, publish=True)
         # Save As can move the probe source outside the grant that exposed it.
         if self._server.project_restricted:
@@ -458,10 +508,12 @@ class _DocumentObserver:
 
     def slotUndoDocument(self, doc) -> None:
         """Bump the generation and publish a resource update after an undo."""
+        self._server._queue_link_visibility_check()
         self._server._on_document_event(doc, bump=True, publish=True)
 
     def slotRedoDocument(self, doc) -> None:
         """Bump the generation and publish a resource update after a redo."""
+        self._server._queue_link_visibility_check()
         self._server._on_document_event(doc, bump=True, publish=True)
 
 
@@ -513,7 +565,52 @@ class _CapabilityProbe:
     snapshot: dict
     visibility: _ProjectVisibility
     epoch: int
+    link_epoch: int
     source_path: str | None
+    source_entry: _DocEntry | None = field(default=None, repr=False, compare=False)
+
+
+class _ProbeLinkVisibilityPending(ToolError):
+    """A link event needs a GUI visibility check before using a candidate."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            VALIDATION_FAILED,
+            "Linked document visibility changed. Retry the refresh.",
+            {"reason": "project_changed"},
+        )
+
+
+def _capability_deadline_error() -> ToolError:
+    return ToolError(
+        VALIDATION_FAILED,
+        "Capability refresh could not finish within its deadline. Retry the refresh.",
+        {"reason": "deadline_exceeded"},
+    )
+
+
+@dataclass
+class _AgentDiscovery:
+    """Session-local probe and generation, guarded by the capabilities lock."""
+
+    probe: _CapabilityProbe | None = None
+    epoch: int = 0
+
+
+@dataclass
+class _AgentSession:
+    label: str
+    token: str = field(repr=False)
+    project: _ProjectScope
+    discovery: _AgentDiscovery = field(default_factory=_AgentDiscovery)
+    revoked: threading.Event = field(default_factory=threading.Event, repr=False)
+
+
+def _agent_id(principal: str | None) -> str | None:
+    """Extract the application identity from a current or legacy principal."""
+    if principal is None or not principal.startswith(_AGENT_PRINCIPAL_PREFIX):
+        return None
+    return authentication_principal(principal).removeprefix(_AGENT_PRINCIPAL_PREFIX)
 
 
 class _ProjectContext:
@@ -537,7 +634,11 @@ class _ProjectContext:
 
     @property
     def project_restricted(self) -> bool:
-        return bool(self.project.folders)
+        return self.project.restricted
+
+    @property
+    def isolated_session(self) -> bool:
+        return self.project.session_id is not None
 
     def _record_path(self, path: str) -> None:
         if self.operation is not None and self.project_restricted:
@@ -587,6 +688,9 @@ class _ProjectContext:
 
     def track_new_document(self, doc: Any) -> None:
         self._server.track_new_document(doc, project=self.project)
+
+    def claim_opened_document(self, doc: Any) -> None:
+        self._server.claim_opened_document(doc, self.project)
 
 
 class _OpContext(_ProjectContext):
@@ -763,20 +867,24 @@ class _OpContext(_ProjectContext):
         return self.operation.checkpoint
 
 
-@dataclass
+@dataclass(eq=False)
 class _DocEntry:
     """Lifetime identity of one in-session document instance.
 
-    ``uid`` is a fresh UUID per document instance, so a closed document
-    reopened under the same ``Name`` can never validate stale identity- or
-    generation-bound tokens. ``generation`` is monotonic per name across
-    replacements and never resets to zero.
+    Each lifetime gets a fresh ``uid``. Revert starts a new lifetime when
+    FreeCAD emits document deletion and creation callbacks. With only
+    object callbacks, ``generation`` advances within the same lifetime.
+    Generations are monotonic per name. A retired entry can finish pending
+    observer updates but no longer identifies a live document.
     """
 
     uid: str
     instance: Any
     generation: int
     project_root: str | None = None
+    session_id: str | None = None
+    visible_to_session: bool = False
+    retired: bool = False
 
 
 class Server:
@@ -812,6 +920,8 @@ class Server:
         self._state = "stopped"  # stopped | starting | running | draining
         self._bound = False
         self._project = _ProjectScope()
+        self._agent_sessions: dict[str, _AgentSession] = {}
+        self.require_agent_sessions = bool(self.settings.get("require_agent_sessions", False))
         self._settings_lock = threading.Lock()
         self._http: McpHTTPServer | None = None
         self._observer: _DocumentObserver | None = None
@@ -840,6 +950,10 @@ class Server:
         )
         self._capabilities_epoch = 0
         self._capabilities_lock = threading.Lock()
+        self._owned_document_updates: dict[_DocEntry, tuple[str, bool]] = {}
+        self._owned_document_update_scheduled = False
+        self._link_visibility_epoch = 0
+        self._checked_link_visibility_epoch = 0
         #: Raw handler-output schemas (capture_view): the public schema
         #: publishes metadata only; the raw one still validates ``data``.
         self._raw_output_schemas: dict[str, dict] = {}
@@ -898,7 +1012,7 @@ class Server:
 
         if name != "run_script":
             return True
-        return bool(self.settings.get("allow_scripts", False))
+        return not self.require_agent_sessions and bool(self.settings.get("allow_scripts", False))
 
     def _checked_next_tool(self, name: str) -> str:
         """Return ``name`` when it is a registered, enabled tool name.
@@ -1021,7 +1135,7 @@ class Server:
                 # First sighting (e.g. open before observer registration).
                 entry = _DocEntry(uid=uuid.uuid4().hex, instance=doc, generation=0)
                 self._doc_entries[name] = entry
-            elif entry.instance is not doc:
+            elif entry.instance is not doc or entry.retired:
                 raise ToolError(
                     VALIDATION_FAILED,
                     f"document '{name}' is no longer the current instance",
@@ -1061,13 +1175,105 @@ class Server:
     @property
     def project_restricted(self) -> bool:
         """Whether shared project grants currently restrict this server."""
-        return bool(self._project.folders)
+        return self._project.restricted
+
+    # -- Named agent credentials and project grants ------------------------
+
+    def create_agent_session(self, label: str) -> str:
+        """Create a credential for one client from the local workbench."""
+        label = " ".join(label.split())
+        if not 1 <= len(label) <= 80:
+            raise ToolError(VALIDATION_FAILED, "Enter a session name of 1 to 80 characters.")
+        with self._state_lock:
+            if not self.require_agent_sessions or self._state != "running":
+                raise ToolError(SERVER_BUSY, "Start the MCP server with separate sessions enabled.")
+            if len(self._agent_sessions) >= _MAX_AGENT_SESSIONS:
+                raise ToolError(SERVER_BUSY, "Revoke a session before creating another.")
+            if any(
+                session.label.casefold() == label.casefold()
+                for session in self._agent_sessions.values()
+            ):
+                raise ToolError(VALIDATION_FAILED, "Use a distinct name for each agent session.")
+            session_id = uuid.uuid4().hex
+            self._agent_sessions[session_id] = _AgentSession(
+                label, secrets.token_urlsafe(32), _ProjectScope(session_id=session_id)
+            )
+        return session_id
+
+    def agent_sessions(self) -> list[tuple[str, str]]:
+        """Return IDs and labels for the local session manager."""
+        with self._state_lock:
+            return [(identity, session.label) for identity, session in self._agent_sessions.items()]
+
+    def agent_session_token(self, session_id: str) -> str:
+        return self._require_agent_session(session_id).token
+
+    def _require_agent_session(self, session_id: str) -> _AgentSession:
+        session = self._agent_sessions.get(session_id)
+        if session is None:
+            raise ToolError(CONSENT_DENIED, "The agent session has ended.")
+        return session
+
+    def revoke_agent_session(self, session_id: str) -> None:
+        """Revoke the credential and cancel only that session's outstanding work."""
+        # Subscription admission follows this order too. Release these locks
+        # before entering the legacy adapter, whose admission rechecks liveness.
+        with self._subscription_admission_lock, self._state_lock, self._ops_lock:
+            session = self._agent_sessions.pop(session_id, None)
+            if session is None:
+                return
+            session.revoked.set()
+            for op in self._ops.values():
+                if op.project.session_id == session_id:
+                    op.cancel_event.set()
+            self._registry.close_matching(lambda principal: _agent_id(principal) == session_id)
+        if self._http is not None:
+            self._http.legacy.revoke_principal(f"{_AGENT_PRINCIPAL_PREFIX}{session_id}")
+
+    def _authenticate_agent(self, candidate: bytes) -> str | None:
+        with self._state_lock:
+            for session_id, session in self._agent_sessions.items():
+                if hmac.compare_digest(candidate, session.token.encode("ascii")):
+                    return f"{_AGENT_PRINCIPAL_PREFIX}{session_id}"
+        return None
+
+    def _agent_principal_is_live(self, principal: str) -> bool:
+        with self._state_lock:
+            return self._state == "running" and _agent_id(principal) in self._agent_sessions
+
+    def _project_for_principal(self, principal: str) -> _ProjectScope:
+        if not self.require_agent_sessions:
+            return self._project
+        session = self._agent_sessions.get(_agent_id(principal))
+        if session is None:
+            raise ProtocolError(INVALID_REQUEST, "The agent session has ended.")
+        return session.project
+
+    def _current_project(self, session_id: str | None) -> _ProjectScope:
+        if session_id is not None:
+            return self._require_agent_session(session_id).project
+        if self.require_agent_sessions:
+            raise ToolError(CONSENT_DENIED, "Select an agent session.")
+        return self._project
+
+    def project_status(self, session_id: str | None) -> dict:
+        project = self._current_project(session_id)
+        return {
+            "projectRoot": project.root,
+            "projectFolders": [grant.root for grant in project.folders],
+        }
 
     def _retained_folders(self, project: _ProjectScope) -> tuple[_FolderGrant, ...]:
-        return project.retained_folders(self._project)
+        try:
+            return project.retained_folders(self._current_project(project.session_id))
+        except ToolError:
+            return ()
 
     def _request_project_is_valid(self, project: _ProjectScope) -> bool:
-        return project.is_valid_for(self._project)
+        try:
+            return project.is_valid_for(self._current_project(project.session_id))
+        except ToolError:
+            return False
 
     def _project_contains(self, path: str, project: _ProjectScope) -> bool:
         return any(path_in_root(path, grant.root) for grant in self._retained_folders(project))
@@ -1106,10 +1312,11 @@ class Server:
         self,
         approved_directory: str,
         *,
+        session_id: str | None = None,
         approved_operation: _Operation | None = None,
         expected_project: _ProjectScope | None = None,
     ) -> _ProjectScope:
-        """Add a local GUI grant and return the committed scope."""
+        """Add a grant on the GUI thread and update native document visibility."""
         roots = self._capture_allowed_roots()
         if self.project_folder(approved_directory, roots=roots) != approved_directory:
             raise ToolError(
@@ -1117,27 +1324,36 @@ class Server:
                 "The project folder changed. Approve it again.",
                 {"reason": "folder_target_changed"},
             )
+        checked_grants = self.check_project_folder_available(approved_directory, session_id)
         with self._state_lock, self._ops_lock:
-            self._check_project_change(approved_operation, expected_project)
+            self._check_project_change(session_id, approved_operation, expected_project)
             if roots.configured != self._configured_roots():
                 raise ToolError(
                     CONSENT_DENIED,
                     "Allowed roots changed. Approve the folder again.",
                     {"reason": "allowed_roots_changed"},
                 )
-            current = self._project
+            current = self._current_project(session_id)
             if any(grant.root == approved_directory for grant in current.folders):
                 return current
+            if not self._other_session_grants(session_id) <= checked_grants:
+                raise ToolError(
+                    CONSENT_DENIED,
+                    "Agent folder grants changed. Request approval again.",
+                    {"reason": "project_changed"},
+                )
             project = current.with_folders((*current.folders, _FolderGrant(approved_directory)))
             self._change_project(project, approved_operation=approved_operation)
-        self._registry.publish_resource_updated(DOCUMENTS_RESOURCE_URI)
+        self._publish_grant_change(session_id)
         return project
 
-    def revoke_project_folder(self, directory: str | None = None) -> None:
-        """Remove one grant, or end all project access when no folder is given."""
+    def revoke_project_folder(
+        self, directory: str | None = None, *, session_id: str | None = None
+    ) -> None:
+        """Remove grants and update native document visibility on the GUI thread."""
         with self._state_lock, self._ops_lock:
-            self._check_project_change()
-            current = self._project
+            self._check_project_change(session_id)
+            current = self._current_project(session_id)
             folders = tuple(
                 grant
                 for grant in current.folders
@@ -1146,13 +1362,13 @@ class Server:
             if folders == current.folders:
                 return
             self._change_project(current.with_folders(folders))
-        self._registry.publish_resource_updated(DOCUMENTS_RESOURCE_URI)
+        self._publish_grant_change(session_id)
 
-    def set_working_folder(self, directory: str) -> None:
+    def set_working_folder(self, directory: str, *, session_id: str | None = None) -> None:
         """Change the relative-path base for future requests within the approved set."""
         with self._state_lock, self._ops_lock:
-            self._check_project_change()
-            current = self._project
+            self._check_project_change(session_id)
+            current = self._current_project(session_id)
             try:
                 project = current.with_working_folder(directory)
             except ValueError as exc:
@@ -1160,7 +1376,50 @@ class Server:
             if project is current:
                 return
             self._change_project(project)
-        self._registry.publish_resource_updated(DOCUMENTS_RESOURCE_URI)
+        self._publish_documents_updated(session_id)
+
+    def _other_session_grants(self, session_id: str | None) -> frozenset[_FolderGrant]:
+        """Snapshot other grants under state and operation locks, including draining work."""
+        if not self.require_agent_sessions:
+            return frozenset()
+        projects = [session.project for session in self._agent_sessions.values()]
+        projects.extend(op.project for op in self._ops.values())
+        return frozenset(
+            grant
+            for project in projects
+            if project.session_id != session_id
+            for grant in project.folders
+        )
+
+    def check_project_folder_available(
+        self, directory: str, session_id: str | None
+    ) -> frozenset[_FolderGrant]:
+        """Check physical folder overlap outside the locks used to commit grants."""
+        with self._state_lock, self._ops_lock:
+            grants = self._other_session_grants(session_id)
+        if grants:
+            try:
+                overlap = folders_overlap(directory, {grant.root for grant in grants})
+            except OSError as exc:
+                try:
+                    FreeCAD.Console.PrintWarning(
+                        f"[MCP] Could not verify folder grant {exc.filename or directory!r}: "
+                        f"{exc.strerror or type(exc).__name__}\n"
+                    )
+                except Exception:
+                    pass  # A console failure must not send the filesystem error to the client.
+                raise ToolError(
+                    PATH_NOT_ALLOWED,
+                    "Could not verify a folder grant. The FreeCAD Report view identifies it.",
+                    {"reason": "folder_identity_unavailable"},
+                ) from None
+            if overlap:
+                raise ToolError(
+                    CONSENT_DENIED,
+                    "This folder overlaps another agent session or its draining work.",
+                    {"reason": "project_overlap"},
+                )
+        return grants
 
     def _check_approval_active(self, operation: _Operation) -> None:
         if operation.cancel_event.is_set():
@@ -1170,6 +1429,7 @@ class Server:
 
     def _check_project_change(
         self,
+        session_id: str | None,
         operation: _Operation | None = None,
         expected_project: _ProjectScope | None = None,
     ) -> None:
@@ -1178,7 +1438,9 @@ class Server:
             raise ToolError(SERVER_BUSY, "Start the MCP server before selecting a project.")
         if operation is not None:
             self._check_approval_active(operation)
-        if expected_project is not None and expected_project is not self._project:
+        if expected_project is not None and expected_project is not self._current_project(
+            session_id
+        ):
             raise ToolError(
                 CONSENT_DENIED,
                 "The project folders changed during approval. Request approval again.",
@@ -1189,7 +1451,10 @@ class Server:
         self, project: _ProjectScope, *, approved_operation: _Operation | None = None
     ) -> None:
         """Commit a validated scope under the state and operation locks."""
-        self._project = project
+        if project.session_id is None:
+            self._project = project
+        else:
+            self._require_agent_session(project.session_id).project = project
         self._cancel_out_of_scope_operations(approved_operation)
 
     def _cancel_out_of_scope_operations(self, approved_operation: _Operation | None = None) -> None:
@@ -1205,9 +1470,30 @@ class Server:
 
     def track_new_document(self, doc: Any, *, project: _ProjectScope | None = None) -> None:
         """Assign an untitled document to the working folder that created it."""
-        root = (project or self._project).root
-        if root is not None:
-            self._live_doc_entry(doc).project_root = root
+        project = project or self._project
+        if project.root is not None:
+            entry = self._live_doc_entry(doc)
+            entry.project_root = project.root
+            entry.session_id = project.session_id
+            if project.session_id is not None:
+                entry.visible_to_session = True
+                self._publish_documents_updated(project.session_id)
+
+    def claim_opened_document(self, doc: Any, project: _ProjectScope) -> None:
+        """Associate a successfully opened file with its authenticated agent."""
+        if project.session_id is None:
+            return
+        entry = self._live_doc_entry(doc)
+        if entry.session_id not in (None, project.session_id):
+            raise ToolError(DOCUMENT_NOT_FOUND, "This document belongs to a different session.")
+        path = self._project_document_path(doc)
+        if path is None:
+            raise ToolError(DOCUMENT_NOT_FOUND, "The opened document has no approved path.")
+        self.canonical_path(path, project=project)
+        check_document_links(doc)
+        entry.session_id = project.session_id
+        entry.visible_to_session = True
+        self._publish_documents_updated(project.session_id)
 
     def _project_document_location(self, doc: Any) -> str | None:
         """Read the native file name or the folder assigned to an untitled document."""
@@ -1224,14 +1510,21 @@ class Server:
         """Check saved paths or the native identity of a project-created untitled document."""
         project = project or self._project
         if not project.folders:
-            return True
+            return not project.restricted
         if doc is None:
             return False
         try:
+            if (
+                project.session_id is not None
+                and self._live_doc_entry(doc).session_id != project.session_id
+            ):
+                return False
             path = self._project_document_path(doc)
             if path is None:
                 return False
             self.canonical_path(path, project=project)
+            if project.session_id is not None:
+                check_document_links(doc)
             return True
         except (ToolError, AttributeError, ReferenceError, RuntimeError):
             return False
@@ -1283,6 +1576,8 @@ class Server:
         if not isinstance(path, str) or not path:
             raise ToolError(VALIDATION_FAILED, "path must be a non-empty string")
         project = project or self._project
+        if project.session_id is not None and not project.folders:
+            raise ToolError(PATH_NOT_ALLOWED, "Request approval for a project folder first.")
         resolved = os.path.expanduser(path)
         if project.folders:
             try:
@@ -1291,14 +1586,51 @@ class Server:
                 if project.root is None:
                     raise _working_folder_required(str(exc), path=path) from exc
                 raise ToolError(PATH_NOT_ALLOWED, str(exc), {"path": path}) from exc
-        real = self._allowed_path(resolved, recovery=recovery and not project.folders)
-        if project.folders and not self._project_contains(real, project):
+        real = self._allowed_path(resolved, recovery=recovery and not project.restricted)
+        if project.restricted and not self._project_contains(real, project):
             raise ToolError(
                 PATH_NOT_ALLOWED,
                 f"path is outside the approved project folders: {path}",
                 {"path": real},
             )
+        if project.session_id is not None:
+            self._guard_session_file(real, project.session_id)
         return real
+
+    def _guard_session_file(self, path: str, session_id: str) -> None:
+        """Refuse file aliases and files still held open by another session."""
+        try:
+            identity = session_file_identity(path)
+            for doc in self.App.listDocuments().values():
+                try:
+                    entry = self._live_doc_entry(doc)
+                except ToolError:
+                    # Ownership can be unavailable as the native document reloads.
+                    entry = None
+                if entry is not None and entry.session_id in (None, session_id):
+                    continue
+                # Revoking a credential leaves its document ownership intact.
+                filename = str(doc.FileName or "")
+                if not filename:
+                    continue
+                same_file = os.path.normcase(os.path.realpath(filename)) == os.path.normcase(path)
+                if not same_file and identity is not None:
+                    try:
+                        same_file = file_identity(os.stat(filename)) == identity
+                    except FileNotFoundError:
+                        pass
+                if same_file:
+                    raise ToolError(
+                        PATH_NOT_ALLOWED,
+                        "This file belongs to another agent session.",
+                        {"reason": "file_owned_by_another_session"},
+                    )
+        except OSError as exc:
+            raise ToolError(
+                PATH_NOT_ALLOWED,
+                "Could not verify file ownership.",
+                {"reason": "file_identity_unavailable"},
+            ) from exc
 
     def file_fingerprint(self, path: Any) -> dict | None:
         """Stat identity of ``path``; ``None`` when it cannot be statted."""
@@ -1342,41 +1674,233 @@ class Server:
     # Document observer wiring
     # ------------------------------------------------------------------
 
-    def _on_document_event(self, doc: Any, *, bump: bool, publish: bool) -> None:
-        """Observer callback: generation bump + replacement detection.
-
-        A document event for a different instance under a known name means
-        that document was closed and reopened: the entry is replaced with a
-        fresh lifetime UUID while the generation counter continues
-        monotonically. Deleted documents keep their entry (with its final
-        generation), so stale instances fail identity lookups and no
-        generation ever resets to zero.
-        """
+    def _on_document_event(
+        self,
+        doc: Any,
+        *,
+        bump: bool,
+        publish: bool,
+        created: bool = False,
+        deleted: bool = False,
+    ) -> None:
+        """Track document lifetimes and keep each name's generation monotonic."""
 
         try:
             name = doc.Name
         except Exception:
-            return  # a dying document may not answer; never break FreeCAD
-        with self._doc_lock:
+            if not deleted:
+                return
+            # Native teardown can invalidate the wrapper before its name is read.
+            with self._doc_lock:
+                name = next(
+                    (key for key, entry in self._doc_entries.items() if entry.instance is doc),
+                    None,
+                )
+            if name is None:
+                return
+        replaced = None
+        # Cache readers must see retirement even before the deferred GUI pass.
+        with self._capabilities_lock, self._doc_lock:
             entry = self._doc_entries.get(name)
             if entry is None:
                 entry = _DocEntry(uid=uuid.uuid4().hex, instance=doc, generation=0)
                 self._doc_entries[name] = entry
             elif entry.instance is not doc:
+                if deleted:
+                    return
                 # Same-name reopen: new lifetime identity, monotonic count.
+                if not entry.retired:
+                    replaced = entry
+                    replaced.retired = True
                 entry = _DocEntry(
                     uid=uuid.uuid4().hex,
                     instance=doc,
                     generation=entry.generation + 1,
                 )
                 self._doc_entries[name] = entry
+            elif entry.retired:
+                if not created:
+                    return
+                # FreeCAD's Revert emits delete and create on the same object.
+                # Start a fresh lifetime while preserving that document's owner.
+                entry = replace(
+                    entry,
+                    uid=uuid.uuid4().hex,
+                    visible_to_session=False,
+                    retired=False,
+                )
+                self._doc_entries[name] = entry
+            if deleted:
+                entry.retired = True
             if bump:
                 entry.generation += 1
-        if publish:
-            try:
-                self._registry.publish_resource_updated(DOCUMENTS_RESOURCE_URI)
-            except Exception:
-                pass  # observer callbacks must never raise into FreeCAD
+        try:
+            if replaced is not None and replaced.session_id is not None:
+                self._queue_owned_document_update(name, replaced, invalidate=True)
+            if publish:
+                session_id = entry.session_id
+                if session_id is None and not self.require_agent_sessions:
+                    self._publish_documents_updated(None)
+                elif session_id is not None:
+                    self._queue_owned_document_update(name, entry, invalidate=bump)
+        except Exception:
+            pass  # observer callbacks must never raise into FreeCAD
+
+    def _queue_owned_document_update(
+        self, name: str, entry: _DocEntry, *, invalidate: bool
+    ) -> None:
+        """Queue a document update, keeping activation separate from model changes."""
+        with self._state_lock, self._capabilities_lock:
+            session = self._agent_sessions.get(entry.session_id)
+            if session is None:
+                return
+            if invalidate:
+                session.discovery.epoch += 1
+            previous = self._owned_document_updates.get(entry)
+            self._owned_document_updates[entry] = (
+                name,
+                invalidate or bool(previous and previous[1]),
+            )
+        self._schedule_owned_document_updates()
+
+    def _queue_link_visibility_check(self) -> None:
+        """Defer checks for potential backlink changes to a single GUI pass."""
+        if not self.require_agent_sessions:
+            return
+        with self._state_lock, self._capabilities_lock:
+            if not self._agent_sessions:
+                return
+            self._link_visibility_epoch += 1
+        self._schedule_owned_document_updates()
+
+    def _schedule_owned_document_updates(self) -> None:
+        with self._capabilities_lock:
+            if self._owned_document_update_scheduled:
+                return
+            if (
+                not self._owned_document_updates
+                and self._checked_link_visibility_epoch == self._link_visibility_epoch
+            ):
+                return
+            self._owned_document_update_scheduled = True
+        try:
+            QtCore.QTimer.singleShot(0, self._flush_owned_document_updates)
+        except Exception:
+            # Keep pending work so the next observer event can schedule it again.
+            with self._capabilities_lock:
+                self._owned_document_update_scheduled = False
+
+    def _open_documents_for_observer(self) -> dict:
+        try:
+            return self.App.listDocuments()
+        except Exception:
+            return {}
+
+    def _owned_document_location(
+        self, doc: Any, entry: _DocEntry, project: _ProjectScope
+    ) -> str | None:
+        """Read native document scope on the GUI thread, outside server locks."""
+        if entry.retired:
+            return None
+        try:
+            if doc is entry.instance and self.document_in_scope(doc, project=project):
+                return self._project_document_location(doc)
+        except Exception:
+            pass  # Native objects can disappear during document teardown.
+        return None
+
+    def _flush_owned_document_updates(self) -> None:
+        """Check each affected document once on the GUI thread after observer callbacks."""
+        with self._capabilities_lock:
+            updates = dict(self._owned_document_updates)
+            link_epoch = self._link_visibility_epoch
+            check_targets = link_epoch != self._checked_link_visibility_epoch
+        notify = set()
+        try:
+            documents = self._open_documents_for_observer()
+            entries = {entry: name for entry, (name, _) in updates.items()}
+            if check_targets:
+                with self._doc_lock:
+                    for name, entry in self._doc_entries.items():
+                        if entry.session_id is not None and (
+                            name in documents or entry.visible_to_session
+                        ):
+                            entries.setdefault(entry, name)
+            for entry, name in entries.items():
+                session_id = entry.session_id
+                with self._state_lock:
+                    session = self._agent_sessions.get(session_id)
+                    project = session.project if session is not None else None
+                if project is None:
+                    continue
+                source_path = self._owned_document_location(documents.get(name), entry, project)
+                with self._state_lock, self._capabilities_lock:
+                    current = self._agent_sessions.get(session_id)
+                    if current is not session or current.project is not project:
+                        continue
+                    visible = source_path is not None
+                    visibility_changed = visible != entry.visible_to_session
+                    if visibility_changed and not visible and not entry.retired:
+                        session.discovery.epoch += 1
+                    if visibility_changed or (visible and entry in updates):
+                        notify.add(session_id)
+                    entry.visible_to_session = visible
+                    probe = session.discovery.probe
+                    if probe and probe.source_entry is entry:
+                        if not visible:
+                            session.discovery.probe = None
+                        elif probe.source_path != source_path:
+                            session.discovery.probe = replace(probe, source_path=source_path)
+        finally:
+            with self._capabilities_lock:
+                for key, update in updates.items():
+                    if self._owned_document_updates.get(key) is update:
+                        self._owned_document_updates.pop(key)
+                self._checked_link_visibility_epoch = link_epoch
+                self._owned_document_update_scheduled = False
+            self._schedule_owned_document_updates()
+        for session_id in notify:
+            self._publish_documents_updated(session_id)
+
+    def _publish_grant_change(self, session_id: str | None) -> None:
+        """Refresh the observer baseline before notifying clients of a GUI grant edit."""
+        if session_id is not None:
+            with self._state_lock:
+                session = self._agent_sessions.get(session_id)
+                project = session.project if session is not None else None
+            if project is None:
+                return
+            documents = self._open_documents_for_observer()
+            with self._doc_lock:
+                owned = [
+                    (name, entry)
+                    for name, entry in self._doc_entries.items()
+                    if entry.session_id == session_id
+                ]
+            visible = [
+                (
+                    entry,
+                    self._owned_document_location(documents.get(name), entry, project) is not None,
+                )
+                for name, entry in owned
+            ]
+            with self._state_lock:
+                if (
+                    self._agent_sessions.get(session_id) is not session
+                    or session.project is not project
+                ):
+                    return
+                for entry, in_scope in visible:
+                    entry.visible_to_session = in_scope
+        self._publish_documents_updated(session_id)
+
+    def _publish_documents_updated(self, session_id: str | None) -> None:
+        if session_id is None:
+            self._registry.publish_resource_updated(DOCUMENTS_RESOURCE_URI)
+        else:
+            self._registry.publish_resource_updated(
+                DOCUMENTS_RESOURCE_URI, matches=lambda principal: _agent_id(principal) == session_id
+            )
 
     def _invalidate_capabilities_for_document(self, doc: Any, *, saved: bool = False) -> None:
         """Retire a closed or moved probe source without exposing its former name."""
@@ -1435,13 +1959,14 @@ class Server:
         failures (those are complete isError results); raises
         :class:`ProtocolError` for protocol-level failures only."""
 
+        project = self._project_for_principal(principal)
         method = validated["method"]
         if method == "server/discover":
-            return self._dispatch_discover(validated)
+            return self._dispatch_discover(validated, project)
         if method == "tools/list":
             return self._dispatch_tools_list(validated)
         if method == "tools/call":
-            return self._dispatch_tools_call(validated, principal, connection_id)
+            return self._dispatch_tools_call(validated, principal, connection_id, project)
         if method == "tasks/get":
             return self._dispatch_tasks_get(validated, principal)
         if method == "tasks/update":
@@ -1453,12 +1978,12 @@ class Server:
         if method == "resources/list":
             return self._dispatch_resources_list(validated)
         if method == "resources/read":
-            return self._dispatch_resources_read(validated)
+            return self._dispatch_resources_read(validated, project)
         raise ProtocolError(METHOD_NOT_FOUND, f"unknown method: {method}")
 
     # -- discovery / tools list (GUI independent, cached responses) ------
 
-    def _dispatch_discover(self, validated: dict) -> dict:
+    def _dispatch_discover(self, validated: dict, project: _ProjectScope) -> dict:
         """Answer ``server/discover`` from the cache or a GUI refresh when requested."""
         params = validated.get("params") or {}
         unknown = set(params) - {"refresh", "document", "_meta"}
@@ -1487,10 +2012,10 @@ class Server:
                     )
                 ),
             )
-        project = self._project
         if refresh is not True:
             # GUI-independent: the latest successful immutable cache.
             payload = self._discover_payload(self._capability_snapshot(project), None)
+            self._add_session_metadata(payload, project)
             return _with_caching(
                 _rpc_result(validated["id"], complete_result(payload)),
                 CACHE_PRIVATE,
@@ -1498,12 +2023,14 @@ class Server:
         snapshot, refresh_error = self._refresh_capabilities(document, project=project)
         if refresh_error is None:
             payload = self._discover_payload(snapshot, None)
+            self._add_session_metadata(payload, project)
             # Live document data: ttl 0, private scope.
             return _with_caching(
                 _rpc_result(validated["id"], complete_result(payload)),
                 CACHE_PRIVATE,
             )
         payload = self._discover_payload(self._capability_snapshot(project), refresh_error)
+        self._add_session_metadata(payload, project)
         payload["gui"] = _gui_health_snapshot()
         return _with_caching(_rpc_result(validated["id"], complete_result(payload)), CACHE_PRIVATE)
 
@@ -1518,7 +2045,7 @@ class Server:
         freecad_snapshot = {
             key: value for key, value in snapshot.items() if key != "supportedTypesDocument"
         }
-        freecad_snapshot["scriptingEnabled"] = bool(self.settings.get("allow_scripts", False))
+        freecad_snapshot["scriptingEnabled"] = self._tool_enabled("run_script")
         freecad_snapshot["recoveryEnabled"] = bool(self.settings.get("recovery_enabled", False))
         return {
             "supportedVersions": [SUPPORTED_PROTOCOL_VERSION],
@@ -1533,19 +2060,32 @@ class Server:
             "refreshError": refresh_error,
         }
 
+    def _wait_for_capability_work(
+        self, fn: Callable[[], Any], timeout: float, cancel_event: threading.Event | None = None
+    ) -> Any:
+        outcome = gui_dispatch.dispatch_to_gui(
+            fn,
+            timeout=timeout,
+            operation_name="discover:refresh",
+            cancel_event=cancel_event,
+            on_finished=lambda _outcome: self._maybe_finish_draining(),
+        )
+        if outcome.error is not None:
+            if outcome.stuck is not None:
+                raise _stuck_tool_error(outcome)
+            raise ToolError(
+                GUI_DISPATCH_FAILED,
+                f"capability refresh failed: {outcome.error}",
+                {"traceback": outcome.traceback} if outcome.traceback else None,
+            )
+        return outcome.value
+
     def _refresh_capabilities(
         self, document: str | None, *, project: _ProjectScope | None = None
     ) -> tuple[dict, dict | None]:
-        """Refresh the static capability snapshot on the GUI thread.
-
-        The GUI callable only returns a candidate (or a structured
-        ToolError payload); the waiting caller publishes it under the
-        capabilities lock ONLY after a successful Outcome, so a late
-        result from a timed-out dispatch can never reach the cache. A
-        failed refresh leaves the cache untouched.
-        """
-
+        """Commit a probe only after its GUI work succeeds and its scope is verified."""
         project = project or self._project
+        deadline = self._clock() + _PREFLIGHT_TIMEOUT_S
 
         def candidate() -> _CapabilityProbe | ToolError:
             try:
@@ -1556,42 +2096,45 @@ class Server:
         with self._direct_gui_scope("discover:refresh") as rejection:
             if rejection is not None:
                 return {}, {"code": GUI_DISPATCH_FAILED, "message": rejection.error}
-            outcome = gui_dispatch.dispatch_to_gui(
-                candidate,
-                timeout=_PREFLIGHT_TIMEOUT_S,
-                operation_name="discover:refresh",
-                on_finished=lambda _outcome: self._maybe_finish_draining(),
-            )
-            if outcome.error is not None:
-                if outcome.stuck is not None:
-                    stuck_error = _stuck_tool_error(outcome)
-                    return {}, {
-                        "code": stuck_error.code,
-                        "message": stuck_error.message,
-                        "details": stuck_error.details,
-                    }
-                error: dict = {
-                    "code": GUI_DISPATCH_FAILED,
-                    "message": f"capability refresh failed: {outcome.error}",
-                }
-                if outcome.traceback:
-                    error["details"] = {"traceback": outcome.traceback}
-                return {}, error
-            probe = outcome.value
-            if not isinstance(probe, (_CapabilityProbe, ToolError)):
-                return {}, {
-                    "code": GUI_DISPATCH_FAILED,
-                    "message": "capability refresh returned an invalid snapshot",
-                }
             try:
+                probe = self._wait_for_capability_work(candidate, _PREFLIGHT_TIMEOUT_S)
                 if isinstance(probe, ToolError):
                     raise probe
-                return self._publish_capability_probe(probe, project), None
+                if not isinstance(probe, _CapabilityProbe):
+                    raise ToolError(
+                        GUI_DISPATCH_FAILED, "capability refresh returned an invalid snapshot"
+                    )
+                return self._accept_capability_probe(probe, project, deadline), None
             except ToolError as exc:
                 error = {"code": exc.code, "message": exc.message}
                 if exc.details is not None:
                     error["details"] = exc.details
                 return {}, error
+
+    def _accept_capability_probe(
+        self,
+        probe: _CapabilityProbe,
+        project: _ProjectScope,
+        deadline: float,
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
+        """Commit after at most one extra GUI pass to settle link visibility."""
+        try:
+            return self._publish_capability_probe(
+                probe, project, deadline_mono=deadline, cancel_event=cancel_event
+            )
+        except _ProbeLinkVisibilityPending:
+            remaining = deadline - self._clock()
+            # A nearly expired read must not mark the whole GUI stuck while
+            # running an ordinary, already scheduled visibility pass.
+            if remaining < _MIN_LINK_VISIBILITY_WAIT_S:
+                raise _capability_deadline_error() from None
+            self._wait_for_capability_work(
+                self._flush_owned_document_updates, remaining, cancel_event
+            )
+            return self._publish_capability_probe(
+                probe, project, deadline_mono=deadline, cancel_event=cancel_event
+            )
 
     def _configured_roots(self) -> tuple[str, ...]:
         return tuple(self.settings.get("allowed_roots") or ())
@@ -1639,29 +2182,42 @@ class Server:
 
     @staticmethod
     def _capability_source_in_scope(
-        snapshot: dict, source_path: str | None, visibility: _ProjectVisibility
+        snapshot: dict,
+        source_path: str | None,
+        visibility: _ProjectVisibility,
+        *,
+        isolated: bool = False,
     ) -> bool:
         """Check the source file's current location without reading FreeCAD objects."""
-        if not visibility.folders or snapshot.get("supportedTypesDocument") is None:
+        if not visibility.folders:
             return True
         if source_path is None:
-            return False
+            return snapshot.get("supportedTypesDocument") is None
         # Keep the original native path so a redirect along it can invalidate
         # discovery just as it would change the live document inventory.
         try:
             path = os.path.realpath(source_path)
-        except OSError:
+            if isolated:
+                session_file_identity(path)
+        except (OSError, ToolError):
             return False
         return any(path_in_root(path, root) for root in visibility.roots.resolved) and any(
             path_in_root(path, grant.root) for grant in visibility.folders
         )
+
+    def _capability_epoch(self, project: _ProjectScope) -> int:
+        """Read the matching probe generation under the server locks."""
+        if project.session_id is None:
+            return self._capabilities_epoch
+        return self._require_agent_session(project.session_id).discovery.epoch
 
     def _probe_capabilities(self, project: _ProjectScope, document: str | None) -> _CapabilityProbe:
         """Probe the admitted scope on the GUI thread and record its visibility policy."""
         roots = self._capture_allowed_roots()
         with self._state_lock, self._capabilities_lock:
             visibility = self._checked_project_visibility(project, roots)
-            epoch = self._capabilities_epoch
+            epoch = self._capability_epoch(project)
+            link_epoch = self._link_visibility_epoch
         if document is not None:
             doc = self.require_document(document, project=project)
         else:
@@ -1672,37 +2228,93 @@ class Server:
         )
         snapshot = (
             _capture_static_capabilities(fallback_document=False)
-            if doc is None and project.folders
+            if doc is None and project.restricted
             else _capture_static_capabilities(doc)
         )
-        return _CapabilityProbe(snapshot, visibility, epoch, source_path)
+        source_entry = (
+            self._live_doc_entry(doc)
+            if doc is not None and project.session_id is not None
+            else None
+        )
+        return _CapabilityProbe(snapshot, visibility, epoch, link_epoch, source_path, source_entry)
 
-    def _publish_capability_probe(self, probe: _CapabilityProbe, project: _ProjectScope) -> dict:
+    def _check_probe_visibility(
+        self,
+        probe: _CapabilityProbe,
+        project: _ProjectScope,
+        roots: _AllowedRoots,
+        source_visible: bool,
+    ) -> None:
+        """Check a verified source and scope while the state lock is held."""
+        self._require_unchanged_visibility(project, probe.visibility, roots)
+        if not source_visible:
+            raise ToolError(
+                CONSENT_DENIED,
+                "The probe document is no longer visible. Retry the refresh.",
+                {"reason": "project_changed"},
+            )
+
+    def _publish_capability_probe(
+        self,
+        probe: _CapabilityProbe,
+        project: _ProjectScope,
+        *,
+        deadline_mono: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
         """Publish a successful probe only if its source is still in scope."""
         roots = self._capture_allowed_roots()
         source_visible = self._capability_source_in_scope(
-            probe.snapshot, probe.source_path, probe.visibility
+            probe.snapshot,
+            probe.source_path,
+            probe.visibility,
+            isolated=project.session_id is not None,
         )
+        snapshot = copy.deepcopy(probe.snapshot)
         with self._state_lock, self._capabilities_lock:
-            self._require_unchanged_visibility(project, probe.visibility, roots)
-            if not source_visible:
+            if self._bound and self._state != "running":
+                raise ToolError(
+                    GUI_DISPATCH_FAILED,
+                    f"Capability refresh could not be published. MCP server is {self._state}.",
+                    {"reason": "server_not_running"},
+                )
+            if cancel_event is not None and cancel_event.is_set():
                 raise ToolError(
                     CONSENT_DENIED,
-                    "The probe document is no longer visible. Retry the refresh.",
-                    {"reason": "project_changed"},
+                    "Capability refresh cancelled.",
+                    {"reason": "cancelled"},
                 )
-            if probe.epoch != self._capabilities_epoch:
+            if deadline_mono is not None and self._clock() >= deadline_mono:
+                raise _capability_deadline_error()
+            self._check_probe_visibility(probe, project, roots, source_visible)
+            source_entry = probe.source_entry
+            if probe.epoch != self._capability_epoch(project) or (
+                source_entry is not None and source_entry.retired
+            ):
                 raise ToolError(
                     VALIDATION_FAILED, "Open documents changed during the probe. Retry the refresh."
                 )
-            if probe.visibility == self._project_visibility(self._project, roots):
-                self._static_capabilities = probe.snapshot
-                self._capabilities_visibility = probe.visibility
-                self._capabilities_source_path = probe.source_path
-        return copy.deepcopy(probe.snapshot)
+            if source_entry is not None and probe.link_epoch != self._link_visibility_epoch:
+                if self._checked_link_visibility_epoch != self._link_visibility_epoch:
+                    raise _ProbeLinkVisibilityPending()
+                # The observer may already have marked this source hidden before
+                # the probe observed it. Matching epochs alone are insufficient.
+                self._check_probe_visibility(probe, project, roots, source_entry.visible_to_session)
+            current = self._current_project(project.session_id)
+            if probe.visibility == self._project_visibility(current, roots):
+                if project.session_id is None:
+                    self._static_capabilities = probe.snapshot
+                    self._capabilities_visibility = probe.visibility
+                    self._capabilities_source_path = probe.source_path
+                else:
+                    self._require_agent_session(project.session_id).discovery.probe = probe
+        return snapshot
 
     def _capability_snapshot(self, project: _ProjectScope | None = None) -> dict:
         """Reuse document-derived data only within the visibility policy that produced it."""
+        project = project or self._project
+        if project.session_id is not None:
+            return self._session_capability_snapshot(project)
         with self._capabilities_lock:
             snapshot = self._static_capabilities
             visibility = self._capabilities_visibility
@@ -1713,7 +2325,6 @@ class Server:
         roots = self._capture_allowed_roots()
         source_visible = self._capability_source_in_scope(snapshot, source_path, visibility)
         with self._state_lock, self._capabilities_lock:
-            project = project or self._project
             if (
                 # A save, close, or another refresh can supersede what we checked.
                 epoch != self._capabilities_epoch
@@ -1726,6 +2337,41 @@ class Server:
                 snapshot = self._without_document_types(snapshot)
         return copy.deepcopy(snapshot)
 
+    def _session_capability_snapshot(self, project: _ProjectScope) -> dict:
+        """Read the named agent's probe, with only static facts as fallback."""
+        session_id = project.session_id
+        with self._state_lock, self._capabilities_lock:
+            session = self._agent_sessions.get(session_id)
+            cache = session.discovery if session is not None else None
+            probe = cache.probe if cache is not None else None
+            if probe is None:
+                snapshot = self._static_capabilities
+                return copy.deepcopy(self._without_document_types(snapshot)) if snapshot else {}
+            epoch = cache.epoch
+            link_epoch = self._link_visibility_epoch
+        roots = self._capture_allowed_roots()
+        snapshot = probe.snapshot
+        source_visible = self._capability_source_in_scope(
+            snapshot, probe.source_path, probe.visibility, isolated=True
+        )
+        with self._state_lock, self._capabilities_lock:
+            source_entry = probe.source_entry
+            update = self._owned_document_updates.get(source_entry)
+            if (
+                cache.probe is not probe
+                or cache.epoch != epoch
+                or link_epoch != self._link_visibility_epoch
+                or link_epoch != self._checked_link_visibility_epoch
+                or (source_entry is not None and source_entry.retired)
+                or (update is not None and update[1])
+                or not source_visible
+                or not self._request_project_is_valid(project)
+                or roots.configured != self._configured_roots()
+                or self._project_visibility(project, roots) != probe.visibility
+            ):
+                snapshot = self._without_document_types(snapshot)
+        return copy.deepcopy(snapshot)
+
     def _dispatch_tools_list(self, validated: dict) -> dict:
         """Return the enabled tool definitions, privately cached (ttl 0)."""
         payload = {"tools": [dict(d) for d in self._tool_defs if self._tool_enabled(d["name"])]}
@@ -1734,37 +2380,29 @@ class Server:
         # restart that disables scripting.
         return _with_caching(_rpc_result(validated["id"], complete_result(payload)), CACHE_PRIVATE)
 
-    def _tool_discover_capabilities(self, ctx: Any, arguments: dict) -> dict:
-        """The private snapshot tool: no nested GUI dispatch, ever.
-
-        Without ``refresh`` this answers from the published cache and stays
-        GUI-independent. With ``refresh: true`` it runs on the GUI thread
-        already (the server routes it through the ordinary blocking call),
-        so it captures the static snapshot DIRECTLY — a
-        ``_refresh_capabilities`` call here would nest a GUI dispatch —
-        and publishes it under the capabilities lock exactly like the
-        startup/discover refresh path does.
-        """
-
-        project = ctx.project
+    def _tool_discover_capabilities(self, ctx: Any, arguments: dict) -> dict | _CapabilityProbe:
+        """Return cached facts or carry a private probe out of the GUI job."""
         if arguments.get("refresh") is True:
-            capabilities = self._publish_capability_probe(
-                self._probe_capabilities(project, None), project
-            )
-        else:
-            capabilities = self._capability_snapshot(project)
+            return self._probe_capabilities(ctx.project, None)
+        return self._discovery_tool_payload(
+            ctx.project, arguments, self._capability_snapshot(ctx.project)
+        )
+
+    def _discovery_tool_payload(
+        self, project: _ProjectScope, arguments: dict, capabilities: dict
+    ) -> dict:
+        """Project discovery into the validated tool response shape."""
         if arguments.get("detail", "compact") == "full":
             projection = capabilities
         else:
             projection = _compact_capabilities(capabilities)
         # Settings-derived flags are part of every discovery projection, not
         # of the cached static snapshot they are merged into.
-        projection["scriptingEnabled"] = bool(self.settings.get("allow_scripts", False))
+        projection["scriptingEnabled"] = self._tool_enabled("run_script")
         projection["recoveryEnabled"] = bool(self.settings.get("recovery_enabled", False))
-        return {
-            "capabilities": projection,
-            "gui": _gui_health_snapshot(),
-        }
+        result = {"capabilities": projection, "gui": _gui_health_snapshot()}
+        self._add_session_metadata(result, project)
+        return result
 
     def _handle_inspect_documents(self, ctx: Any, arguments: dict) -> dict:
         """Read-only inventory of the open documents (GUI thread).
@@ -1815,14 +2453,25 @@ class Server:
         self._add_project_metadata(result, project, visibility.folders)
         return result
 
-    @staticmethod
+    def agent_session_label(self, session_id: str) -> str:
+        session = self._require_agent_session(session_id)
+        return f"{session.label} ({session_id[:8]})"
+
+    def _add_session_metadata(self, result: dict, project: _ProjectScope) -> None:
+        if project.session_id is not None:
+            session = self._agent_sessions.get(project.session_id)
+            if session is not None:
+                result["sessionId"] = project.session_id
+                result["sessionLabel"] = session.label
+
     def _add_project_metadata(
-        result: dict, project: _ProjectScope, folders: tuple[_FolderGrant, ...]
+        self, result: dict, project: _ProjectScope, folders: tuple[_FolderGrant, ...]
     ) -> None:
         """Describe the same grants used to produce the result."""
+        self._add_session_metadata(result, project)
         if project.root is not None and any(path_in_root(project.root, f.root) for f in folders):
             result["projectRoot"] = project.root
-        if folders:
+        if folders or project.session_id is not None:
             result["projectFolders"] = [grant.root for grant in folders]
 
     def suppress_project_trust_warning(self) -> None:
@@ -1841,27 +2490,33 @@ class Server:
             raise ToolError(VALIDATION_FAILED, "Explain why the project folder is needed.")
         directory = self.project_folder(path)
         admitted = ctx.project
+        session_id = admitted.session_id
         with self._state_lock:
             self._check_project(admitted)
             self._check_approval_active(ctx.operation)
             folders = self._retained_folders(admitted)
             covered = any(path_in_root(directory, grant.root) for grant in folders)
             if not covered:
-                self._check_project_change(ctx.operation, admitted)
+                self._check_project_change(session_id, ctx.operation, admitted)
         committed = admitted
         if not covered:
+            self.check_project_folder_available(directory, session_id)
             approved, suppress_warning = gui_approval.confirm_project_folder(
                 self.Gui,
                 directory,
                 reason=reason,
                 show_warning=self.settings.get("show_project_trust_warning", True),
+                session_label=self.agent_session_label(session_id) if session_id else None,
                 cancel_event=ctx.cancel_event,
                 timeout_s=min(_APPROVAL_TIMEOUT_S, ctx.deadline_mono - self._clock()),
             )
             if approved is not True:
                 raise ToolError(CONSENT_DENIED, "FreeCAD approval declined", {"reason": "declined"})
             committed = self.approve_project_folder(
-                directory, approved_operation=ctx.operation, expected_project=admitted
+                directory,
+                session_id=session_id,
+                approved_operation=ctx.operation,
+                expected_project=admitted,
             )
             if suppress_warning:
                 try:
@@ -1878,7 +2533,7 @@ class Server:
     # -- tools/call -------------------------------------------------------
 
     def _dispatch_tools_call(
-        self, validated: dict, principal: str, connection_id: Any
+        self, validated: dict, principal: str, connection_id: Any, project: _ProjectScope
     ) -> dict | StreamResponse:
         """Validate one tools/call, run consent, then route to the task or blocking path."""
         params = validated["params"]
@@ -1916,7 +2571,11 @@ class Server:
         validate_schema(arguments, definition["inputSchema"])
 
         request_id = validated["id"]
-        project = self._project
+        if project.session_id is not None:
+            try:
+                check_session_arguments(name, arguments)
+            except ToolError as exc:
+                return _rpc_result(request_id, self._error_result(exc))
         if name == "discover_capabilities" and arguments.get("refresh") is not True:
             # GUI-independent by design: answered from the startup snapshot
             # even while the GUI thread is stuck on other work. A refresh
@@ -2154,6 +2813,8 @@ class Server:
         """Check the active grant or GUI decision against the current target."""
         project = ctx.project
         self._check_project(project)
+        if name == "new_document" and project.session_id is not None and not project.folders:
+            raise ToolError(PATH_NOT_ALLOWED, "Request approval for a project folder first.")
         if target is None or not target.get("requires_consent"):
             return
 
@@ -2184,6 +2845,10 @@ class Server:
             message = current.get("message") or "Confirm this operation."
             if document_name is not None and name in {"import_model", "export"}:
                 message = f"Document: {document_name}\n\n{message}"
+            if project.session_id is not None:
+                message = (
+                    f"Agent session: {self.agent_session_label(project.session_id)}\n\n{message}"
+                )
             approved = gui_approval.confirm_operation(
                 self.Gui,
                 message,
@@ -2481,7 +3146,7 @@ class Server:
                     cancel_event=op.cancel_event,
                     on_finished=lambda _outcome: self._release_operation_on_outcome(op, _outcome),
                 )
-                result = self._blocking_result(name, outcome, op)
+                result = self._blocking_result(name, arguments, outcome, op)
             except ProtocolError as exc:
                 # Infrastructure failure (e.g. schema-violating output):
                 # a JSON-RPC error, never a fabricated tool result.
@@ -2522,7 +3187,7 @@ class Server:
             on_disconnect=None if is_legacy else on_disconnect,
         )
 
-    def _blocking_result(self, name: str, outcome: Any, op: _Operation) -> dict:
+    def _blocking_result(self, name: str, arguments: dict, outcome: Any, op: _Operation) -> dict:
         """Convert one dispatch outcome into the wire tool result.
 
         A retained async Future (FEM) is flattened here: the SSE response
@@ -2541,13 +3206,8 @@ class Server:
             if isinstance(value, ToolError):
                 self._merge_receipt(value, op.checkpoint)
                 return self._error_result(value)
-            if name == "discover_capabilities" and isinstance(value, dict):
-                # The handler captured GUI health mid-flight, while its own
-                # job was still the active dispatch. That job has finalized
-                # before the waiter resolves (health finish precedes future
-                # resolution), so recapture here: the response reports the
-                # dispatcher as it stands after this operation completed.
-                value["gui"] = _gui_health_snapshot()
+            if name == "discover_capabilities" and isinstance(value, _CapabilityProbe):
+                return self._finish_discovery_tool_refresh(value, arguments, op)
             return self._validated_tool_result(name, value)
         error = outcome.error
         if outcome.stuck is not None:
@@ -2557,6 +3217,23 @@ class Server:
             tool_exc = ToolError(GUI_DISPATCH_FAILED, error, details)
         self._merge_receipt(tool_exc, op.checkpoint)
         return self._error_result(tool_exc)
+
+    def _finish_discovery_tool_refresh(
+        self, probe: _CapabilityProbe, arguments: dict, op: _Operation
+    ) -> dict:
+        """Validate the tool result and accept its cache write on the worker."""
+        result = self._validated_tool_result(
+            op.name,
+            self._discovery_tool_payload(op.project, arguments, copy.deepcopy(probe.snapshot)),
+        )
+        with self._direct_gui_scope("tools/call:discover_capabilities") as rejection:
+            if rejection is not None:
+                return self._error_result(ToolError(GUI_DISPATCH_FAILED, rejection.error))
+            try:
+                self._accept_capability_probe(probe, op.project, op.deadline_mono, op.cancel_event)
+            except ToolError as exc:
+                return self._error_result(exc)
+        return result
 
     def _merge_receipt(self, error: ToolError, receipt: dict | None) -> None:
         """Report a published checkpoint on a failed operation.
@@ -2854,7 +3531,12 @@ class Server:
         """Publish one task status notification, never breaking finalization."""
         try:
             snapshot = self._task_store.snapshot(task_id, principal=principal)
-            self._registry.publish_task_status(snapshot)
+            if self.require_agent_sessions:
+                self._registry.publish_task_status(
+                    snapshot, matches=lambda owner: owner == principal
+                )
+            else:
+                self._registry.publish_task_status(snapshot)
         except Exception:
             pass  # notification delivery must never break finalization
 
@@ -3022,20 +3704,28 @@ class Server:
                 # from an unknown one.
                 self._task_store.get(task_id, principal=principal)
         with self._subscription_admission_lock:
-            if len(self._registry) >= MAX_SUBSCRIPTIONS:
-                raise ToolError(
-                    SERVER_BUSY,
-                    "Too many active subscriptions; close one and retry",
-                    {"reason": "subscription_limit", "limit": MAX_SUBSCRIPTIONS},
+            project = self._project_for_principal(principal)
+            with self._state_lock:
+                session = self._agent_sessions.get(project.session_id)
+                if self._state == "draining" or (self._bound and self._state != "running"):
+                    raise ProtocolError(INVALID_REQUEST, "The MCP server is stopping.")
+                if project.session_id is not None and session is None:
+                    raise ProtocolError(INVALID_REQUEST, "The agent session has ended.")
+                revoked = session.revoked if session is not None else None
+                if len(self._registry) >= MAX_SUBSCRIPTIONS:
+                    raise ToolError(
+                        SERVER_BUSY,
+                        "Too many active subscriptions; close one and retry",
+                        {"reason": "subscription_limit", "limit": MAX_SUBSCRIPTIONS},
+                    )
+                subscription = self._registry.register(
+                    connection_id,
+                    subscription_id,
+                    notifications,
+                    principal=principal,
                 )
-            subscription = self._registry.register(
-                connection_id,
-                subscription_id,
-                notifications,
-                principal=principal,
-            )
         return StreamResponse(
-            _SubscriptionStream(subscription),
+            _SubscriptionStream(subscription, revoked),
             on_disconnect=subscription.close,
         )
 
@@ -3056,7 +3746,7 @@ class Server:
         # Live document data: ttl 0, private scope.
         return _with_caching(_rpc_result(validated["id"], complete_result(payload)), CACHE_PRIVATE)
 
-    def _dispatch_resources_read(self, validated: dict) -> dict:
+    def _dispatch_resources_read(self, validated: dict, project: _ProjectScope) -> dict:
         """Read the live document inventory as JSON through one GUI dispatch."""
         uri = validated["params"].get("uri")
         if uri != DOCUMENTS_RESOURCE_URI:
@@ -3065,7 +3755,6 @@ class Server:
                 f"invalid parameters: unknown resource uri: {uri}",
                 {"uri": uri},
             )
-        project = self._project
         with self._direct_gui_scope("resources/read:freecad://documents") as rejection:
             if rejection is not None:
                 raise ProtocolError(INTERNAL_ERROR, rejection.error)
@@ -3178,7 +3867,9 @@ class Server:
     def _capture_static_capabilities(self, document: Any = None) -> None:
         """Capture and store the static capability snapshot on the GUI thread."""
         roots = self._capture_allowed_roots()
-        snapshot = _capture_static_capabilities(document)
+        snapshot = _capture_static_capabilities(
+            document, fallback_document=not self.require_agent_sessions
+        )
         with self._state_lock, self._capabilities_lock:
             self._static_capabilities = snapshot
             self._capabilities_visibility = self._project_visibility(self._project, roots)
@@ -3201,13 +3892,17 @@ class Server:
             settings = self.settings
             remote = bool(settings.get("remote_enabled", False))
             token = self.connection_token()
-            if not token:
+            if not token and not self.require_agent_sessions:
                 raise RuntimeError("MCP HTTP requires a bearer token")
             self._capture_static_capabilities()
             gui_dispatch.initialize()
             self._http = McpHTTPServer(
                 self.dispatch,
                 token=token,
+                authenticate=self._authenticate_agent if self.require_agent_sessions else None,
+                principal_is_live=self._agent_principal_is_live
+                if self.require_agent_sessions
+                else None,
                 host="0.0.0.0" if remote else "127.0.0.1",
                 port=settings["port"],
                 allowed_ips=settings.get("allowed_ips", ""),
@@ -3263,6 +3958,7 @@ class Server:
                 was_running = False
             else:
                 self._state = "draining"
+                self._agent_sessions.clear()
                 self._project = self._project.with_folders(())
                 self._shutdown_in_progress = True
                 was_running = True
@@ -3324,7 +4020,8 @@ class Server:
                 "allowed_ips": str(self.settings.get("allowed_ips", "")),
                 "allowed_roots": [str(root) for root in self.settings.get("allowed_roots") or []],
                 "configured_port": self.settings.get("port"),
-                "allow_scripts": bool(self.settings.get("allow_scripts", False)),
+                "allow_scripts": self._tool_enabled("run_script"),
+                "require_agent_sessions": self.require_agent_sessions,
                 "recovery_enabled": bool(self.settings.get("recovery_enabled", False)),
                 "recovery_directory": str(self.settings.get("recovery_directory", "")),
             },
@@ -3332,6 +4029,8 @@ class Server:
 
     def connection_token(self) -> str:
         """Return the active credential for the native Connection Details dialog."""
+        if self.require_agent_sessions:
+            return ""
         settings = self.settings
         key = "token" if settings.get("remote_enabled") else "local_token"
         return settings.get(key, "")
@@ -3342,7 +4041,7 @@ class Server:
         return frozenset(name for name in self._definitions if self._tool_enabled(name))
 
     def apply_settings(self, new_settings: Mapping[str, Any]) -> dict:
-        """Adopt saved settings on a running server without a restart.
+        """Adopt saved settings on the GUI thread and report pending restart changes.
 
         Live-tier keys take effect immediately because the request path
         reads them from ``self.settings`` per request. Restart-tier keys
@@ -3360,6 +4059,25 @@ class Server:
             for key in _RESTART_SETTINGS_KEYS:
                 if key in old:
                     active[key] = old[key]
+            active["require_agent_sessions"] = self.require_agent_sessions
+            deferred = set()
+            if (
+                not self.require_agent_sessions
+                and new_settings.get("require_agent_sessions")
+                and new_settings.get("recovery_enabled")
+                and not os.path.isabs(
+                    os.path.expanduser(str(new_settings.get("recovery_directory") or ""))
+                )
+            ):
+                # The saved named-session mode can create its own recovery
+                # directory. Shared-mode checkpoints still use the current settings.
+                for key in ("recovery_enabled", "recovery_directory"):
+                    if old.get(key) != new_settings.get(key):
+                        deferred.add(key)
+                    if key in old:
+                        active[key] = old[key]
+                    else:
+                        active.pop(key, None)
             roots_changed = old.get("allowed_roots") != active.get("allowed_roots")
             roots = (
                 tuple(
@@ -3373,13 +4091,18 @@ class Server:
                 previous = self._enabled_tool_names()
                 self.settings = active
                 if roots_changed:
-                    project = self._project
-                    folders = tuple(
-                        grant
-                        for grant in project.folders
-                        if any(path_in_root(grant.root, root) for root in roots)
-                    )
-                    self._change_project(project.with_folders(folders))
+                    projects = [
+                        self._project,
+                        *(session.project for session in self._agent_sessions.values()),
+                    ]
+                    for project in projects:
+                        folders = tuple(
+                            grant
+                            for grant in project.folders
+                            if any(path_in_root(grant.root, root) for root in roots)
+                        )
+                        if folders != project.folders:
+                            self._change_project(project.with_folders(folders))
                     with self._capabilities_lock:
                         self._capabilities_epoch += 1
                         if self._static_capabilities:
@@ -3391,12 +4114,20 @@ class Server:
         if changed_tools:
             self._registry.publish_tools_list_changed()
         if roots_changed:
-            self._registry.publish_resource_updated(DOCUMENTS_RESOURCE_URI)
+            if self.require_agent_sessions:
+                for session_id, _label in self.agent_sessions():
+                    self._publish_grant_change(session_id)
+            else:
+                self._publish_documents_updated(None)
         applied = sorted(
-            key for key in _LIVE_SETTINGS_KEYS if old.get(key) != new_settings.get(key)
+            key
+            for key in _LIVE_SETTINGS_KEYS
+            if old.get(key) != active.get(key)
+            and (key != "allow_scripts" or not self.require_agent_sessions)
         )
         restart = sorted(
-            key for key in _RESTART_SETTINGS_KEYS if old.get(key) != new_settings.get(key)
+            deferred
+            | {key for key in _RESTART_SETTINGS_KEYS if old.get(key) != new_settings.get(key)}
         )
         return {"applied": applied, "restartRequired": restart}
 
@@ -3413,18 +4144,29 @@ class _SubscriptionStream:
     are dropped), which would hang the stream forever.
     """
 
-    __slots__ = ("_subscription",)
+    __slots__ = ("_revoked", "_subscription")
 
-    def __init__(self, subscription: Any) -> None:
+    def __init__(self, subscription: Any, revoked: threading.Event | None = None) -> None:
         """Hold one subscription as this stream's message source."""
         self._subscription = subscription
+        self._revoked = revoked
+
+    def _discard_if_revoked(self) -> bool:
+        if self._revoked is None or not self._revoked.is_set():
+            return False
+        self._subscription.close(discard_pending=True)
+        return True
 
     def get(self, timeout: float | None = None) -> Any:
-        """Map closure to end-of-stream and poll timeouts to ``queue.Empty`` keepalives."""
+        """Return an event or end a stream whose credential has been revoked."""
+        if self._discard_if_revoked():
+            return None
         try:
             message = self._subscription.receive(timeout=timeout)
         except SubscriptionClosed:
-            return None  # normal end of stream after close/final/overflow
+            return None
+        if self._discard_if_revoked():
+            return None
         if message is None:
             # Still open and the poll timed out: transport keepalive.
             raise queue.Empty
@@ -3977,6 +4719,8 @@ def _discover_definition() -> dict:
         "outputSchema": {
             "type": "object",
             "properties": {
+                "sessionId": {"type": "string"},
+                "sessionLabel": {"type": "string"},
                 "capabilities": {
                     "anyOf": [_COMPACT_CAPABILITIES_SCHEMA, _FULL_CAPABILITIES_SCHEMA],
                 },
@@ -3999,6 +4743,8 @@ def _inspect_documents_definition() -> dict:
             "the document is open. Use reload_document only to refresh from disk. "
             "When project folders are approved, projectFolders lists the trees visible to this "
             "request. If a working folder is selected, projectRoot is the base for relative paths. "
+            "A sessionId and sessionLabel identify the authenticated agent session, whose "
+            "inventory contains only its own documents. "
             "The inventory includes the Name and Label, file path, object count, live "
             "change generation, conservative dirty verdict, whether it is the "
             "active document, whether a transaction is pending, and the object "
@@ -4027,6 +4773,8 @@ def _inspect_documents_definition() -> dict:
                 "activeDocument": {"type": ["string", "null"]},
                 "projectRoot": {"type": "string"},
                 "projectFolders": {"type": "array", "items": {"type": "string"}},
+                "sessionId": {"type": "string"},
+                "sessionLabel": {"type": "string"},
             },
             "required": ["documents", "activeDocument"],
             "additionalProperties": False,
@@ -4062,6 +4810,8 @@ def _request_project_folder_definition() -> dict:
                 "alreadyApproved": {"type": "boolean"},
                 "projectRoot": {"type": "string"},
                 "projectFolders": {"type": "array", "items": {"type": "string"}},
+                "sessionId": {"type": "string"},
+                "sessionLabel": {"type": "string"},
             },
             "required": ["folder", "alreadyApproved", "projectFolders"],
             "additionalProperties": False,

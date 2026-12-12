@@ -23,9 +23,9 @@ HTTP worker threads never touch FreeCAD. The server sends every document and GUI
 
 ## Security modes
 
-Use local mode by default. It binds loopback, accepts loopback peers, and checks Host and Origin. Copy the bearer token from **Connection Details…** and configure the client to send it in the Authorization header on every request.
+Use local mode by default. It binds loopback, accepts loopback peers, and checks Host and Origin. Copy the endpoint from **Connection Details…**. In shared mode, copy the profile token there. In separate-session mode, copy the individual token from **Manage Agent Sessions…**. Send that token in the Authorization header on every request.
 
-Use network mode only when the task requires it. It binds `0.0.0.0` and uses a separate network token. An empty `allowed_ips` list accepts any peer with that token.
+Use network mode only when the task requires it. It binds `0.0.0.0`. Shared mode uses the profile’s network token, and separate-session mode uses individual session tokens. In both modes, an empty `allowed_ips` list lets any peer present the applicable credential.
 
 The server does not provide TLS or CORS. Never forward, proxy, or tunnel the endpoint to an untrusted network.
 
@@ -46,14 +46,13 @@ The settings file accepts:
 - `recovery_directory`
 - `allow_scripts`
 - `show_project_trust_warning`
+- `require_agent_sessions`
 
 Invalid settings fail closed. The settings loader generates and stores a loopback token on first use or upgrade. Network mode without a network token creates and stores one before startup.
 
 Use absolute paths under `allowed_roots` for document, import, export, and FEM file operations. With project grants, use paths relative to the working folder in `projectRoot` or absolute paths inside any of the `projectFolders` trees. Keep any recovery directory inside an approved tree. Approved Python runs with the FreeCAD user's permissions.
 
-Scripting, allowed-roots, recovery, and the project trust warning settings
-take effect on a running server as soon as they are saved. Port, network access, and allowed-IP
-changes take effect after a server restart.
+Scripting, allowed roots, recovery, and the project trust warning settings take effect when saved. Recovery changes that need a new session mode take effect after the restart for that mode. Port, network access, allowed IPs, and separate session mode also take effect after a server restart.
 
 ## Consent
 
@@ -69,11 +68,19 @@ Expect individual consent by default for these calls:
 
 The operator selects **Allow Once** in FreeCAD. The local prompt expires after 30 seconds or at the operation deadline, whichever comes first. The tool refuses the effect when approval is unavailable, declined, cancelled, expired, or the target changes. A form-capable client first answers the fixed confirmation form. The signed `requestState` is single-use, target-bound, and valid for 300 seconds. A project change invalidates it. If the server returns `project_grant_covers_target`, send a fresh tool call without `requestState` or `inputResponses`.
 
-The operator can use **Manage Project Folders…** in the workbench to approve or revoke directory trees and choose a working folder. `inspect_documents` returns `projectRoot`, `projectFolders`, and the scoped document inventory. Grants cover opening and importing files, reloading clean documents, and overwrites in approved trees. Discarding unsaved changes and executing Python still need individual approval. Grants apply to all authenticated clients of this server. Stopping the server clears them.
+In shared mode, the operator uses **Manage Project Folders…** to approve or revoke trees and choose a working folder. In separate-session mode, they choose **Manage Folders…** for the session in **Manage Agent Sessions…**. `inspect_documents` returns `projectRoot`, `projectFolders`, and the scoped document inventory. Grants cover opening and importing files, reloading clean documents, and overwrites in approved trees. Discarding unsaved changes and executing Python still need individual approval. Shared-mode grants apply to all authenticated clients. In separate-session mode they belong to the selected session. Stopping the server clears temporary grants.
 
 If the user asks for a folder grant, call `request_project_folder` with the absolute folder path and a short reason for the operator. Local approval in FreeCAD creates the grant. Use the returned `projectFolders` and `projectRoot` before proceeding. If a working folder is no longer selected, use an absolute path inside a surviving grant or have the operator select a working folder first. `new_document` and `run_fem`
 also need a working folder while grants are active. For
 `reason: working_folder_required`, ask the operator to select one in FreeCAD. A path covered by an existing grant returns `alreadyApproved: true` without a prompt.
+
+In separate agent session mode, the FreeCAD operator creates a named session and provides a dedicated bearer token for the client configuration. `discover_capabilities` and `inspect_documents` return the authenticated `sessionId` and `sessionLabel`. Keep document names, grants, and results tied to that session. If the ID changes, call `inspect_documents` again before reusing a document name from an earlier turn.
+
+An empty `projectFolders` list in this mode means the session needs an approved folder before it can open or create documents. Use `request_project_folder` when the user authorizes work on a project. If the model is missing from the scoped inventory and its file is in one of the session's approved folders, open it by path. Use structured tools for self-contained models. This mode disables submitted Python, new FreeCAD expressions and spreadsheet formulas, and models with cross-document links.
+
+When recovery is enabled, each named session writes checkpoints to
+`.freecad-mcp-recovery` inside its selected working folder. Shared mode uses
+the configured `recovery_directory`.
 
 ## Tasks and cancellation
 

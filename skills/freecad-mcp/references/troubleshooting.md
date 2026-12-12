@@ -28,8 +28,16 @@ Read `details.reason` first. When `details.nextTool` exists, call that tool next
 
 1. Call `discover_capabilities`. It does not use the GUI thread. Treat one transport error as transient and re-query before concluding failure.
 2. If the client still cannot connect, the embedded server is not running. It lives inside FreeCAD's GUI process, so enable auto-start in MCP Settings or enable the add-on's server start for unattended runs.
-3. For HTTP 401, check that every request sends the bearer token for the running mode. Use **Connection Details…** to get the current endpoint and token.
+3. For HTTP 401, check that every request sends the bearer token for the running mode. Copy the endpoint from **Connection Details…**. Use its token in shared mode, or copy the individual token from **Manage Agent Sessions…** in separate-session mode.
 4. `PATH_NOT_ALLOWED` can mean the path is outside `allowed_roots` or the active folder grants, or that a relative path has no working folder. An absolute `recovery_directory` is implicitly allowed outside project mode.
+   With named sessions, check `details.reason` before requesting a grant. For
+   `session_expressions_disabled`, use literal values. For `cross_document_links`,
+   use a self-contained model. For `multiple_hard_links`, use a separate copy.
+   `file_owned_by_another_session` requires an operator to close the file before handing it over.
+   For `project_overlap`, ask the operator to choose a disjoint folder.
+   For `invalid_document_archive`, check that the model opens cleanly in FreeCAD.
+   For `folder_identity_unavailable`, ask the operator to check the folder identified in FreeCAD's Report view.
+   For `file_identity_unavailable`, ask the operator to check access to the requested file and to the saved files of documents open in other sessions.
 
 Endpoint, modes, token, and path contract: [protocol-security.md](protocol-security.md#connection), [protocol-security.md](protocol-security.md#settings-and-path-access).
 
@@ -122,7 +130,7 @@ Deadlines and detached tasks: [protocol-security.md](protocol-security.md#limits
 
 A failed checkpoint refuses the mutation with `VALIDATION_FAILED`, `reason: checkpoint_failed`, and `nextAction: inspect_recovery_directory`, and removes only its staging file.
 
-1. Inspect the recovery directory before retrying; never replay the refused mutation blind.
+1. In separate-session mode, ask the operator to select a working folder when the refusal says `working_folder_required`. If the checkpoint itself failed, inspect `.freecad-mcp-recovery` in that folder. In shared mode, inspect the configured `recovery_directory` before retrying.
 2. Save each validated milestone with `save_document`; do not wait for export, and preserve the last known-good source and exports.
 3. After a relaunch, enumerate documents again: recovery can rename documents, restore older values, or leave none open.
 4. Inspect Body membership, Tip, states, and parameter values, discard stale Python object references, and save the recovered valid state before further work.

@@ -219,9 +219,36 @@ def _checkpoint_file_name(document_name: str, generation: int) -> str:
     return f"{sanitized}-{generation}-{uuid.uuid4().hex}.FCStd"
 
 
+def _session_recovery_directory(ctx: Any) -> str:
+    """Create a private checkpoint subdirectory inside the admitted working folder."""
+    root = ctx.require_working_folder()
+    directory = os.path.join(root, ".freecad-mcp-recovery")
+    try:
+        if ctx.canonical_path(directory) != directory:
+            raise ToolError(
+                PATH_NOT_ALLOWED, "The recovery folder must be inside the working folder."
+            )
+        try:
+            os.mkdir(directory, mode=0o700)
+        except FileExistsError:
+            pass
+        if ctx.canonical_path(directory) != directory or not os.path.isdir(directory):
+            raise ToolError(PATH_NOT_ALLOWED, "The session recovery folder is unavailable.")
+    except (OSError, ToolError) as exc:
+        if isinstance(exc, ToolError) and exc.code != PATH_NOT_ALLOWED:
+            raise
+        raise _checkpoint_failed(
+            f"Could not use a checkpoint folder inside the session working folder: {exc}",
+            {"path": directory},
+        ) from exc
+    return directory
+
+
 def _require_recovery_directory(ctx: Any) -> str:
     """Return the configured recovery directory within any active project."""
 
+    if getattr(ctx, "isolated_session", False):
+        return _session_recovery_directory(ctx)
     settings = getattr(ctx, "settings", None) or {}
     directory = str(settings.get("recovery_directory", "") or "")
     if not directory.strip():

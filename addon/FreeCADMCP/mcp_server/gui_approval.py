@@ -40,6 +40,7 @@ def confirm_project_folder(
     *,
     show_warning: bool,
     reason: str | None = None,
+    session_label: str | None = None,
     parent: Any = None,
     cancel_event: threading.Event | None = None,
     timeout_s: float | None = None,
@@ -50,13 +51,22 @@ def confirm_project_folder(
     def tr(text: str) -> str:
         return translate("FreeCADMCP", text)
 
-    message = tr(
-        "Approve this folder and its subfolders for all authenticated MCP clients?\n\n"
-        "{folder}\n\n"
-        "The grant lasts until you revoke it or stop the MCP server. "
-        "Clients can load, edit, save and export models, including overwriting files. "
-        "Discarding unsaved changes and running submitted Python still require approval."
-    ).format(folder=directory if directory.isprintable() else repr(directory))
+    folder = directory if directory.isprintable() else repr(directory)
+    if session_label is None:
+        message = tr(
+            "Approve this folder and its subfolders for all authenticated MCP clients?\n\n"
+            "{folder}\n\n"
+            "The grant lasts until you revoke it or stop the MCP server. "
+            "Clients can load, edit, save and export models, including overwriting files. "
+            "Discarding unsaved changes and running submitted Python still require approval."
+        ).format(folder=folder)
+    else:
+        message = tr(
+            "Approve this folder and its subfolders for agent session {session}?\n\n"
+            "{folder}\n\n"
+            "The agent can load, edit, save and export models, including overwriting files. "
+            "Discarding unsaved changes still requires approval."
+        ).format(session=session_label, folder=folder)
     if reason is not None:
         message += "\n\n" + tr("Reason from the MCP client") + "\n"
         message += reason if reason.isprintable() else repr(reason)

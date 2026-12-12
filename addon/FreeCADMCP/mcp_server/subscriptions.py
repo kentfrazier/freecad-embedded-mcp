@@ -270,7 +270,7 @@ class Subscription:
             self._queued_bytes = max(0, self._queued_bytes - size)
             return message
 
-    def close(self, *, final: dict[str, Any] | None = None) -> bool:
+    def close(self, *, final: dict[str, Any] | None = None, discard_pending: bool = False) -> bool:
         """Close the stream, optionally enqueueing a final result first.
 
         Idempotent; returns ``False`` when already closed. The terminal
@@ -279,6 +279,9 @@ class Subscription:
         drains the pending messages.
         """
         with self._lock:
+            if discard_pending:
+                self._queue.clear()
+                self._queued_bytes = 0
             if self._closed:
                 return False
             if final is not None:
@@ -403,6 +406,13 @@ class SubscriptionRegistry:
                 self._subscriptions.pop(key).close()
             return len(doomed)
 
+    def close_matching(self, matches: Callable[[str | None], bool]) -> None:
+        """Close streams owned by a revoked principal."""
+        with self._lock:
+            doomed = [key for key, sub in self._subscriptions.items() if matches(sub.principal)]
+            for key in doomed:
+                self._subscriptions.pop(key).close(discard_pending=True)
+
     def shutdown(self) -> int:
         """Deliver the final complete response to every open stream.
 
@@ -448,14 +458,19 @@ class SubscriptionRegistry:
 
     # -- publishing (enqueues only; never writes to the network) ----------
 
-    def publish_resource_updated(self, uri: str) -> int:
+    def publish_resource_updated(
+        self, uri: str, *, matches: Callable[[str | None], bool] | None = None
+    ) -> int:
         """Emit ``notifications/resources/updated`` to subscribers of ``uri``.
 
         Returns the number of streams the event was enqueued on.
         """
         with self._lock:
             targets = self._targets_locked(
-                lambda sub: uri in sub.honored.get("resourceSubscriptions", ())
+                lambda sub: (
+                    uri in sub.honored.get("resourceSubscriptions", ())
+                    and (matches is None or matches(sub.principal))
+                )
             )
         return self._deliver(
             targets,
@@ -463,7 +478,9 @@ class SubscriptionRegistry:
             lambda sub: {"uri": uri},
         )
 
-    def publish_task_status(self, task: dict[str, Any]) -> int:
+    def publish_task_status(
+        self, task: dict[str, Any], *, matches: Callable[[str | None], bool] | None = None
+    ) -> int:
         """Emit ``notifications/tasks`` with flat DetailedTask ``task``.
 
         ``task`` is the payload built by
@@ -472,7 +489,12 @@ class SubscriptionRegistry:
         """
         task_id = task.get("taskId")
         with self._lock:
-            targets = self._targets_locked(lambda sub: task_id in sub.honored.get("taskIds", ()))
+            targets = self._targets_locked(
+                lambda sub: (
+                    task_id in sub.honored.get("taskIds", ())
+                    and (matches is None or matches(sub.principal))
+                )
+            )
         return self._deliver(targets, TASKS_NOTIFICATION_METHOD, lambda sub: dict(task))
 
     def publish_tools_list_changed(self) -> int:

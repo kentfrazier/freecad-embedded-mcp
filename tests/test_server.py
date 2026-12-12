@@ -22,7 +22,7 @@ import threading
 import time
 import types
 import zlib
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -52,6 +52,10 @@ class FakeConsole:
 
     @staticmethod
     def PrintMessage(message: str) -> None:
+        FakeConsole.messages.append(str(message))
+
+    @staticmethod
+    def PrintWarning(message: str) -> None:
         FakeConsole.messages.append(str(message))
 
     @staticmethod
@@ -1442,8 +1446,8 @@ def test_inventory_and_discovery_use_admitted_scope_after_grant_addition(project
     with pytest.raises(protocol.ToolError) as excinfo:
         server._probe_capabilities(admitted, new.Name)
     assert excinfo.value.code == protocol.DOCUMENT_NOT_FOUND
-    discovered = server._tool_discover_capabilities(ctx, {"refresh": True, "detail": "full"})
-    assert discovered["capabilities"]["supportedTypesDocument"] == old.Name
+    probe = server._tool_discover_capabilities(ctx, {"refresh": True, "detail": "full"})
+    assert probe.snapshot["supportedTypesDocument"] == old.Name
 
 
 def test_queued_path_rechecks_partial_revocation_before_effects(project_server):
@@ -2866,6 +2870,8 @@ class FakeHTTP:
         port,
         allowed_ips,
         remote_enabled=False,
+        authenticate=None,
+        principal_is_live=None,
         service_hook=None,
     ):
         self.dispatch = dispatch
@@ -4073,5 +4079,1282 @@ def test_server_stop_cancels_pending_approval(lifecycle, monkeypatch):
     assert error["details"] == {"reason": "cancelled"}
     assert STUB_CALLS == []
     assert wait_until(lambda: bool(GUI_CLEANUPS))
+    run_gui_cleanups()
+    assert server.status()["state"] == "stopped"
+
+
+def test_agent_grants_and_revocation_follow_the_authenticated_session(tmp_path, monkeypatch):
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    )
+    server._state = "running"
+    _reset_dispatcher_for_tests()
+    monkeypatch.setattr(
+        server_module, "load_settings", lambda: {"show_project_trust_warning": True}
+    )
+    alpha = server.create_agent_session("Alpha")
+    beta = server.create_agent_session("Beta")
+    a_dir = tmp_path / "alpha"
+    b_dir = tmp_path / "beta"
+    a_dir.mkdir()
+    b_dir.mkdir()
+    prompts = []
+
+    def confirm(_gui, folder, *, session_label, **kwargs):
+        prompts.append((folder, session_label))
+        return True, False
+
+    monkeypatch.setattr(server_module.gui_approval, "confirm_project_folder", confirm)
+
+    def call(session_id, method, params):
+        return server.dispatch(validated_view(method, params), f"agent:{session_id}", session_id)
+
+    granted = call(
+        alpha,
+        "tools/call",
+        {
+            "name": "request_project_folder",
+            "arguments": {"path": str(a_dir), "reason": "Edit parts"},
+        },
+    )
+    assert drain_stream(granted, 2)[0]["result"]["structuredContent"]["sessionId"] == alpha
+    assert prompts == [(str(a_dir), f"Alpha ({alpha[:8]})")]
+
+    server.approve_project_folder(str(b_dir), session_id=beta)
+    with pytest.raises(protocol.ToolError) as overlapping:
+        server.approve_project_folder(str(tmp_path), session_id=beta)
+    assert overlapping.value.details == {"reason": "project_overlap"}
+
+    uri = "freecad://documents"
+    streams = {
+        session: call(
+            session, "subscriptions/listen", {"notifications": {"resourceSubscriptions": [uri]}}
+        )
+        for session in (alpha, beta)
+    }
+    for stream in streams.values():
+        assert stream.events.get(timeout=0)["method"] == "notifications/subscriptions/acknowledged"
+
+    projects = [server._current_project(session) for session in (alpha, beta)]
+    ops = [
+        server._register_operation(
+            "export",
+            kind="task",
+            task_id=None,
+            principal=f"agent:{project.session_id}",
+            deadline_s=10,
+            project=project,
+        )
+        for project in projects
+    ]
+    alpha_context, beta_context = [
+        server_module._OpContext(server, operation=op, approved_target=None) for op in ops
+    ]
+    part = FakeDoc("AlphaPart")
+    FC_STATE["documents"][part.Name] = part
+    alpha_context.track_new_document(part)
+    assert alpha_context.require_document(part.Name) is part
+    with pytest.raises(protocol.ToolError) as foreign_doc:
+        beta_context.require_document(part.Name)
+    assert foreign_doc.value.code == protocol.DOCUMENT_NOT_FOUND
+    with pytest.raises(protocol.ToolError) as foreign_path:
+        beta_context.canonical_path(str(a_dir / "part.FCStd"))
+    assert foreign_path.value.code == protocol.PATH_NOT_ALLOWED
+    assert streams[alpha].events.get(timeout=0)["params"]["uri"] == uri
+    with pytest.raises(queue.Empty):
+        streams[beta].events.get(timeout=0)
+
+    server.revoke_agent_session(alpha)
+    assert ops[0].cancel_event.is_set()
+    assert not ops[1].cancel_event.is_set()
+    assert streams[alpha].events.get(timeout=0) is None
+    with pytest.raises(queue.Empty):
+        streams[beta].events.get(timeout=0)
+    assert beta_context.canonical_path("part.FCStd") == str(b_dir / "part.FCStd")
+
+
+@pytest.fixture
+def named_session_pair(tmp_path):
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    )
+    server._state = "running"
+    sessions = []
+    for label in ("alpha", "beta"):
+        folder = tmp_path / label
+        folder.mkdir()
+        identity = server.create_agent_session(label)
+        project = server.approve_project_folder(str(folder), session_id=identity)
+        sessions.append((identity, folder, project))
+    return server, sessions
+
+
+def test_overlapping_case_alias_and_draining_grant_are_refused(named_session_pair, monkeypatch):
+    from mcp_server import agent_paths
+
+    server, ((alpha, first, scope), (beta, second, _)) = named_session_pair
+    alias = first.with_name("ALPHA")
+    alias.mkdir(exist_ok=True)
+    ancestry = agent_paths.directory_ancestors
+    monkeypatch.setattr(
+        agent_paths,
+        "directory_ancestors",
+        lambda path: ancestry(str(first)) if path == str(alias) else ancestry(path),
+    )
+    with pytest.raises(protocol.ToolError) as error:
+        server.approve_project_folder(str(alias), session_id=beta)
+    assert error.value.details == {"reason": "project_overlap"}
+
+    op = server._register_operation(
+        "export",
+        kind="task",
+        task_id=None,
+        principal=f"agent:{alpha}",
+        deadline_s=10,
+        project=scope,
+    )
+    server.revoke_agent_session(alpha)
+    with pytest.raises(protocol.ToolError, match="draining work"):
+        server.approve_project_folder(str(first), session_id=beta)
+    server._remove_op(op)
+    server.approve_project_folder(str(first), session_id=beta)
+    assert server.project_status(beta)["projectFolders"] == [str(second), str(first)]
+
+
+def test_named_sessions_reject_hard_links_and_files_owned_after_revocation(named_session_pair):
+    server, ((alpha, first, scope), (beta, _, _)) = named_session_pair
+    model = first / "model.FCStd"
+    model.touch()
+    link = first / "alias.FCStd"
+    os.link(model, link)
+    with pytest.raises(protocol.ToolError) as error:
+        server.canonical_path(str(model), project=scope)
+    assert error.value.details == {"reason": "multiple_hard_links"}
+    link.unlink()
+
+    doc = FakeDoc("Owned")
+    doc.FileName = str(model)
+    FC_STATE["documents"] = {doc.Name: doc}
+    server.claim_opened_document(doc, scope)
+    server.revoke_agent_session(alpha)
+    with pytest.raises(protocol.ToolError) as owned:
+        server._guard_session_file(str(model), beta)
+    assert owned.value.details == {"reason": "file_owned_by_another_session"}
+
+
+def test_named_session_inventory_updates_and_discovery_stay_scoped(
+    tmp_path,
+    monkeypatch,
+    named_session_pair,
+):
+    server, ((alpha, first, scope_a), (beta, second, scope_b)) = named_session_pair
+    uri = "freecad://documents"
+    pending = []
+    monkeypatch.setattr(
+        server_module.QtCore.QTimer, "singleShot", lambda _delay, callback: pending.append(callback)
+    )
+    subs = []
+    docs = []
+    for session, folder, project, name in (
+        (alpha, first, scope_a, "First"),
+        (beta, second, scope_b, "Second"),
+    ):
+        doc = FakeDoc(name)
+        doc.FileName = str(folder / f"{name}.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+        FC_STATE["documents"][name] = doc
+        server.claim_opened_document(doc, project)
+        docs.append(doc)
+        sub = server._registry.register(
+            session, 1, {"resourceSubscriptions": [uri]}, principal=f"agent:{session}"
+        )
+        sub.receive(timeout=0)  # acknowledgement
+        subs.append(sub)
+        probe = server._probe_capabilities(project, None)
+        assert server._publish_capability_probe(probe, project)["supportedTypesDocument"] == name
+    assert server._capability_snapshot(scope_a)["supportedTypesDocument"] == "First"
+    assert server._capability_snapshot(scope_b)["supportedTypesDocument"] == "Second"
+
+    checks = []
+    in_scope = server.document_in_scope
+
+    def record_check(doc, *, project=None):
+        checks.append(doc.Name)
+        return in_scope(doc, project=project)
+
+    monkeypatch.setattr(server, "document_in_scope", record_check)
+    observer = server_module._DocumentObserver(server)
+    doc = docs[0]
+    for _ in range(20):
+        observer.slotRelabelDocument(doc)
+    assert checks == []
+    assert len(pending) == 1
+    pending.pop()()
+    assert checks == ["First"]
+    assert subs[0].receive(timeout=0)["params"]["uri"] == uri
+    assert subs[1].receive(timeout=0) is None
+    assert server._capability_snapshot(scope_a)["supportedTypesDocument"] == "First"
+
+    doc.FileName = str(tmp_path / "moved.FCStd")
+    observer.slotFinishSaveDocument(doc, doc.FileName)
+    assert server._capability_snapshot(scope_a).get("supportedTypesDocument") is None
+    pending.pop()()
+    assert subs[0].receive(timeout=0)["params"]["uri"] == uri
+    observer.slotRelabelDocument(doc)
+    pending.pop()()
+    assert subs[0].receive(timeout=0) is None
+    assert server._capability_snapshot(scope_b)["supportedTypesDocument"] == "Second"
+
+    FC_STATE["documents"].pop(docs[1].Name)
+    observer.slotDeletedDocument(docs[1])
+    pending.pop()()
+    assert subs[1].receive(timeout=0)["params"]["uri"] == uri
+    assert server._capability_snapshot(scope_b).get("supportedTypesDocument") is None
+    assert subs[0].receive(timeout=0) is None
+
+
+def test_named_session_tasks_and_live_roots_are_isolated(named_session_pair):
+    server, ((alpha, first, _), (beta, _, scope_b)) = named_session_pair
+    principal_a, principal_b = f"agent:{alpha}", f"agent:{beta}"
+    task = server._task_store.create("export", {}, principal=principal_a)
+    subs = [
+        server._registry.register(owner, 1, {"taskIds": [task.task_id]}, principal=owner)
+        for owner in (principal_a, principal_b)
+    ]
+    for sub in subs:
+        sub.receive(timeout=0)
+    server._publish_task_update(task.task_id, principal_a)
+    assert subs[0].receive(timeout=0)["method"] == "notifications/tasks"
+    assert subs[1].receive(timeout=0) is None
+    for method in ("tasks/get", "tasks/cancel"):
+        request = validated_view(method, {"taskId": task.task_id}, capabilities=TASKS_CAPS)
+        with pytest.raises(protocol.ProtocolError):
+            server.dispatch(request, principal_b, "beta")
+    server.apply_settings(server.settings | {"allowed_roots": [str(first)]})
+    assert server.project_status(alpha)["projectFolders"] == [str(first)]
+    assert server.project_status(beta)["projectFolders"] == []
+    assert not server._request_project_is_valid(scope_b)
+
+
+def test_ordinary_server_stop_still_drains_named_subscriptions(named_session_pair):
+    server, ((alpha, _, _), _) = named_session_pair
+    stream = server.dispatch(
+        validated_view("subscriptions/listen", {"notifications": {}}),
+        f"agent:{alpha}",
+        "alpha",
+    )
+    server.stop()
+    assert stream.events.get(timeout=0)["method"] == "notifications/subscriptions/acknowledged"
+    assert stream.events.get(timeout=0)["result"]["resultType"] == "complete"
+    assert stream.events.get(timeout=0) is None
+
+
+def test_overflowed_stream_discards_pending_events_after_credential_revocation(named_session_pair):
+    server, ((alpha, _, _), _) = named_session_pair
+    uri = subs_module.DOCUMENTS_RESOURCE_URI
+    server._registry = subs_module.SubscriptionRegistry(queue_limit=2)
+    stream = server.dispatch(
+        validated_view("subscriptions/listen", {"notifications": {"resourceSubscriptions": [uri]}}),
+        f"agent:{alpha}",
+        "alpha",
+    )
+    server._publish_documents_updated(alpha)
+    server._publish_documents_updated(alpha)  # Overflow while the writer still holds the stream.
+    assert len(server._registry) == 0
+    server.revoke_agent_session(alpha)
+    assert stream.events.get(timeout=0) is None
+
+
+def test_named_subscription_admission_refuses_a_concurrent_stop(named_session_pair, monkeypatch):
+    server, ((alpha, _, _), _) = named_session_pair
+    project_for = server._project_for_principal
+    admissions = []
+
+    def stop_on_recheck(principal):
+        project = project_for(principal)
+        admissions.append(project)
+        if len(admissions) == 2:
+            server.stop()
+        return project
+
+    monkeypatch.setattr(server, "_project_for_principal", stop_on_recheck)
+    with pytest.raises(protocol.ProtocolError, match=r"stopping|ended"):
+        server.dispatch(
+            validated_view("subscriptions/listen", {"notifications": {}}), f"agent:{alpha}", "alpha"
+        )
+    assert len(server._registry) == 0
+
+
+@pytest.mark.parametrize("pending_directory", ["", "relative-checkpoints"])
+def test_shared_recovery_keeps_active_settings_until_a_compatible_restart(
+    tmp_path, pending_directory
+):
+    server = make_server()
+    original = str(tmp_path / "existing")
+    server.settings.update(recovery_enabled=False, recovery_directory=original)
+    pending = server.settings | {
+        "require_agent_sessions": True,
+        "recovery_enabled": True,
+        "recovery_directory": pending_directory,
+    }
+
+    result = server.apply_settings(pending)
+
+    assert result == {
+        "applied": [],
+        "restartRequired": ["recovery_directory", "recovery_enabled", "require_agent_sessions"],
+    }
+    assert server.settings["recovery_directory"] == original
+    assert server.settings["recovery_enabled"] is False
+    result = server.apply_settings(pending | {"recovery_directory": original})
+    assert result == {
+        "applied": ["recovery_enabled"],
+        "restartRequired": ["require_agent_sessions"],
+    }
+
+
+def test_named_discovery_rechecks_link_count_for_both_cached_and_pending_probes(named_session_pair):
+    server, ((_, first, project), _) = named_session_pair
+    model, alias = first / "model.FCStd", first / "alias.FCStd"
+    model.touch()
+    doc = FakeDoc("Owned")
+    doc.FileName = str(model)
+    doc.supportedTypes = lambda: ["Part::Feature"]
+    FC_STATE["documents"] = {doc.Name: doc}
+    server.claim_opened_document(doc, project)
+    probe = server._probe_capabilities(project, None)
+    server._publish_capability_probe(probe, project)
+    assert server._capability_snapshot(project)["supportedTypesDocument"] == doc.Name
+
+    os.link(model, alias)
+    assert server._read_documents(project)["documents"] == []
+    assert server._capability_snapshot(project)["supportedTypesDocument"] is None
+    with pytest.raises(protocol.ToolError, match="probe document is no longer visible"):
+        server._publish_capability_probe(probe, project)
+
+
+def test_foreign_open_file_identity_is_checked_across_path_spellings(
+    named_session_pair, monkeypatch
+):
+    server, ((_, first, scope), (beta, second, _)) = named_session_pair
+    model, alternate = first / "Model.FCStd", second / "model.FCStd"
+    model.touch()
+    alternate.touch()
+    doc = FakeDoc("Owned")
+    doc.FileName = str(model)
+    FC_STATE["documents"] = {doc.Name: doc}
+    server.claim_opened_document(doc, scope)
+    stat_file = os.stat
+
+    def case_alias(path, *args, **kwargs):
+        return stat_file(model if os.fspath(path) == str(alternate) else path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", case_alias)
+    with pytest.raises(protocol.ToolError) as error:
+        server._guard_session_file(str(alternate), beta)
+    assert error.value.details == {"reason": "file_owned_by_another_session"}
+
+
+def test_missing_grant_allows_disjoint_folders_but_reserves_existing_ancestor(
+    tmp_path,
+    named_session_pair,
+):
+    server, ((_, first, _), (beta, _, _)) = named_session_pair
+    first.rmdir()
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    scope = server.approve_project_folder(str(extra), session_id=beta)
+    assert str(extra) in [grant.root for grant in scope.folders]
+    with pytest.raises(protocol.ToolError, match="overlaps"):
+        server.approve_project_folder(str(tmp_path), session_id=beta)
+
+
+def test_grant_commit_accepts_removal_of_a_previously_checked_grant(
+    tmp_path,
+    named_session_pair,
+    monkeypatch,
+):
+    server, ((alpha, first, _), (beta, _, _)) = named_session_pair
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    check = server.check_project_folder_available
+
+    def check_then_remove(directory, session_id):
+        checked = check(directory, session_id)
+        server.revoke_project_folder(str(first), session_id=alpha)
+        return checked
+
+    monkeypatch.setattr(server, "check_project_folder_available", check_then_remove)
+    scope = server.approve_project_folder(str(extra), session_id=beta)
+    assert str(extra) in [grant.root for grant in scope.folders]
+
+
+@pytest.mark.parametrize("remove_access", ["revoke", "narrow_roots"])
+def test_owner_notifications_reconcile_grants_and_live_link_changes(
+    tmp_path,
+    named_session_pair,
+    monkeypatch,
+    remove_access,
+):
+    server, ((alpha, first, project), (beta, second, _)) = named_session_pair
+    pending = []
+    monkeypatch.setattr(
+        server_module.QtCore.QTimer, "singleShot", lambda _delay, callback: pending.append(callback)
+    )
+    uri = subs_module.DOCUMENTS_RESOURCE_URI
+    doc = FakeDoc("Owned")
+    doc.FileName = str(first / "model.FCStd")
+    FC_STATE["documents"] = {doc.Name: doc}
+    server.claim_opened_document(doc, project)
+    sub = server._registry.register(
+        "alpha", 1, {"resourceSubscriptions": [uri]}, principal=f"agent:{alpha}"
+    )
+    other = server._registry.register(
+        "beta", 1, {"resourceSubscriptions": [uri]}, principal=f"agent:{beta}"
+    )
+    sub.receive(timeout=0)
+    other.receive(timeout=0)
+    observer = server_module._DocumentObserver(server)
+
+    # A live link can make a previously visible model leave its inventory.
+    doc.Objects = [
+        types.SimpleNamespace(OutList=[types.SimpleNamespace(Document=FakeDoc("Other"))])
+    ]
+    observer.slotRelabelDocument(doc)
+    pending.pop()()
+    assert sub.receive(timeout=0)["params"]["uri"] == uri
+    assert not server._live_doc_entry(doc).visible_to_session
+    assert other.receive(timeout=0) is None
+
+    doc.Objects.clear()
+    observer.slotRelabelDocument(doc)
+    pending.pop()()
+    assert sub.receive(timeout=0)["params"]["uri"] == uri
+    if remove_access == "revoke":
+        server.revoke_project_folder(str(first), session_id=alpha)
+    else:
+        server.apply_settings(server.settings | {"allowed_roots": [str(second)]})
+    assert sub.receive(timeout=0)["params"]["uri"] == uri
+    assert not server._live_doc_entry(doc).visible_to_session
+    observer.slotRelabelDocument(doc)
+    pending.pop()()
+    assert sub.receive(timeout=0) is None
+
+    if remove_access == "narrow_roots":
+        server.apply_settings(server.settings | {"allowed_roots": [str(tmp_path)]})
+        assert sub.receive(timeout=0)["params"]["uri"] == uri
+    server.approve_project_folder(str(first), session_id=alpha)
+    assert sub.receive(timeout=0)["params"]["uri"] == uri
+    assert server._live_doc_entry(doc).visible_to_session
+    FC_STATE["documents"].pop(doc.Name)
+    observer.slotDeletedDocument(doc)
+    pending.pop()()
+    assert sub.receive(timeout=0)["params"]["uri"] == uri
+
+
+def test_owned_document_updates_can_reschedule_after_a_timer_failure(
+    named_session_pair, monkeypatch
+):
+    server, ((_alpha, first, project), _) = named_session_pair
+    pending = []
+    failed = False
+
+    def schedule(_delay, callback):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise RuntimeError("scheduler unavailable")
+        pending.append(callback)
+
+    monkeypatch.setattr(server_module.QtCore.QTimer, "singleShot", schedule)
+    doc = FakeDoc("Owned")
+    doc.FileName = str(first / "model.FCStd")
+    FC_STATE["documents"] = {doc.Name: doc}
+    server.claim_opened_document(doc, project)
+    observer = server_module._DocumentObserver(server)
+    observer.slotRelabelDocument(doc)
+    assert not server._owned_document_update_scheduled and not pending
+    observer.slotRelabelDocument(doc)
+    assert len(pending) == 1
+    pending.pop()()
+    assert not server._owned_document_updates
+
+
+def test_desktop_link_updates_the_target_session_without_notifying_a_sibling(
+    named_session_pair,
+    monkeypatch,
+):
+    server, ((alpha, first, project), (beta, second, project_b)) = named_session_pair
+    callbacks = []
+    monkeypatch.setattr(
+        server_module.QtCore.QTimer,
+        "singleShot",
+        lambda _delay, callback: callbacks.append(callback),
+    )
+    sub_a, sub_b = [
+        server._registry.register(
+            session,
+            1,
+            {"resourceSubscriptions": ["freecad://documents"]},
+            principal=f"agent:{session}",
+        )
+        for session in (alpha, beta)
+    ]
+    sub_a.receive(timeout=0)
+    sub_b.receive(timeout=0)
+
+    target, sibling, source = FakeDoc("Target"), FakeDoc("Sibling"), FakeDoc("DesktopAssembly")
+    for doc, folder in ((target, first), (sibling, second)):
+        doc.FileName = str(folder / "model.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+    FC_STATE["documents"] = {doc.Name: doc for doc in (target, sibling, source)}
+    server.claim_opened_document(target, project)
+    server.claim_opened_document(sibling, project_b)
+    sub_a.receive(timeout=0)
+    sub_b.receive(timeout=0)
+    for scope in (project, project_b):
+        server._publish_capability_probe(server._probe_capabilities(scope, None), scope)
+
+    part = types.SimpleNamespace(Document=target, InList=[])
+    target.Objects = [part]
+    desktop_link = types.SimpleNamespace(
+        Document=source, getTypeIdOfProperty=lambda _name: "App::PropertyXLink"
+    )
+    observer = server_module._DocumentObserver(server)
+
+    pending_probe = server._probe_capabilities(project, None)
+    part.InList = [desktop_link]
+    # FreeCAD emits this event on the source assembly, without a target callback.
+    for _ in range(20):
+        observer.slotChangedObject(desktop_link, "LinkedObject")
+    assert len(callbacks) == 1
+    assert server._capability_snapshot(project).get("supportedTypesDocument") is None
+    with pytest.raises(server_module._ProbeLinkVisibilityPending):
+        server._publish_capability_probe(pending_probe, project)
+    callbacks.pop()()
+    with pytest.raises(protocol.ToolError, match="changed during the probe"):
+        server._publish_capability_probe(pending_probe, project)
+
+    assert not server._read_documents(project)["documents"]
+    assert server._capability_snapshot(project).get("supportedTypesDocument") is None
+    assert sub_a.receive(timeout=0)["params"]["uri"] == "freecad://documents"
+    assert sub_b.receive(timeout=0) is None
+    assert server._capability_snapshot(project_b)["supportedTypesDocument"] == "Sibling"
+
+    part.InList = []
+    observer.slotDeletedObject(desktop_link)
+    callbacks.pop()()
+    assert sub_a.receive(timeout=0)["params"]["uri"] == "freecad://documents"
+    assert [row["name"] for row in server._read_documents(project)["documents"]] == ["Target"]
+    assert sub_b.receive(timeout=0) is None
+
+
+@pytest.mark.parametrize("console_available", [True, False])
+def test_folder_availability_keeps_a_foreign_path_in_operator_diagnostics(
+    tmp_path,
+    monkeypatch,
+    named_session_pair,
+    console_available,
+):
+    server, ((_, foreign, _), (beta, _, _)) = named_session_pair
+    requested = tmp_path / "requested"
+    requested.mkdir()
+
+    def unavailable(directory, other_folders):
+        assert directory == str(requested)
+        assert str(foreign) in other_folders
+        raise PermissionError(13, "Permission denied", str(foreign))
+
+    monkeypatch.setattr(server_module, "folders_overlap", unavailable)
+    if not console_available:
+
+        def refused_warning(_message):
+            raise RuntimeError("Console closed")
+
+        monkeypatch.setattr(FakeConsole, "PrintWarning", refused_warning)
+    _reset_dispatcher_for_tests()
+    stream = server.dispatch(
+        validated_view(
+            "tools/call",
+            {
+                "name": "request_project_folder",
+                "arguments": {"path": str(requested), "reason": "Work on the requested project"},
+            },
+        ),
+        f"agent:{beta}",
+        "beta",
+    )
+    result = drain_stream(stream, 2)[0]["result"]
+    error = result["structuredContent"]["error"]
+    assert error["details"] == {"reason": "folder_identity_unavailable"}
+    assert str(foreign) not in str(result)
+    assert any(str(foreign) in message for message in FakeConsole.messages) is console_available
+
+
+def test_missing_grant_reserves_an_identity_alias_of_its_existing_parent(
+    tmp_path,
+    monkeypatch,
+    named_session_pair,
+):
+    from mcp_server import agent_paths
+
+    server, ((alpha, _, _), (beta, _, _)) = named_session_pair
+    parent, alias = tmp_path / "parent", tmp_path / "alias"
+    parent.mkdir()
+    alias.mkdir()
+    granted = parent / "workspace"
+    granted.mkdir()
+    server.approve_project_folder(str(granted), session_id=alpha)
+    granted.rmdir()
+    ancestors = agent_paths.directory_ancestors
+    nearest = agent_paths._nearest_existing_directory
+    fallback = []
+
+    def same_identity(path):
+        return ancestors(str(parent)) if path == str(alias) else ancestors(path)
+
+    def record_fallback(path):
+        fallback.append(path)
+        return nearest(path)
+
+    monkeypatch.setattr(agent_paths, "directory_ancestors", same_identity)
+    monkeypatch.setattr(agent_paths, "_nearest_existing_directory", record_fallback)
+    with pytest.raises(protocol.ToolError) as error:
+        server.approve_project_folder(str(alias), session_id=beta)
+    assert error.value.details == {"reason": "project_overlap"}
+    assert str(granted) in fallback
+
+
+def test_removing_dynamic_link_restores_the_source_owner_inventory(named_session_pair, monkeypatch):
+    server, ((alpha, first, scope), _) = named_session_pair
+    callbacks = []
+    monkeypatch.setattr(
+        server_module.QtCore.QTimer,
+        "singleShot",
+        lambda _delay, callback: callbacks.append(callback),
+    )
+    source = FakeDoc("OwnedAssembly")
+    source.FileName = str(first / "assembly.FCStd")
+    desktop = FakeDoc("DesktopTarget")
+    FC_STATE["documents"] = {doc.Name: doc for doc in (source, desktop)}
+    server.claim_opened_document(source, scope)
+    sub = server._registry.register(
+        "alpha", 1, {"resourceSubscriptions": ["freecad://documents"]}, principal=f"agent:{alpha}"
+    )
+    sub.receive(timeout=0)
+    observer = server_module._DocumentObserver(server)
+    holder = types.SimpleNamespace(
+        Document=source, OutList=[types.SimpleNamespace(Document=desktop)]
+    )
+    source.Objects = [holder]
+    observer.slotChangedObject(holder, "TemporaryReference")
+    callbacks.pop()()
+    assert sub.receive(timeout=0)["params"]["uri"] == "freecad://documents"
+    assert server._read_documents(scope)["documents"] == []
+
+    # Native FreeCAD may emit only the dynamic-property removal callback.
+    observer.slotRemoveDynamicProperty(holder, "TemporaryReference")
+    holder.OutList = []
+    callbacks.pop()()
+    assert sub.receive(timeout=0)["params"]["uri"] == "freecad://documents"
+    assert [row["name"] for row in server._read_documents(scope)["documents"]] == ["OwnedAssembly"]
+
+
+@pytest.mark.parametrize("sibling_job", ["activation", "unrelated_object", "cross_document_link"])
+def test_named_refresh_checks_link_changes_without_rejecting_unrelated_work(
+    named_session_pair,
+    monkeypatch,
+    sibling_job,
+):
+    server, ((alpha, first, scope_a), (_, second, scope_b)) = named_session_pair
+    for name, folder, scope in (("Alpha", first, scope_a), ("Beta", second, scope_b)):
+        doc = FakeDoc(name)
+        doc.FileName = str(folder / "model.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+        FC_STATE["documents"][name] = doc
+        server.claim_opened_document(doc, scope)
+    alpha_doc, beta_doc = (FC_STATE["documents"][name] for name in ("Alpha", "Beta"))
+    observer = server_module._DocumentObserver(server)
+    calls = []
+
+    def dispatch_then_edit(fn, **_kwargs):
+        calls.append(fn)
+        outcome = gui_dispatch.Outcome(value=fn())
+        if len(calls) == 1:
+            # The probe is still private even after the GUI callable returned.
+            assert server._require_agent_session(alpha).discovery.probe is None
+            if sibling_job == "unrelated_object":
+                observer.slotCreatedObject(types.SimpleNamespace(Document=beta_doc))
+            if sibling_job == "cross_document_link":
+                link = types.SimpleNamespace(
+                    Document=beta_doc, getTypeIdOfProperty=lambda _name: "App::PropertyXLink"
+                )
+                alpha_doc.Objects = [types.SimpleNamespace(InList=[link])]
+                observer.slotChangedObject(link, "Reference")
+            observer.slotActivateDocument(beta_doc)
+            observer.slotActivateDocument(alpha_doc)  # Restore the active model after a Beta edit.
+        return outcome
+
+    monkeypatch.setattr(gui_dispatch, "dispatch_to_gui", dispatch_then_edit)
+    reply = server.dispatch(
+        validated_view("server/discover", {"refresh": True}), f"agent:{alpha}", "alpha"
+    )["result"]
+    if sibling_job == "cross_document_link":
+        assert reply["refreshError"]["code"] == protocol.VALIDATION_FAILED
+        assert reply["supportedTypesDocument"] is None
+        assert server._require_agent_session(alpha).discovery.probe is None
+    else:
+        assert reply["refreshError"] is None
+        assert reply["supportedTypesDocument"] == "Alpha"
+        assert server._capability_snapshot(scope_a)["supportedTypesDocument"] == "Alpha"
+    assert len(calls) == (1 if sibling_job == "activation" else 2)
+
+
+def test_rejected_named_refresh_keeps_its_last_successful_cache(named_session_pair, monkeypatch):
+    server, ((alpha, first, scope), _) = named_session_pair
+    old, fresh = FakeDoc("Old"), FakeDoc("Fresh")
+    for doc in (old, fresh):
+        doc.FileName = str(first / f"{doc.Name}.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+        FC_STATE["documents"][doc.Name] = doc
+        server.claim_opened_document(doc, scope)
+    server._publish_capability_probe(server._probe_capabilities(scope, old.Name), scope)
+    observer = server_module._DocumentObserver(server)
+
+    def dispatch_then_relabel(fn, **_kwargs):
+        outcome = gui_dispatch.Outcome(value=fn())
+        observer.slotRelabelDocument(old)
+        server._flush_owned_document_updates()
+        return outcome
+
+    monkeypatch.setattr(gui_dispatch, "dispatch_to_gui", dispatch_then_relabel)
+    result = server.dispatch(
+        validated_view("server/discover", {"refresh": True, "document": "Fresh"}),
+        f"agent:{alpha}",
+        "alpha",
+    )["result"]
+    assert result["refreshError"]["code"] == protocol.VALIDATION_FAILED
+    assert result["supportedTypesDocument"] == "Old"
+    assert server._capability_snapshot(scope)["supportedTypesDocument"] == "Old"
+
+
+def test_desktop_placement_and_shape_edits_do_not_request_a_link_visibility_scan(
+    named_session_pair,
+    monkeypatch,
+):
+    server, _ = named_session_pair
+    callbacks = []
+    monkeypatch.setattr(
+        server_module.QtCore.QTimer,
+        "singleShot",
+        lambda _delay, callback: callbacks.append(callback),
+    )
+    desktop = FakeDoc("Desktop")
+    native_types = {"Placement": "App::PropertyPlacement", "Shape": "Part::PropertyPartShape"}
+    obj = types.SimpleNamespace(Document=desktop, getTypeIdOfProperty=native_types.__getitem__)
+    observer = server_module._DocumentObserver(server)
+    observer.slotChangedObject(obj, "Placement")
+    observer.slotChangedObject(obj, "Shape")
+    assert callbacks == []
+    assert server._link_visibility_epoch == server._checked_link_visibility_epoch
+
+
+@pytest.mark.parametrize("entrypoint", ["server/discover", "discover_capabilities"])
+def test_timed_out_named_refresh_cannot_replace_the_cache(
+    named_session_pair,
+    monkeypatch,
+    entrypoint,
+):
+    server, ((alpha, first, scope), _) = named_session_pair
+    old, delayed = FakeDoc("Old"), FakeDoc("Delayed")
+    for doc in (old, delayed):
+        doc.FileName = str(first / f"{doc.Name}.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+        FC_STATE["documents"][doc.Name] = doc
+        server.claim_opened_document(doc, scope)
+    probe_types = server._probe_capabilities
+    server._publish_capability_probe(probe_types(scope, old.Name), scope)
+    entered, release = threading.Event(), threading.Event()
+    waker = _reset_dispatcher_for_tests()
+
+    def blocked_probe(project, document):
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return probe_types(project, document)
+
+    monkeypatch.setattr(server, "_probe_capabilities", blocked_probe)
+    monkeypatch.setattr(server_module, "_PREFLIGHT_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(server_module, "_deadline_for", lambda *_args: 0.05)
+    try:
+        if entrypoint == "server/discover":
+            result = server.dispatch(
+                validated_view("server/discover", {"refresh": True, "document": "Delayed"}),
+                f"agent:{alpha}",
+                "alpha",
+            )["result"]
+            assert result["refreshError"]["code"] == protocol.GUI_DISPATCH_STUCK
+            assert result["supportedTypesDocument"] == "Old"
+        else:
+            stream = server.dispatch(
+                validated_view(
+                    "tools/call",
+                    {
+                        "name": "discover_capabilities",
+                        "arguments": {"refresh": True},
+                    },
+                ),
+                f"agent:{alpha}",
+                "alpha",
+            )
+            result = drain_stream(stream, 2)[0]["result"]
+            assert result["structuredContent"]["error"]["code"] == protocol.GUI_DISPATCH_STUCK
+        assert entered.is_set()
+    finally:
+        release.set()
+        waker.join()
+    assert server._capability_snapshot(scope)["supportedTypesDocument"] == "Old"
+
+
+def test_grant_ancestry_preserves_unavailable_grant_root_for_local_diagnostics(
+    tmp_path,
+    monkeypatch,
+):
+    from mcp_server import agent_paths
+
+    requested = tmp_path / "requested"
+    requested.mkdir()
+    foreign = tmp_path / "parent" / "foreign"
+    ancestors = agent_paths.directory_ancestors
+
+    def verify(path):
+        if path == str(foreign):
+            raise PermissionError(13, "Parent not available", str(foreign.parent))
+        return ancestors(path)
+
+    monkeypatch.setattr(agent_paths, "directory_ancestors", verify)
+    with pytest.raises(OSError) as error:
+        agent_paths.folders_overlap(str(requested), {str(foreign)})
+    assert error.value.filename == str(foreign)
+
+
+def test_revoked_named_session_cannot_open_another_subscription(named_session_pair):
+    server, ((alpha, _, _), _) = named_session_pair
+    server.revoke_agent_session(alpha)
+    with pytest.raises(protocol.ProtocolError, match="The agent session has ended"):
+        server.dispatch(
+            validated_view("subscriptions/listen", {"notifications": {}}), f"agent:{alpha}", "alpha"
+        )
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "relink"),
+    [("server/discover", True), ("discover_capabilities", True), ("server/discover", False)],
+)
+def test_refresh_uses_the_sources_checked_visibility_instead_of_the_old_baseline(
+    named_session_pair,
+    monkeypatch,
+    entrypoint,
+    relink,
+):
+    server, ((alpha, first, scope), _) = named_session_pair
+    old, fresh, desktop = (FakeDoc(name) for name in ("Old", "Fresh", "Desktop"))
+    FC_STATE["documents"] = {doc.Name: doc for doc in (old, fresh, desktop)}
+    for doc in (old, fresh):
+        doc.FileName = str(first / f"{doc.Name}.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+        server.claim_opened_document(doc, scope)
+
+    observer = server_module._DocumentObserver(server)
+    link = types.SimpleNamespace(
+        Document=desktop, getTypeIdOfProperty=lambda _: "App::PropertyXLink"
+    )
+    part = types.SimpleNamespace(InList=[link])
+    fresh.Objects = [part]
+    observer.slotChangedObject(link, "Reference")
+    server._flush_owned_document_updates()
+    assert not server._live_doc_entry(fresh).visible_to_session
+    server._publish_capability_probe(server._probe_capabilities(scope, old.Name), scope)
+
+    part.InList = []
+    observer.slotChangedObject(link, "Reference")
+    calls = []
+
+    def probe_then_reconcile(fn, **_kwargs):
+        calls.append(fn)
+        value = fn()
+        if len(calls) == 1:
+            assert value.snapshot["supportedTypesDocument"] == "Fresh"
+            if relink:
+                part.InList = [link]
+                observer.slotChangedObject(link, "Reference")
+            if entrypoint == "discover_capabilities" or not relink:
+                server._flush_owned_document_updates()
+        return gui_dispatch.Outcome(value=value)
+
+    monkeypatch.setattr(gui_dispatch, "dispatch_to_gui", probe_then_reconcile)
+    if entrypoint == "server/discover":
+        response = server.dispatch(
+            validated_view("server/discover", {"document": "Fresh", "refresh": True}),
+            f"agent:{alpha}",
+            "alpha",
+        )["result"]
+        if relink:
+            assert response["refreshError"]["code"] == protocol.CONSENT_DENIED
+            assert response["supportedTypesDocument"] == "Old"
+        else:
+            assert response["refreshError"] is None
+            assert response["supportedTypesDocument"] == "Fresh"
+    else:
+        stream = server.dispatch(
+            validated_view(
+                "tools/call",
+                {
+                    "name": "discover_capabilities",
+                    "arguments": {"refresh": True},
+                },
+            ),
+            f"agent:{alpha}",
+            "alpha",
+        )
+        result = drain_stream(stream, 2)[0]["result"]
+        error = result["structuredContent"]["error"]
+        assert error["code"] == protocol.CONSENT_DENIED
+        assert error["details"] == {"reason": "project_changed"}
+    assert server._capability_snapshot(scope)["supportedTypesDocument"] == (
+        "Old" if relink else "Fresh"
+    )
+
+
+@pytest.mark.parametrize(
+    "pending_result", ["deadline", "no_budget", "failed_flush", "new_link_event"]
+)
+def test_link_recheck_stays_bounded_and_keeps_the_previous_cache(
+    named_session_pair,
+    monkeypatch,
+    pending_result,
+):
+    server, ((alpha, first, scope), (_, _, _)) = named_session_pair
+    old, fresh, desktop = (FakeDoc(name) for name in ("Old", "Fresh", "Desktop"))
+    FC_STATE["documents"] = {doc.Name: doc for doc in (old, fresh, desktop)}
+    for doc in (old, fresh):
+        doc.FileName = str(first / f"{doc.Name}.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+        server.claim_opened_document(doc, scope)
+    server._publish_capability_probe(server._probe_capabilities(scope, old.Name), scope)
+    previous = server._require_agent_session(alpha).discovery.probe
+    observer = server_module._DocumentObserver(server)
+    now = [100.0]
+    monkeypatch.setattr(server, "_clock", lambda: now[0])
+    monkeypatch.setattr(server_module, "_PREFLIGHT_TIMEOUT_S", 1.0)
+    calls = []
+
+    def dispatch_with_link_events(fn, **_kwargs):
+        calls.append(fn)
+        if len(calls) == 2 and pending_result == "failed_flush":
+            return gui_dispatch.Outcome(error="visibility check failed")
+        result = fn()
+        observer.slotCreatedObject(types.SimpleNamespace(Document=desktop))
+        if pending_result == "deadline":
+            now[0] += 1.0
+        if pending_result == "no_budget":
+            now[0] += 0.95
+        return gui_dispatch.Outcome(value=result)
+
+    monkeypatch.setattr(gui_dispatch, "dispatch_to_gui", dispatch_with_link_events)
+    payload, error = server._refresh_capabilities("Fresh", project=scope)
+    assert payload == {}
+    assert error["code"] == (
+        protocol.GUI_DISPATCH_FAILED
+        if pending_result == "failed_flush"
+        else protocol.VALIDATION_FAILED
+    )
+    if pending_result in {"deadline", "no_budget"}:
+        assert error["details"] == {"reason": "deadline_exceeded"}
+    assert len(calls) == (1 if pending_result in {"deadline", "no_budget"} else 2)
+    assert server._require_agent_session(alpha).discovery.probe is previous
+    server._flush_owned_document_updates()
+    assert server._capability_snapshot(scope)["supportedTypesDocument"] == "Old"
+
+
+@pytest.mark.parametrize("activate_replacement", [False, True])
+@pytest.mark.parametrize("refresh_replacement", [False, True])
+@pytest.mark.parametrize("same_instance", [False, True], ids=["reopen", "revert"])
+def test_same_name_document_updates_follow_the_probed_lifetime(
+    named_session_pair,
+    activate_replacement,
+    refresh_replacement,
+    same_instance,
+):
+    server, ((alpha, folder, scope), _) = named_session_pair
+    observer = server_module._DocumentObserver(server)
+
+    def open_model(path, type_id):
+        doc = FakeDoc("Model")
+        doc.FileName = str(folder / path)
+        doc.supportedTypes = lambda: [type_id]
+        FC_STATE["documents"][doc.Name] = doc
+        observer.slotCreatedDocument(doc)
+        server.claim_opened_document(doc, scope)
+        return doc
+
+    old = open_model("old.FCStd", "Part::Box")
+    server._flush_owned_document_updates()
+    cache = server._require_agent_session(alpha).discovery
+    server._publish_capability_probe(server._probe_capabilities(scope, old.Name), scope)
+    old_entry = server._live_doc_entry(old)
+    assert cache.probe.source_entry is old_entry
+
+    if same_instance:
+        # File > Revert keeps the native document object and replaces its contents.
+        observer.slotDeletedDocument(old)
+        assert server._read_documents(scope)["documents"] == []
+        replacement = old
+        replacement.supportedTypes = lambda: ["Part::Sphere"]
+        observer.slotCreatedDocument(replacement)
+    else:
+        FC_STATE["documents"].pop(old.Name)
+        observer.slotDeletedDocument(old)
+        replacement = open_model("replacement.FCStd", "Part::Sphere")
+    if activate_replacement:
+        observer.slotActivateDocument(replacement)
+    current_entry = server._live_doc_entry(replacement)
+    assert current_entry.uid != old_entry.uid
+    assert current_entry.generation > old_entry.generation
+    assert server.require_document(replacement.Name, project=scope) is replacement
+    assert server._capability_snapshot(scope)["supportedTypesDocument"] is None
+    if refresh_replacement:
+        probe = server._probe_capabilities(scope, replacement.Name)
+        server._publish_capability_probe(probe, scope)
+
+    server._flush_owned_document_updates()
+    assert not old_entry.visible_to_session
+    assert current_entry.visible_to_session
+
+    if refresh_replacement:
+        assert cache.probe is probe
+        assert server._capability_snapshot(scope)["supportedTypes"] == ["Part::Sphere"]
+    else:
+        assert cache.probe is None
+        assert server._capability_snapshot(scope).get("supportedTypesDocument") is None
+
+
+def test_revert_starts_a_new_document_lifetime_in_shared_mode():
+    server = make_server()
+    observer = server_module._DocumentObserver(server)
+    doc = FakeDoc("Model")
+    FC_STATE["documents"][doc.Name] = doc
+    observer.slotCreatedDocument(doc)
+    uid = server.document_identity(doc)
+    observer.slotDeletedDocument(doc)
+    observer.slotCreatedDocument(doc)
+    assert server.document_identity(doc) != uid
+
+
+def test_close_and_flush_rejects_stale_identity_and_preserves_generation(named_session_pair):
+    server, ((_, folder, scope), _) = named_session_pair
+    observer = server_module._DocumentObserver(server)
+    old = FakeDoc("Model")
+    old.FileName = str(folder / "model.FCStd")
+    FC_STATE["documents"][old.Name] = old
+    observer.slotCreatedDocument(old)
+    server.claim_opened_document(old, scope)
+    # Advance the generation enough to detect a reset across reopening.
+    observer.slotBeforeRecomputeDocument(old)
+    observer.slotRecomputedDocument(old)
+    previous_generation = server.document_generation(old)
+
+    del FC_STATE["documents"][old.Name]
+    observer.slotDeletedDocument(old)
+    server._flush_owned_document_updates()
+
+    with pytest.raises(protocol.ToolError, match="no longer the current instance"):
+        server.document_identity(old)
+
+    reopened = FakeDoc(old.Name)
+    FC_STATE["documents"][reopened.Name] = reopened
+    observer.slotCreatedDocument(reopened)
+    assert server.document_generation(reopened) > previous_generation
+
+
+def test_retired_open_document_blocks_only_its_own_file(named_session_pair):
+    server, ((_, folder, owner), (_, other_folder, sibling)) = named_session_pair
+    doc = FakeDoc("RetiringModel")
+    doc.FileName = str(folder / "model.FCStd")
+    FC_STATE["documents"][doc.Name] = doc
+    server.claim_opened_document(doc, owner)
+    server_module._DocumentObserver(server).slotDeletedDocument(doc)
+
+    unrelated = str(other_folder / "part.FCStd")
+    assert server.canonical_path(unrelated, project=sibling) == unrelated
+    with pytest.raises(protocol.ToolError) as refusal:
+        server.canonical_path(doc.FileName, project=owner)
+    assert refusal.value.code == protocol.PATH_NOT_ALLOWED
+    assert refusal.value.details == {"reason": "file_owned_by_another_session"}
+    assert doc.Name not in refusal.value.message
+
+
+@pytest.mark.parametrize("entrypoint", ["server/discover", "discover_capabilities"])
+@pytest.mark.parametrize("deferred_link_check", [False, True])
+def test_deadline_during_source_check_refuses_cache_publication(
+    named_session_pair,
+    monkeypatch,
+    entrypoint,
+    deferred_link_check,
+):
+    server, ((alpha, folder, scope), _) = named_session_pair
+    old, fresh = FakeDoc("Old"), FakeDoc("Fresh")
+    FC_STATE["documents"] = {doc.Name: doc for doc in (old, fresh)}
+    for doc in (old, fresh):
+        doc.FileName = str(folder / f"{doc.Name}.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+        server.claim_opened_document(doc, scope)
+    server._publish_capability_probe(server._probe_capabilities(scope, old.Name), scope)
+    cache = server._require_agent_session(alpha).discovery
+    previous = cache.probe
+
+    now = [100.0]
+    monkeypatch.setattr(server, "_clock", lambda: now[0])
+    monkeypatch.setattr(server_module, "_PREFLIGHT_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(server_module, "_deadline_for", lambda *_args: 1.0)
+    checks = []
+    source_in_scope = server._capability_source_in_scope
+
+    def check_source(snapshot, source_path, *args, **kwargs):
+        visible = source_in_scope(snapshot, source_path, *args, **kwargs)
+        if source_path == fresh.FileName:
+            checks.append(source_path)
+            if not deferred_link_check or len(checks) == 2:
+                now[0] += 1.0
+        return visible
+
+    def dispatch_then_link_event(fn, **kwargs):
+        value = fn()
+        if deferred_link_check and isinstance(value, server_module._CapabilityProbe):
+            server._queue_link_visibility_check()
+        outcome = gui_dispatch.Outcome(value=value)
+        on_finished = kwargs.get("on_finished")
+        if on_finished is not None:
+            on_finished(outcome)
+        return outcome
+
+    monkeypatch.setattr(server, "_capability_source_in_scope", check_source)
+    monkeypatch.setattr(gui_dispatch, "dispatch_to_gui", dispatch_then_link_event)
+    if entrypoint == "server/discover":
+        reply = server.dispatch(
+            validated_view("server/discover", {"document": "Fresh", "refresh": True}),
+            f"agent:{alpha}",
+            "alpha",
+        )["result"]
+        error = reply["refreshError"]
+        assert reply["supportedTypesDocument"] == "Old"
+    else:
+        stream = server.dispatch(
+            validated_view(
+                "tools/call", {"name": "discover_capabilities", "arguments": {"refresh": True}}
+            ),
+            f"agent:{alpha}",
+            "alpha",
+        )
+        error = drain_stream(stream, 2)[0]["result"]["structuredContent"]["error"]
+    assert error["code"] == protocol.VALIDATION_FAILED
+    assert error["details"] == {"reason": "deadline_exceeded"}
+    assert len(checks) == (2 if deferred_link_check else 1)
+    assert cache.probe is previous
+
+
+@pytest.mark.parametrize("refusal", ["cancelled", "draining"])
+def test_discovery_tool_refuses_publication_after_gui_completion(
+    named_session_pair,
+    monkeypatch,
+    refusal,
+):
+    server, ((alpha, folder, scope), _) = named_session_pair
+    doc = FakeDoc("Model")
+    doc.FileName = str(folder / "model.FCStd")
+    doc.supportedTypes = lambda: ["Part::Box"]
+    FC_STATE["documents"] = {doc.Name: doc}
+    server.claim_opened_document(doc, scope)
+    cache = server._require_agent_session(alpha).discovery
+    server._publish_capability_probe(server._probe_capabilities(scope, doc.Name), scope)
+    previous = cache.probe
+    doc.supportedTypes = lambda: ["Part::Sphere"]
+    server._bound = True
+
+    def dispatch_then_refuse(fn, *, cancel_event, on_finished, **_kwargs):
+        outcome = gui_dispatch.Outcome(value=fn())
+        on_finished(outcome)
+        if refusal == "cancelled":
+            cancel_event.set()
+        else:
+            # Hold shutdown in the draining phase until the worker attempts publication.
+            server._state = "draining"
+        return outcome
+
+    monkeypatch.setattr(gui_dispatch, "dispatch_to_gui", dispatch_then_refuse)
+    stream = server.dispatch(
+        validated_view(
+            "tools/call", {"name": "discover_capabilities", "arguments": {"refresh": True}}
+        ),
+        f"agent:{alpha}",
+        "alpha",
+    )
+    error = drain_stream(stream, 2)[0]["result"]["structuredContent"]["error"]
+    if refusal == "cancelled":
+        assert error["code"] == protocol.CONSENT_DENIED
+        assert error["details"] == {"reason": "cancelled"}
+    else:
+        assert error["code"] == protocol.GUI_DISPATCH_FAILED
+        assert "draining" in error["message"]
+    assert cache.probe is previous
+
+
+@pytest.mark.parametrize("entrypoint", ["server/discover", "discover_capabilities"])
+def test_shared_discovery_cannot_publish_after_stop_during_source_check(
+    lifecycle, monkeypatch, entrypoint
+):
+    model = FakeDoc("Model")
+    model.supportedTypes = lambda: ["Part::Box"]
+    FC_STATE["documents"] = {model.Name: model}
+    FC_STATE["active_document"] = model
+    server_module.start_server()
+    server = server_module.get_server()
+    waker = install_waker()
+    previous = server._static_capabilities
+    model.supportedTypes = lambda: ["Part::Sphere"]
+    entered, release = threading.Event(), threading.Event()
+    check_source = server._capability_source_in_scope
+
+    def wait_for_stop(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return check_source(*args, **kwargs)
+
+    def refresh():
+        if entrypoint == "server/discover":
+            reply = dispatch(server, entrypoint, {"refresh": True})["result"]
+            return reply["refreshError"]
+        stream = dispatch(
+            server,
+            "tools/call",
+            {"name": entrypoint, "arguments": {"refresh": True}},
+        )
+        result = drain_stream(stream, 2)[0]["result"]
+        return result["structuredContent"].get("error")
+
+    monkeypatch.setattr(server, "_capability_source_in_scope", wait_for_stop)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        response = executor.submit(refresh)
+        try:
+            assert entered.wait(timeout=5.0)
+            assert server.pending_operation_count() == 1  # The publication scope is still active.
+            assert server_module.stop_server()["state"] == "draining"
+        finally:
+            release.set()
+        error = response.result(timeout=5.0)
+
+    assert error["code"] == protocol.GUI_DISPATCH_FAILED
+    assert error["details"] == {"reason": "server_not_running"}
+    assert server._static_capabilities is previous
+    waker.join()
     run_gui_cleanups()
     assert server.status()["state"] == "stopped"
