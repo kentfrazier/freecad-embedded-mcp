@@ -387,6 +387,33 @@ def test_enrollment_batch_reservation_is_shared_with_single_enrollment(monkeypat
     assert next_event(retry.stream) is None
 
 
+@pytest.mark.parametrize("overflow", [False, True])
+def test_enrollment_reservation_is_released_when_worker_cannot_start(monkeypatch, overflow):
+    principal = protocol.SESSION_REQUEST_PRINCIPAL
+
+    def dispatch(message, _principal, _connection):
+        return {"jsonrpc": "2.0", "id": message["id"], "result": {"content": []}}
+
+    adapter = legacy.LegacyProtocol(dispatch)
+    sid = session_of(initialize(adapter, "2025-03-26", principal=principal))
+    send(adapter, sid, request("notifications/initialized", None), principal=principal)
+    call = call_tool("request_agent_session", 1)
+    message = [call, call_tool("request_agent_session", 2)] if overflow else call
+
+    def worker_unavailable(_thread):
+        raise RuntimeError("worker unavailable")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(threading.Thread, "start", worker_unavailable)
+        refused = send(adapter, sid, message, principal=principal)
+        assert refused.status == 503
+
+    # Retry the same call and ID to verify both the pool slot and ID were released.
+    retry = send(adapter, sid, call, principal=principal)
+    assert next_event(retry.stream)["id"] == 1
+    assert next_event(retry.stream) is None
+
+
 def test_idle_session_expires_but_active_session_survives():
     clock = FakeClock()
     server = make_server(clock=clock)

@@ -132,6 +132,29 @@ def test_load_rotates_a_seed_from_a_group_readable_file(tmp_path):
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
+@pytest.mark.parametrize("rotate", ["remove_seed", "tighten_permissions"])
+def test_stale_settings_save_preserves_rotated_enrollment_credentials(tmp_path, rotate):
+    path = tmp_path / "settings.json"
+    stale = save_settings(valid_settings(require_agent_sessions=True, token="network-bearer"), path)
+    if rotate == "remove_seed":
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        del raw["session_request_seed"]
+        path.write_text(json.dumps(raw), encoding="utf-8")
+    else:
+        if not POSIX:
+            pytest.skip("POSIX profile mode bits")
+        path.chmod(0o640)
+    rotated = load_settings(path)
+
+    saved = save_settings(stale | {"auto_start": True}, path)
+    assert saved["auto_start"]
+    reloaded = load_settings(path)
+    for remote in (False, True):
+        fresh = connection_credential(rotated | {"remote_enabled": remote})
+        assert fresh != connection_credential(stale | {"remote_enabled": remote})
+        assert connection_credential(reloaded | {"remote_enabled": remote}) == fresh
+
+
 @pytest.mark.parametrize("legacy_file", [False, True])
 def test_concurrent_loads_provision_one_credential(tmp_path, legacy_file):
     path = tmp_path / "settings.json"

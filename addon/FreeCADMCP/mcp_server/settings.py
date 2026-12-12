@@ -289,22 +289,30 @@ def _read_settings(path):
 
 
 def save_settings(settings, path=None, *, before_write=None):
-    """Persist normalized settings, pruning excluded saved grants before widening roots."""
+    """Save settings while preserving the current profile's private enrollment seed.
+
+    Retire grants outside the previous root policy before widening it.
+    """
     if path is None:
         path = default_settings_path()
+    if not isinstance(settings, dict):
+        raise SettingsError("Settings must be a JSON object.")
     pruned = committed = False
     try:
         with lock_profile_file(path) as directory:
-            raw, previous, shared = _read_settings(path)
+            _, previous, _ = _read_settings(path)
+            requested = dict(settings)
+            requested.pop("session_request_seed", None)
+            # A Settings dialog can outlive a rotation by another process.
+            # Only the current profile may supply the seed for a settings save.
+            if "session_request_seed" in previous:
+                requested["session_request_seed"] = previous["session_request_seed"]
             normalized = _normalize_settings(
-                settings,
+                requested,
                 generate_token=False,
                 resolve_roots=True,
                 retained_roots=previous["allowed_roots"],
             )
-            old_seed = raw.get("session_request_seed")
-            if shared and old_seed and normalized.get("session_request_seed") == old_seed:
-                normalized["session_request_seed"] = previous["session_request_seed"]
             if before_write is not None:
                 before_write(normalized)
             if previous["allowed_roots"] != normalized["allowed_roots"]:

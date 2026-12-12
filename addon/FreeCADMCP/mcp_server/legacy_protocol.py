@@ -753,32 +753,57 @@ class LegacyProtocol:
             self._inflight += 1
         return active
 
+    def _release_tool_call_locked(self, session: _LegacySession, active: _ActiveRequest) -> None:
+        if session.active_requests.get(active.request_id) is not active:
+            return
+        del session.active_requests[active.request_id]
+        session.active -= 1
+        if session.principal == SESSION_REQUEST_PRINCIPAL:
+            self._enrollment_inflight = False
+        else:
+            self._inflight -= 1
+
     def _spawn_stream(
         self,
         session: _LegacySession,
         members: list[tuple[dict, _ActiveRequest | None]],
+        *,
+        overflow: tuple[dict, ...] = (),
     ) -> LegacyReply:
         """Start the producer thread and answer with an SSE stream reply."""
         from mcp_server.http_server import StreamResponse  # local: import cycle
 
         outer: queue.SimpleQueue = queue.SimpleQueue()
-        threading.Thread(
-            target=self._produce_members,
-            args=(session, members, outer),
-            name="mcp-legacy-call",
-            daemon=True,
-        ).start()
+        try:
+            threading.Thread(
+                target=self._produce_members,
+                args=(session, members, overflow, outer),
+                name="mcp-legacy-batch" if overflow else "mcp-legacy-call",
+                daemon=True,
+            ).start()
+        except BaseException as exc:
+            # No producer owns the reservations when startup fails.
+            with self._lock:
+                for _, active in members:
+                    if active is not None:
+                        self._release_tool_call_locked(session, active)
+            if not isinstance(exc, Exception):
+                raise
+            return _error_reply(503, INTERNAL_ERROR, "Could not start the legacy tool worker.")
         return LegacyReply(200, None, stream=StreamResponse(outer))
 
     def _produce_members(
         self,
         session: _LegacySession,
         members: list[tuple[dict, _ActiveRequest | None]],
+        overflow: tuple[dict, ...],
         outer: queue.SimpleQueue,
     ) -> None:
         """Run the member loop and end the stream with a terminal sentinel."""
         try:
             self._produce_member_loop(session, members, outer)
+            for member in overflow:
+                outer.put(self._busy_tool_payload(session, member["id"]))
         finally:
             outer.put(None)
 
@@ -871,13 +896,7 @@ class LegacyProtocol:
             self._run_tool_call(session, active, message, outer)
         finally:
             with self._lock:
-                if session.active_requests.get(active.request_id) is active:
-                    del session.active_requests[active.request_id]
-                session.active -= 1
-                if session.principal == SESSION_REQUEST_PRINCIPAL:
-                    self._enrollment_inflight = False
-                else:
-                    self._inflight -= 1
+                self._release_tool_call_locked(session, active)
 
     def _run_tool_call(
         self,
@@ -1198,35 +1217,8 @@ class LegacyProtocol:
         for member in notifications:
             self._route_notification(session, member)
         inline = [(member, None) for member in requests if member["method"] != "tools/call"]
-        if overflow:
-            # Excess tools/call members are rejected as SERVER_BUSY tool
-            # results; they never reserve state.
-            return self._spawn_overflow_batch(session, inline, overflow, reserved)
-        return self._spawn_stream(session, [*inline, *reserved])
-
-    def _spawn_overflow_batch(
-        self,
-        session: _LegacySession,
-        inline: list[tuple[dict, _ActiveRequest | None]],
-        overflow: list[dict],
-        reserved: list[tuple[dict, _ActiveRequest]],
-    ) -> LegacyReply:
-        """Run the reservable members, rejecting overflow calls as busy results."""
-        from mcp_server.http_server import StreamResponse  # local: import cycle
-
-        outer: queue.SimpleQueue = queue.SimpleQueue()
-
-        def produce() -> None:
-            """Produce member replies, then one busy payload per overflow call."""
-            try:
-                self._produce_member_loop(session, [*inline, *reserved], outer)
-                for member in overflow:
-                    outer.put(self._busy_tool_payload(session, member.get("id")))
-            finally:
-                outer.put(None)
-
-        threading.Thread(target=produce, name="mcp-legacy-batch", daemon=True).start()
-        return LegacyReply(200, None, stream=StreamResponse(outer))
+        # Excess tools/call members get busy results without reserving a slot.
+        return self._spawn_stream(session, [*inline, *reserved], overflow=tuple(overflow))
 
     def _busy_tool_payload(self, session: _LegacySession, request_id: Any) -> dict:
         """Build the SERVER_BUSY tool-error payload for a refused call."""
