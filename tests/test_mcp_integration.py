@@ -28,7 +28,7 @@ import test_server as ts
 
 # ``test_server`` binds the stub tool modules and then releases the stub
 # package, so these imports resolve the real modules.
-from mcp_server.http_server import McpHTTPServer
+from mcp_server.http_server import McpHTTPServer, _McpRequestHandler
 from mcp_server.legacy_protocol import (
     LEGACY_PROTOCOL_VERSIONS,
 )
@@ -38,7 +38,8 @@ from mcp_server.protocol import (
     META_PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSION,
 )
-from mcp_server.settings import load_settings
+from mcp_server.settings import load_settings, save_settings
+from mcp_server.tools.fem import _create_working_directory
 
 TOKEN = "integration-token"
 
@@ -444,3 +445,434 @@ def test_agent_credentials_scope_resources_across_connections(tmp_path, monkeypa
     finally:
         server.stop()
         waker.join()
+
+
+def test_only_opted_in_sessions_and_live_grants_survive_restart(tmp_path):
+    config = tmp_path / "settings.json"
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(tmp_path)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    first, second, third = tmp_path / "first", tmp_path / "second", tmp_path / "third"
+    first.mkdir()
+    second.mkdir()
+    third.mkdir()
+
+    def start():
+        server = ts.server_module.Server(settings_path=config)
+        server.bind()
+        return server
+
+    def discover(server, token):
+        message, headers = _modern("server/discover", 1)
+        headers["Authorization"] = f"Bearer {token}"
+        status, body, _ = _read_json(_post(server._http, message, headers))
+        return status, body
+
+    server = start()
+    try:
+        persistent = server.create_agent_session("Project agent")
+        temporary = server.create_agent_session("Temporary agent")
+        ending = server.create_agent_session("Another agent")
+        persistent_token = server.agent_session_token(persistent)
+        temporary_token = server.agent_session_token(temporary)
+        ending_token = server.agent_session_token(ending)
+        server.approve_project_folder(str(first), session_id=persistent)
+        server.set_agent_session_persistent(persistent, True)
+        server.approve_project_folder(str(second), session_id=persistent)
+        server.set_working_folder(str(second), session_id=persistent)
+        server.approve_project_folder(str(third), session_id=ending)
+        server.set_agent_session_persistent(ending, True)
+        assert not server.agent_session_is_persistent(temporary)
+    finally:
+        server.stop()
+
+    server = start()
+    try:
+        assert discover(server, temporary_token)[0] == 401
+        status, body = discover(server, persistent_token)
+        assert status == 200
+        assert body["result"]["sessionId"] == persistent
+        assert server.agent_session_is_persistent(persistent)
+        assert server.project_status(persistent) == {
+            "projectRoot": str(second),
+            "projectFolders": [str(first), str(second)],
+        }
+        assert server.project_status(ending) == {
+            "projectRoot": str(third),
+            "projectFolders": [str(third)],
+        }
+        stored = {record.session_id: record for record in server._agent_store.load()}
+        assert [folder.path for folder in stored[persistent].folders] == [str(first), str(second)]
+        assert [folder.path for folder in stored[ending].folders] == [str(third)]
+        server.revoke_project_folder(str(second), session_id=persistent)
+        server.revoke_agent_session(ending)
+        assert discover(server, ending_token)[0] == 401
+    finally:
+        server.stop()
+
+    server = start()
+    try:
+        assert server.project_status(persistent) == {
+            "projectRoot": None,
+            "projectFolders": [str(first)],
+        }
+        assert discover(server, ending_token)[0] == 401
+        server.set_agent_session_persistent(persistent, False)
+        assert discover(server, persistent_token)[0] == 200
+    finally:
+        server.stop()
+
+    server = start()
+    try:
+        assert server.agent_sessions() == []
+        assert discover(server, persistent_token)[0] == 401
+    finally:
+        server.stop()
+
+
+@pytest.mark.parametrize("shared_restart", [False, True])
+def test_widening_after_stop_reconciles_saved_grants(tmp_path, shared_restart):
+    config = tmp_path / "settings.json"
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(tmp_path)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    settings = load_settings(config)
+    excluded = tmp_path / "excluded"
+    kept = tmp_path / "kept"
+    excluded.mkdir()
+    kept.mkdir()
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        identity = server.create_agent_session("Designer")
+        token = server.agent_session_token(identity).encode()
+        server.approve_project_folder(str(excluded), session_id=identity)
+        server.set_agent_session_persistent(identity, True)
+        other = ts.server_module.AgentSessionStore(config)
+        (record,) = other.load()
+        other.save([ts.server_module.replace(record, label="Changed elsewhere")])
+
+        narrowed = settings | {"allowed_roots": [str(kept)]}
+        save_settings(narrowed, config)
+        assert server.apply_settings(narrowed)["profileReloadRequired"]
+        assert other.path.exists()
+        assert other.load()[0].working_folder == str(excluded)
+    finally:
+        server.stop()
+
+    if shared_restart:
+        save_settings(narrowed | {"require_agent_sessions": False}, config)
+        shared = ts.server_module.Server(settings_path=config)
+        shared.bind()
+        try:
+            save_settings(settings | {"require_agent_sessions": False}, config)
+            assert shared.apply_settings(load_settings(config))["applied"] == ["allowed_roots"]
+        finally:
+            shared.stop()
+    save_settings(settings, config)
+    restarted = ts.server_module.Server(settings_path=config)
+    restarted.bind()
+    try:
+        assert restarted._authenticate_agent(token) == f"agent:{identity}"
+        assert restarted.project_status(identity) == {"projectRoot": None, "projectFolders": []}
+        assert restarted._agent_store.load()[0].folders == ()
+    finally:
+        restarted.stop()
+
+
+def test_widening_reports_when_reconciliation_invalidates_live_saved_sessions(
+    tmp_path, monkeypatch
+):
+    config = tmp_path / "settings.json"
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(tmp_path)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    settings = load_settings(config)
+    excluded = tmp_path / "excluded"
+    kept = tmp_path / "kept"
+    excluded.mkdir()
+    kept.mkdir()
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        identity = server.create_agent_session("Designer")
+        token = server.agent_session_token(identity).encode()
+        server.approve_project_folder(str(excluded), session_id=identity)
+        server.set_agent_session_persistent(identity, True)
+
+        def read_only(*_args, **_kwargs):
+            raise ts.server_module.SettingsError("The session file is temporarily read-only.")
+
+        narrower = save_settings(settings | {"allowed_roots": [str(kept)]}, config)
+        with monkeypatch.context() as patch:
+            patch.setattr(server._agent_store, "save", read_only)
+            with pytest.raises(ts.protocol.ToolError):
+                server.apply_settings(narrower)
+        assert server._authenticate_agent(token) == f"agent:{identity}"
+
+        wider = save_settings(settings, config)
+        assert server.apply_settings(wider)["profileReloadRequired"]
+        assert server._authenticate_agent(token) is None
+        assert server.agent_session_rows() == [(identity, "Designer", True, False)]
+    finally:
+        server.stop()
+
+
+@pytest.mark.parametrize("save_unrelated_setting", [False, True])
+def test_legacy_symlink_root_migrates_before_persisting_a_grant(tmp_path, save_unrelated_setting):
+    config = tmp_path / "settings.json"
+    workspace = tmp_path / "workspace"
+    folder = workspace / "models"
+    folder.mkdir(parents=True)
+    link = tmp_path / "legacy-link"
+    try:
+        link.symlink_to(workspace, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks are unavailable")
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(link)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        identity = server.create_agent_session("Designer")
+        token = server.agent_session_token(identity).encode()
+        server.approve_project_folder(str(folder.resolve()), session_id=identity)
+        server.set_agent_session_persistent(identity, True)
+    finally:
+        server.stop()
+    stored = json.loads(config.read_text(encoding="utf-8"))
+    assert stored["allowed_roots"] == [str(workspace.resolve())]
+    assert stored["allowed_roots_resolved"] is True
+    if save_unrelated_setting:
+        save_settings(stored | {"auto_start": True}, config)
+
+    restored = ts.server_module.Server(settings_path=config)
+    restored.bind()
+    try:
+        assert restored._authenticate_agent(token) == f"agent:{identity}"
+        assert restored.project_status(identity) == {
+            "projectRoot": str(folder.resolve()),
+            "projectFolders": [str(folder.resolve())],
+        }
+    finally:
+        restored.stop()
+
+
+@pytest.mark.parametrize("after_stop", ["widen", "restart", "unrelated_save"])
+def test_saved_resolved_root_survives_symlink_retargeting(tmp_path, after_stop):
+    config = tmp_path / "settings.json"
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(tmp_path)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    settings = load_settings(config)
+    excluded = tmp_path / "excluded"
+    kept = tmp_path / "kept"
+    child = kept / "child"
+    link = tmp_path / "link"
+    excluded.mkdir()
+    child.mkdir(parents=True)
+    try:
+        link.symlink_to(child, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks are unavailable")
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        identity = server.create_agent_session("Designer")
+        server.approve_project_folder(str(excluded), session_id=identity)
+        server.set_agent_session_persistent(identity, True)
+        other = ts.server_module.AgentSessionStore(config)
+        (record,) = other.load()
+        other.save([ts.server_module.replace(record, label="Changed elsewhere")])
+
+        narrowed = save_settings(settings | {"allowed_roots": [str(link / "..")]}, config)
+        assert narrowed["allowed_roots"] == [str(kept.resolve())]
+        assert server.apply_settings(narrowed)["profileReloadRequired"]
+    finally:
+        server.stop()
+
+    # Retarget both the input alias and the previously resolved directory.
+    link.unlink()
+    link.symlink_to(tmp_path, target_is_directory=True)
+    kept.rename(tmp_path / "previous")
+    kept.symlink_to(tmp_path, target_is_directory=True)
+    if after_stop == "widen":
+        save_settings(settings, config)
+    elif after_stop == "unrelated_save":
+        saved = save_settings(load_settings(config) | {"auto_start": True}, config)
+        assert saved["allowed_roots"] == narrowed["allowed_roots"]
+    restored = ts.server_module.Server(settings_path=config)
+    restored.bind()
+    try:
+        assert restored.project_status(identity) == {"projectRoot": None, "projectFolders": []}
+        assert restored._agent_store.load()[0].folders == ()
+    finally:
+        restored.stop()
+
+
+def test_moved_recorded_root_requires_an_explicit_new_boundary(tmp_path):
+    config = tmp_path / "settings.json"
+    root = tmp_path / "projects"
+    disk = tmp_path / "disk"
+    root.mkdir()
+    disk.mkdir()
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(root)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        identity = server.create_agent_session("Designer")
+        moved = root.rename(disk / root.name)
+        try:
+            root.symlink_to(moved, target_is_directory=True)
+        except OSError:
+            pytest.skip("Directory symlinks are unavailable")
+        folder = moved / "part"
+        folder.mkdir()
+        with pytest.raises(ts.protocol.ToolError, match="outside its saved location") as exc:
+            server.approve_project_folder(str(folder), session_id=identity)
+        assert exc.value.details["reason"] == "allowed_root_redirected"
+        current = load_settings(config)
+        saved = save_settings(current | {"allowed_roots": [str(moved)]}, config)
+        server.apply_settings(saved)
+        server.approve_project_folder(str(folder), session_id=identity)
+        server.set_agent_session_persistent(identity, True)
+    finally:
+        server.stop()
+
+    restored = ts.server_module.Server(settings_path=config)
+    restored.bind()
+    try:
+        assert restored.project_status(identity) == {
+            "projectRoot": str(folder),
+            "projectFolders": [str(folder)],
+        }
+    finally:
+        restored.stop()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_shared_fem_scratch_respects_recorded_root_boundaries(tmp_path, fallback):
+    tmp_path = tmp_path.resolve()
+    original = tmp_path / "original"
+    original.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    roots = [str(original), str(other)] if fallback else [str(original)]
+    server = ts.server_module.Server(
+        settings={"allowed_roots": roots, "allowed_roots_resolved": True}
+    )
+    ctx = ts.server_module._ProjectContext(server, server._project)
+    moved = original.rename(tmp_path / "moved")
+    try:
+        original.symlink_to(moved, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks are unavailable")
+
+    target = moved / "part.FCStd"
+    with pytest.raises(ts.protocol.ToolError) as exc:
+        ctx.canonical_path(str(original / target.name))
+    assert exc.value.details == {
+        "reason": "allowed_root_redirected",
+        "nextAction": "update_allowed_roots",
+        "path": str(target),
+    }
+    with pytest.raises(ts.protocol.ToolError, match="outside the allowed roots") as exc:
+        ctx.canonical_path(str(tmp_path / "unrelated.FCStd"))
+    assert exc.value.details == {"path": str(tmp_path / "unrelated.FCStd")}
+
+    if fallback:
+        scratch = _create_working_directory(ctx, ctx.require_working_folder())
+        assert Path(scratch).parent == other
+        ctx.check_fem_working_directory(scratch)
+    else:
+        with pytest.raises(ts.protocol.ToolError) as exc:
+            _create_working_directory(ctx, ctx.require_working_folder())
+        assert exc.value.code == ts.protocol.PATH_NOT_ALLOWED
+        assert exc.value.details["reason"] == "allowed_root_redirected"
+    assert not list(moved.iterdir())
+
+
+def test_replaced_saved_directory_requires_a_fresh_grant(tmp_path):
+    config = tmp_path / "settings.json"
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(tmp_path)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    folder = tmp_path / "project"
+    folder.mkdir()
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        session = server.create_agent_session("Designer")
+        server.approve_project_folder(str(folder), session_id=session)
+        server.set_agent_session_persistent(session, True)
+    finally:
+        server.stop()
+
+    moved = folder.rename(tmp_path / "original")
+    folder.mkdir()
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        assert server.agent_session_is_persistent(session)
+        assert server.project_status(session) == {"projectRoot": None, "projectFolders": []}
+        assert server._agent_store.load()[0].folders == ()
+    finally:
+        server.stop()
+
+    folder.rmdir()
+    moved.rename(folder)
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        assert server.project_status(session)["projectFolders"] == []
+        server.approve_project_folder(str(folder), session_id=session)
+        assert server.project_status(session)["projectFolders"] == [str(folder)]
+    finally:
+        server.stop()
+
+
+def test_legacy_initialize_rechecks_saved_profile_after_reading_the_request(tmp_path, monkeypatch):
+    config = tmp_path / "settings.json"
+    config.write_text(json.dumps({"port": 0, "require_agent_sessions": True}), encoding="utf-8")
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        identity = server.create_agent_session("Persistent client")
+        server.set_agent_session_persistent(identity, True)
+        token = server.agent_session_token(identity)
+        other = ts.server_module.AgentSessionStore(config)
+        other.load()
+        authenticate = _McpRequestHandler._authenticated_principal
+        calls = []
+
+        def revision_changes_after_initial_auth(handler):
+            principal = authenticate(handler)
+            calls.append(principal)
+            if len(calls) == 1:
+                other.save([])
+            return principal
+
+        monkeypatch.setattr(
+            _McpRequestHandler,
+            "_authenticated_principal",
+            revision_changes_after_initial_auth,
+        )
+        request = _initialize(LEGACY_PROTOCOL_VERSIONS[-1])
+        status, _, _ = _read_json(
+            _post(server._http, request, {"Authorization": f"Bearer {token}"})
+        )
+        assert status == 401
+        assert calls == [f"agent:{identity}", None]
+        assert server._http.legacy._sessions == {}
+    finally:
+        server.stop()

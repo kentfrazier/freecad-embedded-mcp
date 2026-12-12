@@ -562,19 +562,16 @@ def _create_working_directory(ctx: Any, project_root: str | None) -> str:
     mutation has committed, so a rolled-back preparation never leaves a
     directory behind.
     """
-    if project_root is not None:
-        roots = [project_root]
-    else:
-        roots = list((getattr(ctx, "settings", None) or {}).get("allowed_roots") or [])
+    roots = (project_root,) if project_root is not None else ctx.fem_scratch_roots()
     if not roots:
         raise ToolError(
             PATH_NOT_ALLOWED,
-            "no allowed_roots configured for FEM working directories",
+            "no allowed roots are available for FEM working directories",
         )
     last_error: OSError | None = None
     for root in roots:
         try:
-            return tempfile.mkdtemp(prefix="fem_mcp_", dir=os.path.realpath(root))
+            return tempfile.mkdtemp(prefix="fem_mcp_", dir=root)
         except OSError as exc:
             last_error = exc
     location = (

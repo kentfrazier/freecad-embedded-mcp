@@ -13,6 +13,7 @@ No sockets: requests are driven through ``protocol.validate_request`` +
 """
 
 import base64
+import errno
 import json
 import os
 import queue
@@ -23,6 +24,7 @@ import time
 import types
 import zlib
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -1200,6 +1202,27 @@ def test_project_paths_resolve_from_root_and_refuse_escapes(project_server):
         with pytest.raises(protocol.ToolError) as excinfo:
             server.canonical_path(path)
         assert excinfo.value.code == protocol.PATH_NOT_ALLOWED
+
+
+def test_shared_working_folder_preserves_redirect_guidance(project_server):
+    server, project = project_server
+    project = project.resolve()
+    server.settings.update(allowed_roots=[str(project)], allowed_roots_resolved=True)
+    context = server_module._ProjectContext(server, server._project)
+    relocated = project.rename(project.with_name("relocated"))
+    try:
+        project.symlink_to(relocated, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks are unavailable")
+
+    with pytest.raises(protocol.ToolError, match="under Allowed roots in FreeCAD") as exc:
+        context.require_working_folder()
+    assert exc.value.code == protocol.PATH_NOT_ALLOWED
+    assert exc.value.details == {
+        "reason": "allowed_root_redirected",
+        "nextAction": "update_allowed_roots",
+        "path": str(relocated),
+    }
 
 
 def test_project_inventory_excludes_other_live_documents(project_server):
@@ -4368,16 +4391,13 @@ def test_overflowed_stream_discards_pending_events_after_credential_revocation(n
 def test_named_subscription_admission_refuses_a_concurrent_stop(named_session_pair, monkeypatch):
     server, ((alpha, _, _), _) = named_session_pair
     project_for = server._project_for_principal
-    admissions = []
 
-    def stop_on_recheck(principal):
-        project = project_for(principal)
-        admissions.append(project)
-        if len(admissions) == 2:
-            server.stop()
+    def stop_after_admission(principal, **kwargs):
+        project = project_for(principal, **kwargs)
+        server.stop()
         return project
 
-    monkeypatch.setattr(server, "_project_for_principal", stop_on_recheck)
+    monkeypatch.setattr(server, "_project_for_principal", stop_after_admission)
     with pytest.raises(protocol.ProtocolError, match=r"stopping|ended"):
         server.dispatch(
             validated_view("subscriptions/listen", {"notifications": {}}), f"agent:{alpha}", "alpha"
@@ -5358,3 +5378,959 @@ def test_shared_discovery_cannot_publish_after_stop_during_source_check(
     waker.join()
     run_gui_cleanups()
     assert server.status()["state"] == "stopped"
+
+
+def test_persisted_folder_storage_failure_keeps_live_and_saved_state_consistent(
+    tmp_path, monkeypatch
+):
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]},
+        settings_path=tmp_path / "test-settings.json",
+    )
+    server._state = "running"
+    session = server.create_agent_session("Keep my project")
+    server.approve_project_folder(str(tmp_path), session_id=session)
+    server.set_agent_session_persistent(session, True)
+    token = server.agent_session_token(session)
+
+    def fail(_records, **_kwargs):
+        raise server_module.SettingsError("The profile is temporarily read-only.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server._agent_store, "save", fail)
+        for change in (
+            lambda: server.set_agent_session_persistent(session, False),
+            lambda: server.revoke_project_folder(str(tmp_path), session_id=session),
+        ):
+            with pytest.raises(protocol.ToolError) as excinfo:
+                change()
+            assert excinfo.value.details == {"reason": "session_storage"}
+            assert server.agent_session_is_persistent(session)
+            assert server.project_status(session)["projectFolders"] == [str(tmp_path)]
+            assert server._authenticate_agent(token.encode()) == f"agent:{session}"
+
+    server.revoke_agent_session(session)
+    assert server._authenticate_agent(token.encode()) is None
+    assert server._agent_store.load() == []
+
+
+def test_unwritable_store_cannot_keep_a_locally_revoked_session_active(tmp_path, monkeypatch):
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    server = server_module.Server(settings=settings, settings_path=tmp_path / "settings.json")
+    server._state = "running"
+    identity = server.create_agent_session("Saved seat")
+    other = server.create_agent_session("Temporary seat")
+    server.set_agent_session_persistent(identity, True)
+    token = server.agent_session_token(identity)
+    principal = f"agent:{identity}"
+    operation = server._register_operation(
+        "export",
+        kind="task",
+        task_id=None,
+        principal=principal,
+        deadline_s=10,
+        project=server._current_project(identity),
+    )
+    stream = server.dispatch(
+        validated_view("subscriptions/listen", {"notifications": {}}), principal, "saved"
+    )
+
+    def fail(_records, **_kwargs):
+        raise server_module.SettingsError("The profile is temporarily read-only.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server._agent_store, "save", fail)
+        with pytest.raises(protocol.ToolError, match="was revoked in this running server"):
+            server.revoke_agent_session(identity)
+    assert operation.cancel_event.is_set()
+    assert stream.events.get(timeout=0) is None
+    assert server._authenticate_agent(token.encode()) is None
+    assert server.agent_sessions() == [(other, "Temporary seat")]
+    assert [record.session_id for record in server._agent_store.load()] == [identity]
+    server.set_agent_session_persistent(other, True)
+    assert [record.session_id for record in server._agent_store.load()] == [other]
+
+
+def test_persisted_grants_can_reopen_without_a_working_folder(tmp_path):
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    config = tmp_path / "test-settings.json"
+    server = server_module.Server(settings=settings, settings_path=config)
+    server._state = "running"
+    session = server.create_agent_session("Keep my project")
+    first, second = tmp_path / "first", tmp_path / "second"
+    for path in (first, second):
+        path.mkdir()
+        server.approve_project_folder(str(path), session_id=session)
+    server.set_agent_session_persistent(session, True)
+    server.revoke_project_folder(str(first), session_id=session)
+
+    restored = server_module.Server(settings=settings, settings_path=config)
+    restored._restore_agent_sessions()
+    assert restored.project_status(session) == {
+        "projectRoot": None,
+        "projectFolders": [str(second)],
+    }
+    scope = restored._current_project(session)
+    ctx = server_module._ProjectContext(restored, scope)
+    assert ctx.canonical_path(str(second / "part.FCStd")) == str(second / "part.FCStd")
+    with pytest.raises(protocol.ToolError, match="Select a working folder"):
+        ctx.canonical_path("part.FCStd")
+
+
+@pytest.mark.parametrize("trigger", ["stream", "sweep", "local_revoke"])
+def test_stale_profile_instance_retires_live_work_and_streams(tmp_path, trigger):
+    config = tmp_path / "settings.json"
+    server = server_module.Server(settings={"require_agent_sessions": True}, settings_path=config)
+    server._state = "running"
+    session = server.create_agent_session("Project seat")
+    temporary = server.create_agent_session("Temporary seat")
+    server.set_agent_session_persistent(session, True)
+    old_token = server.agent_session_token(session)
+    temporary_token = server.agent_session_token(temporary)
+    streams = {}
+    operations = {}
+    for identity in (session, temporary):
+        principal = f"agent:{identity}"
+        streams[identity] = server.dispatch(
+            validated_view(
+                "subscriptions/listen",
+                {"notifications": {"resourceSubscriptions": ["freecad://documents"]}},
+            ),
+            principal,
+            identity,
+        )
+        streams[identity].events.get(timeout=0)
+        operations[identity] = server._register_operation(
+            "export",
+            kind="task",
+            task_id=None,
+            principal=principal,
+            deadline_s=10,
+            project=server._current_project(identity),
+        )
+        server._publish_documents_updated(identity)
+
+    other_store = server_module.AgentSessionStore(config)
+    assert [record.session_id for record in other_store.load()] == [session]
+    other_store.save([])
+
+    if trigger == "sweep":
+        server._service_actions()
+    elif trigger == "local_revoke":
+        with pytest.raises(protocol.ToolError) as error:
+            server.revoke_agent_session(session)
+        assert error.value.details == {"reason": "session_storage"}
+        assert operations[session].cancel_event.is_set()
+    assert streams[session].events.get(timeout=0) is None
+    assert operations[session].cancel_event.is_set()
+    assert streams[temporary].events.get(timeout=0)["params"]["uri"] == "freecad://documents"
+    assert not operations[temporary].cancel_event.is_set()
+    assert server._authenticate_agent(temporary_token.encode()) == f"agent:{temporary}"
+    assert server._authenticate_agent(old_token.encode()) is None
+    assert not server._agent_principal_is_live(f"agent:{session}")
+    with pytest.raises(protocol.ProtocolError):
+        server._project_for_principal(f"agent:{session}")
+    other_session = server.create_agent_session("New seat")
+    with pytest.raises(protocol.ToolError) as excinfo:
+        server.set_agent_session_persistent(other_session, True)
+    assert excinfo.value.details == {"reason": "session_storage"}
+    assert not server.agent_session_is_persistent(other_session)
+    assert other_store.load() == []
+
+
+def test_unavailable_stamp_after_persistence_cannot_acknowledge_revocation(tmp_path, monkeypatch):
+    config = tmp_path / "settings.json"
+    settings = {"require_agent_sessions": True}
+    server = server_module.Server(settings=settings, settings_path=config)
+    server._state = "running"
+    session = server.create_agent_session("Project seat")
+    token = server.agent_session_token(session)
+    store = server._agent_store
+    real_stamp = store._current_stamp
+    failed = False
+
+    def fail_after_replacement():
+        nonlocal failed
+        if store.path.exists() and not failed:
+            failed = True
+            raise PermissionError("The committed file cannot be identified.")
+        return real_stamp()
+
+    monkeypatch.setattr(store, "_current_stamp", fail_after_replacement)
+    server.set_agent_session_persistent(session, True)
+    assert failed and server.agent_session_is_persistent(session)
+    server._service_actions()
+    assert server._authenticate_agent(token.encode()) is None
+    with pytest.raises(protocol.ToolError) as error:
+        server.revoke_agent_session(session)
+    assert error.value.details == {"reason": "session_storage"}
+
+    recovered = server_module.Server(settings=settings, settings_path=config)
+    recovered._restore_agent_sessions()
+    recovered._state = "running"
+    assert recovered._authenticate_agent(token.encode()) == f"agent:{session}"
+    recovered.revoke_agent_session(session)
+    assert store.load() == []
+
+
+def test_lock_cleanup_failure_after_opt_in_still_allows_durable_revocation(tmp_path, monkeypatch):
+    from mcp_server import agent_sessions
+
+    config = tmp_path / "settings.json"
+    server = server_module.Server(settings={"require_agent_sessions": True}, settings_path=config)
+    server._state = "running"
+    identity = server.create_agent_session("Project seat")
+    lock = agent_sessions.lock_profile_file
+
+    @contextmanager
+    def fail_on_exit(path, **kwargs):
+        with lock(path, **kwargs) as directory:
+            yield directory
+        raise server_module.SettingsError("Lock descriptor cleanup failed after replacement.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_sessions, "lock_profile_file", fail_on_exit)
+        server.set_agent_session_persistent(identity, True)
+    assert server.agent_session_is_persistent(identity)
+    server.revoke_agent_session(identity)
+    assert agent_sessions.AgentSessionStore(config).load() == []
+
+
+def test_stopping_before_a_pruned_snapshot_preserves_other_saved_sessions(tmp_path, monkeypatch):
+    config = tmp_path / "settings.json"
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    server = server_module.Server(settings=settings, settings_path=config)
+    server._state = "running"
+    identities = []
+    for label in ("First", "Second"):
+        folder = tmp_path / label
+        folder.mkdir()
+        identity = server.create_agent_session(label)
+        server.approve_project_folder(str(folder), session_id=identity)
+        server.set_agent_session_persistent(identity, True)
+        identities.append(identity)
+    (tmp_path / "First").rmdir()
+    before = server._agent_store.path.read_bytes()
+    entered, release = threading.Event(), threading.Event()
+    save = server._save_agent_sessions
+
+    def pause(changes, **kwargs):
+        entered.set()
+        assert release.wait(timeout=5)
+        save(changes, **kwargs)
+
+    monkeypatch.setattr(server, "_save_agent_sessions", pause)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        request = executor.submit(server._project_for_principal, f"agent:{identities[0]}")
+        try:
+            assert entered.wait(timeout=5)
+            assert server.stop()["state"] != "running"
+        finally:
+            release.set()
+        with pytest.raises(protocol.ProtocolError, match="Start the MCP server"):
+            request.result(timeout=5)
+    assert server._agent_store.path.read_bytes() == before
+    assert [record.session_id for record in server._agent_store.load()] == identities
+
+
+@pytest.mark.parametrize(
+    "change", ["transient_stat_failure", "external_records", "restored_before_sweep"]
+)
+def test_unavailable_saved_session_cannot_be_revived_by_unchecking(tmp_path, monkeypatch, change):
+    config = tmp_path / "settings.json"
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    server = server_module.Server(settings=settings, settings_path=config)
+    server._state = "running"
+    identity = server.create_agent_session("Project seat")
+    folder = tmp_path / "project"
+    folder.mkdir()
+    server.approve_project_folder(str(folder), session_id=identity)
+    token = server.agent_session_token(identity).encode()
+    server.set_agent_session_persistent(identity, True)
+    if change == "transient_stat_failure":
+
+        def unavailable():
+            raise PermissionError("Profile temporarily unreachable.")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(server._agent_store, "_current_stamp", unavailable)
+            server._service_actions()
+    else:
+        external = server_module.AgentSessionStore(config)
+        saved = external.load()
+        external.save([])
+        if change == "restored_before_sweep":
+            assert server._authenticate_agent(token) is None
+            external.save(saved)
+        server._service_actions()
+        if change == "external_records":
+            external.save(saved)
+
+    assert server.agent_session_rows() == [(identity, "Project seat", True, False)]
+    with pytest.raises(protocol.ToolError, match="Reload saved sessions"):
+        server.set_agent_session_persistent(identity, False)
+    with pytest.raises(protocol.ToolError, match="Reload saved sessions"):
+        server.project_status(identity)
+    with pytest.raises(protocol.ToolError, match="Reload saved sessions"):
+        server.approve_project_folder(str(folder), session_id=identity)
+    assert server._authenticate_agent(token) is None
+    assert not server._agent_principal_is_live(f"agent:{identity}")
+    unrelated = server.create_agent_session("Another seat")
+    with pytest.raises(protocol.ToolError) as refused:
+        server.set_agent_session_persistent(unrelated, True)
+    assert refused.value.details == {"reason": "session_storage"}
+
+
+@pytest.mark.parametrize("cause", ["cancelled", "timeout"])
+def test_folder_approval_rechecks_authority_at_saved_profile_replace(tmp_path, monkeypatch, cause):
+    from mcp_server import agent_sessions
+
+    config = tmp_path / "settings.json"
+    now = [100.0]
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    server = server_module.Server(settings=settings, settings_path=config, clock=lambda: now[0])
+    server._state = "running"
+    identity = server.create_agent_session("Project seat")
+    server.set_agent_session_persistent(identity, True)
+    folder = tmp_path / "project"
+    folder.mkdir()
+    project = server._current_project(identity)
+    operation = server._register_operation(
+        "request_project_folder",
+        kind="blocking",
+        task_id=None,
+        principal=f"agent:{identity}",
+        deadline_s=10,
+        project=project,
+    )
+    lock = agent_sessions.lock_profile_file
+    before = server._agent_store.path.read_bytes()
+
+    @contextmanager
+    def pause_before_lock(path, **kwargs):
+        if cause == "cancelled":
+            operation.cancel_event.set()
+        else:
+            now[0] += 15
+        with lock(path, **kwargs) as directory:
+            yield directory
+
+    monkeypatch.setattr(agent_sessions, "lock_profile_file", pause_before_lock)
+    with pytest.raises(protocol.ToolError) as refusal:
+        server.approve_project_folder(
+            str(folder),
+            session_id=identity,
+            approved_operation=operation,
+            expected_project=project,
+        )
+    assert refusal.value.details == {"reason": cause}
+    assert server._current_project(identity) is project
+    assert server._agent_store.path.read_bytes() == before
+
+
+def test_failed_bind_keeps_another_instances_saved_sessions_current(tmp_path, monkeypatch):
+    config = tmp_path / "settings.json"
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)], "port": 0}
+    config.write_text(json.dumps(settings), encoding="utf-8")
+    first = server_module.Server(settings_path=config)
+    first._state = "running"
+    identity = first.create_agent_session("Project seat")
+    token = first.agent_session_token(identity)
+    folder = tmp_path / "project"
+    folder.mkdir()
+    first.approve_project_folder(str(folder), session_id=identity)
+    first.set_agent_session_persistent(identity, True)
+    before = first._agent_store.path.read_bytes()
+    folder.rmdir()
+
+    def unavailable_listener(*_args, **_kwargs):
+        raise OSError("Address already in use")
+
+    monkeypatch.setattr(server_module, "McpHTTPServer", unavailable_listener)
+    second = server_module.Server(settings_path=config)
+    with pytest.raises(OSError, match="Address already in use"):
+        second.bind()
+
+    assert second.status()["state"] == "stopped"
+    assert second.agent_sessions() == []
+    assert first._agent_store.path.read_bytes() == before
+    assert first._authenticate_agent(token.encode()) == f"agent:{identity}"
+
+
+def test_startup_sweep_does_not_invalidate_its_own_pruned_profile(tmp_path, monkeypatch, lifecycle):
+    config = tmp_path / "settings.json"
+    settings = {
+        "require_agent_sessions": True,
+        "allowed_roots": [str(tmp_path)],
+        "port": 0,
+        "local_token": "C" * 43,
+    }
+    first = server_module.Server(settings=settings, settings_path=config)
+    first._state = "running"
+    identity = first.create_agent_session("Project seat")
+    token = first.agent_session_token(identity).encode()
+    folder = tmp_path / "project"
+    folder.mkdir()
+    first.approve_project_folder(str(folder), session_id=identity)
+    first.set_agent_session_persistent(identity, True)
+    folder.rmdir()
+
+    restored = server_module.Server(settings=settings, settings_path=config)
+    store = restored._agent_store
+    current_stamp = store._current_stamp
+    swept = False
+
+    def sweep_after_replacement():
+        nonlocal swept
+        stamp = current_stamp()
+        if not swept and store._stamp is not None and stamp != store._stamp:
+            swept = True
+            assert restored.status()["state"] == "starting"
+            restored._service_actions()
+        return stamp
+
+    monkeypatch.setattr(store, "_current_stamp", sweep_after_replacement)
+    restored.bind()
+    assert swept
+    assert restored.project_status(identity) == {"projectRoot": None, "projectFolders": []}
+    assert restored._authenticate_agent(token) == f"agent:{identity}"
+    restored.stop()
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_restore_distinguishes_overlap_from_directory_verification(
+    tmp_path, monkeypatch, unavailable
+):
+    config = tmp_path / "settings.json"
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]},
+        settings_path=config,
+    )
+    path = tmp_path / "project"
+    path.mkdir()
+    folder = server_module.SavedFolder.current(str(path))
+    saved = [
+        server_module.SavedAgentSession(
+            str(number) * 32, f"Seat {number}", character * 43, folder.path, (folder,)
+        )
+        for number, character in ((1, "A"), (2, "B"))
+    ]
+    server._agent_store.save(saved)
+
+    if unavailable:
+
+        def refuse(*_args):
+            raise protocol.ToolError(
+                protocol.PATH_NOT_ALLOWED,
+                "Could not verify a folder grant. The FreeCAD Report view identifies it.",
+                {"reason": "folder_identity_unavailable"},
+            )
+
+        monkeypatch.setattr(server, "check_project_folder_available", refuse)
+    message = "Report view" if unavailable else "overlapping project folders"
+    with pytest.raises(server_module.SettingsError, match=message):
+        server._restore_agent_sessions()
+    assert server._agent_store.load() == saved
+
+
+def test_temporary_sessions_remain_available_during_a_saved_session_write(tmp_path, monkeypatch):
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]},
+        settings_path=tmp_path / "settings.json",
+    )
+    server._state = "running"
+    persistent = server.create_agent_session("Saved seat")
+    temporary = server.create_agent_session("Temporary seat")
+    credential = server.agent_session_token(temporary)
+    entered, release = threading.Event(), threading.Event()
+    save = server._agent_store.save
+
+    def blocked(records, **kwargs):
+        entered.set()
+        assert release.wait(timeout=5)
+        save(records, **kwargs)
+
+    def check_temporary():
+        principal = f"agent:{temporary}"
+        assert server._authenticate_agent(credential.encode()) == principal
+        response = server.dispatch(validated_view("server/discover"), principal, "temporary")
+        assert response["result"]["sessionId"] == temporary
+        assert server.status()["state"] == "running"
+
+    monkeypatch.setattr(server._agent_store, "save", blocked)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        saving = executor.submit(server.set_agent_session_persistent, persistent, True)
+        try:
+            assert entered.wait(timeout=5)
+            executor.submit(check_temporary).result(timeout=2)
+        finally:
+            release.set()
+        saving.result(timeout=5)
+    assert server.agent_session_is_persistent(persistent)
+
+
+@pytest.mark.parametrize("failure", ["write", "stat"])
+def test_failed_root_narrowing_leaves_all_grants_intact_until_retry(tmp_path, monkeypatch, failure):
+    config = tmp_path / "settings.json"
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    server = server_module.Server(settings=settings, settings_path=config)
+    server._state = "running"
+    sessions = []
+    for label in ("Saved", "Temporary"):
+        folder = tmp_path / label
+        folder.mkdir()
+        identity = server.create_agent_session(label)
+        sessions.append(identity)
+        server.approve_project_folder(str(folder), session_id=identity)
+    server.set_agent_session_persistent(sessions[0], True)
+    admitted = {identity: server._current_project(identity) for identity in sessions}
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    narrowed = settings | {"allowed_roots": [str(kept)]}
+
+    def fail(_records, **_kwargs):
+        raise server_module.SettingsError("The profile is temporarily read-only.")
+
+    def unavailable():
+        raise PermissionError("The profile is temporarily unreachable.")
+
+    with monkeypatch.context() as patch:
+        if failure == "write":
+            patch.setattr(server._agent_store, "save", fail)
+        else:
+            patch.setattr(server._agent_store, "_current_stamp", unavailable)
+        with pytest.raises(protocol.ToolError) as error:
+            server.apply_settings(narrowed)
+        assert error.value.details == {"reason": "session_storage"}
+    assert server.settings["allowed_roots"] == settings["allowed_roots"]
+    assert not server._agent_store.profile_changed
+    for identity, project in admitted.items():
+        assert server._current_project(identity) is project
+
+    assert server.apply_settings(narrowed)["applied"] == ["allowed_roots"]
+    assert all(not server.project_status(identity)["projectFolders"] for identity in sessions)
+    assert server._agent_store.load()[0].folders == ()
+    server.apply_settings(settings)
+    assert all(not server.project_status(identity)["projectFolders"] for identity in sessions)
+
+
+@pytest.mark.parametrize("observe_first", ["neither", "authentication", "sweep"])
+def test_stale_saved_profile_does_not_block_live_root_narrowing(
+    tmp_path, monkeypatch, observe_first
+):
+    config = tmp_path / "settings.json"
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    server = server_module.Server(settings=settings, settings_path=config)
+    server._state = "running"
+    saved, temporary = (server.create_agent_session(label) for label in ("Saved", "Temporary"))
+    for identity, name in ((saved, "saved"), (temporary, "temporary")):
+        folder = tmp_path / name
+        folder.mkdir()
+        server.approve_project_folder(str(folder), session_id=identity)
+    token = server.agent_session_token(saved).encode()
+    server.set_agent_session_persistent(saved, True)
+    external = server_module.AgentSessionStore(config)
+    (record,) = external.load()
+    external.save([server_module.replace(record, label="Updated elsewhere")])
+    before = external.path.read_bytes()
+    if observe_first != "neither":
+        if observe_first == "sweep":
+            server._service_actions()
+        else:
+            assert server._authenticate_agent(token) is None
+
+        def fail(*_args, **_kwargs):
+            pytest.fail("a known stale profile must not be written")
+
+        monkeypatch.setattr(server._agent_store, "save", fail)
+
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    narrowed = settings | {"allowed_roots": [str(kept)]}
+    config.write_text(json.dumps(narrowed), encoding="utf-8")
+    result = server.apply_settings(narrowed)
+    assert result == {
+        "applied": ["allowed_roots"],
+        "restartRequired": [],
+        "profileReloadRequired": True,
+    }
+    assert server.settings["allowed_roots"] == [str(kept)]
+    assert server.project_status(temporary) == {"projectRoot": None, "projectFolders": []}
+    assert server._authenticate_agent(token) is None
+    assert external.path.read_bytes() == before
+    for attempt in (server.check_allowed_roots, server.apply_settings):
+        with pytest.raises(protocol.ToolError) as refusal:
+            attempt(settings)
+        assert refusal.value.details == {"reason": "profile_reload_required"}
+    assert server.settings["allowed_roots"] == [str(kept)]
+
+    server.stop()
+    monkeypatch.setattr(server_module, "McpHTTPServer", FakeHTTP)
+    restored = server_module.Server(settings_path=config)
+    restored.bind()
+    try:
+        assert restored._authenticate_agent(token) == f"agent:{saved}"
+        assert restored.project_status(saved) == {"projectRoot": None, "projectFolders": []}
+        assert restored._agent_store.load()[0].folders == ()
+        restored.check_allowed_roots(settings)
+        restored.apply_settings(settings)
+        assert restored.project_status(saved)["projectFolders"] == []
+    finally:
+        restored.stop()
+
+
+@pytest.mark.parametrize("invalidate_first", [False, True])
+def test_unverifiable_profile_with_an_external_only_grant_defers_root_pruning(
+    tmp_path, monkeypatch, invalidate_first
+):
+    config = tmp_path / "settings.json"
+    kept = tmp_path / "kept"
+    external_folder = tmp_path / "external"
+    kept.mkdir()
+    external_folder.mkdir()
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    server = server_module.Server(settings=settings, settings_path=config)
+    server._state = "running"
+    identity = server.create_agent_session("Designer")
+    server.approve_project_folder(str(kept), session_id=identity)
+    server.set_agent_session_persistent(identity, True)
+    other = server_module.AgentSessionStore(config)
+    records = other.load()
+    folder = server_module.SavedFolder.current(str(external_folder))
+    records.append(
+        server_module.SavedAgentSession("1" * 32, "External seat", "B" * 43, folder.path, (folder,))
+    )
+    other.save(records)
+    before = other.path.read_bytes()
+
+    def unavailable():
+        raise PermissionError("The profile is temporarily unreachable.")
+
+    narrowed = settings | {"allowed_roots": [str(kept)]}
+    with monkeypatch.context() as patch:
+        patch.setattr(server._agent_store, "_current_stamp", unavailable)
+        if invalidate_first:
+            server._service_actions()
+        assert server.apply_settings(narrowed)["profileReloadRequired"]
+    assert other.path.read_bytes() == before
+    assert server.settings["allowed_roots"] == narrowed["allowed_roots"]
+    with pytest.raises(protocol.ToolError, match="before widening"):
+        server.check_allowed_roots(settings)
+
+
+@pytest.mark.parametrize("failure", ["permissions", "stamp_after_save"])
+def test_known_unavailable_profile_allows_root_narrowing_before_sweep(
+    tmp_path, monkeypatch, failure
+):
+    config = tmp_path / "settings.json"
+    folder = tmp_path / "project"
+    folder.mkdir()
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    server = server_module.Server(settings=settings, settings_path=config)
+    server._state = "running"
+    identity = server.create_agent_session("Designer")
+    token = server.agent_session_token(identity).encode()
+    server.approve_project_folder(str(folder), session_id=identity)
+    store = server._agent_store
+
+    original_stamp = store._current_stamp
+
+    def stamp_after_save():
+        if store.path.exists():
+            raise PermissionError("The saved file cannot be identified.")
+        return original_stamp()
+
+    if failure == "permissions":
+        if os.name != "posix":
+            pytest.skip("POSIX profile mode bits")
+        server.set_agent_session_persistent(identity, True)
+        store.path.chmod(0o644)
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_current_stamp", stamp_after_save)
+            server.set_agent_session_persistent(identity, True)
+
+    assert server.agent_session_rows() == [(identity, "Designer", True, True)]
+    narrowed = settings | {"allowed_roots": [str(kept)]}
+    assert server.apply_settings(narrowed)["profileReloadRequired"]
+    assert server.settings["allowed_roots"] == [str(kept)]
+    assert server.agent_session_rows() == [(identity, "Designer", True, False)]
+    assert server._authenticate_agent(token) is None
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+def test_failed_grant_retirement_reports_an_application_error(tmp_path, monkeypatch, refresh):
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]},
+        settings_path=tmp_path / "settings.json",
+    )
+    server._state = "running"
+    identity = server.create_agent_session("Designer")
+    project = tmp_path / "project"
+    project.mkdir()
+    server.approve_project_folder(str(project), session_id=identity)
+    server.set_agent_session_persistent(identity, True)
+    project.rmdir()
+
+    def read_only(*_args, **_kwargs):
+        raise server_module.SettingsError("The profile is read-only.")
+
+    monkeypatch.setattr(server._agent_store, "save", read_only)
+    monkeypatch.setattr(gui_dispatch, "dispatch_to_gui", lambda *_a, **_k: pytest.fail("GUI work"))
+    principal = f"agent:{identity}"
+    inspect = validated_view("tools/call", {"name": "inspect_documents", "arguments": {}})
+    response = server.dispatch(inspect, principal, "designer")["result"]
+    assert response["isError"]
+    assert response["structuredContent"]["error"]["details"] == {"reason": "session_storage"}
+    for name, arguments, code in (
+        ("run_script", {}, protocol.METHOD_NOT_FOUND),
+        ("missing_tool", {}, protocol.METHOD_NOT_FOUND),
+        ("discover_capabilities", {"refresh": "yes"}, protocol.INVALID_PARAMS),
+    ):
+        request = validated_view("tools/call", {"name": name, "arguments": arguments})
+        with pytest.raises(protocol.ProtocolError) as refusal:
+            server.dispatch(request, principal, "designer")
+        assert refusal.value.code == code
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            server._agent_store, "save", lambda *_a, **_k: pytest.fail("unexpected grant cleanup")
+        )
+        for method, params, code in (
+            ("prompts/list", {}, protocol.METHOD_NOT_FOUND),
+            ("resources/read", {"uri": "freecad://unknown"}, protocol.INVALID_PARAMS),
+        ):
+            with pytest.raises(protocol.ProtocolError) as refusal:
+                server.dispatch(validated_view(method, params), principal, "designer")
+            assert refusal.value.code == code
+    discover = validated_view("server/discover", {"refresh": refresh})
+    response = server.dispatch(discover, principal, "designer")["result"]
+    assert response["supportedTypesDocument"] is None
+    assert response["refreshError"]["details"] == {"reason": "session_storage"}
+    assert response["sessionId"] == identity
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_fresh_requests_retire_a_replaced_grant_and_can_request_access_again(tmp_path, persistent):
+    config = tmp_path / "settings.json"
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    server = server_module.Server(settings=settings, settings_path=config)
+    server._state = "running"
+    identity = server.create_agent_session("Project seat")
+    server.set_agent_session_persistent(identity, persistent)
+    folder = tmp_path / "project"
+    folder.mkdir()
+    admitted = server.approve_project_folder(str(folder), session_id=identity)
+    folder.rename(tmp_path / "original")
+    folder.mkdir()
+
+    project = server._project_for_principal(f"agent:{identity}")
+    assert server._read_documents(project)["projectFolders"] == []
+    assert server.project_status(identity) == {"projectRoot": None, "projectFolders": []}
+    if persistent:
+        assert server._agent_store.load()[0].folders == ()
+    with pytest.raises(protocol.ToolError) as error:
+        server._check_project(admitted)
+    assert error.value.details == {"reason": "project_changed"}
+    replacement = server.approve_project_folder(str(folder), session_id=identity)
+    assert replacement.root == str(folder)
+    assert not server._request_project_is_valid(admitted)
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_temporary_filesystem_outage_preserves_the_grant(tmp_path, monkeypatch, persistent):
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]},
+        settings_path=tmp_path / "settings.json",
+    )
+    server._state = "running"
+    identity = server.create_agent_session("Project seat")
+    folder = tmp_path / "project"
+    folder.mkdir()
+    original = server.approve_project_folder(str(folder), session_id=identity)
+    server.set_agent_session_persistent(identity, persistent)
+    store = server._agent_store.path
+    before = store.read_bytes() if persistent else None
+    stat = os.stat
+
+    def intermittent(path, *args, **kwargs):
+        if os.fspath(path) == str(folder):
+            raise OSError(errno.EIO, "Filesystem temporarily unreachable")
+        return stat(path, *args, **kwargs)
+
+    principal = f"agent:{identity}"
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", intermittent)
+        response = server.dispatch(
+            validated_view("tools/call", {"name": "inspect_documents", "arguments": {}}),
+            principal,
+            "agent",
+        )["result"]
+        assert response["isError"]
+        error = response["structuredContent"]["error"]
+        assert error["code"] == protocol.PATH_NOT_ALLOWED
+        assert error["details"] == {"reason": "project_folder_unavailable"}
+        assert server._current_project(identity) is original
+    assert server._project_for_principal(principal) is original
+    assert server._request_project_is_valid(original)
+    if persistent:
+        assert store.read_bytes() == before
+
+
+def test_revocation_while_a_folder_check_is_pending_ends_admission(tmp_path, monkeypatch):
+    config = tmp_path / "settings.json"
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]},
+        settings_path=config,
+    )
+    server._state = "running"
+    identity = server.create_agent_session("Project seat")
+    folder = tmp_path / "project"
+    folder.mkdir()
+    server.approve_project_folder(str(folder), session_id=identity)
+    server.set_agent_session_persistent(identity, True)
+    folder.rmdir()
+    before = server._revalidate_session_folders
+    entered, release = threading.Event(), threading.Event()
+
+    def pause(project):
+        revalidated = before(project)
+        entered.set()
+        assert release.wait(timeout=5)
+        return revalidated
+
+    monkeypatch.setattr(server, "_revalidate_session_folders", pause)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        request = executor.submit(server._project_for_principal, f"agent:{identity}")
+        try:
+            assert entered.wait(timeout=5)
+            external = server_module.AgentSessionStore(config)
+            assert external.load()
+            external.save([])
+            server._service_actions()
+        finally:
+            release.set()
+        with pytest.raises(protocol.ProtocolError, match="The agent session has ended"):
+            request.result(timeout=5)
+
+
+def test_replaced_folder_during_a_request_reports_project_change(named_session_pair):
+    server, ((_, folder, admitted), _) = named_session_pair
+    folder.rename(folder.with_name("original"))
+    folder.mkdir()
+
+    with pytest.raises(protocol.ToolError) as refusal:
+        server._check_project(admitted)
+    assert refusal.value.code == protocol.CONSENT_DENIED
+    assert refusal.value.details == {"reason": "project_changed"}
+
+
+def test_task_owner_can_poll_and_cancel_during_a_folder_outage(named_session_pair, monkeypatch):
+    server, ((owner, folder, _), (other, _, _)) = named_session_pair
+    principal = f"agent:{owner}"
+    record = server._task_store.create("export", {}, principal=principal)
+    request = validated_view("tasks/cancel", {"taskId": record.task_id}, capabilities=TASKS_CAPS)
+    poll = validated_view("tasks/get", {"taskId": record.task_id}, capabilities=TASKS_CAPS)
+    stat = os.stat
+
+    def unavailable(path, *args, **kwargs):
+        if os.fspath(path) == str(folder):
+            raise OSError(errno.EIO, "Filesystem temporarily unreachable")
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", unavailable)
+    with pytest.raises(protocol.ProtocolError):
+        server.dispatch(request, f"agent:{other}", "other")
+    assert not record.cancel_event.is_set()
+    assert server.dispatch(poll, principal, "owner")["result"]["status"] == "working"
+    assert server.dispatch(request, principal, "owner")["result"]["resultType"] == "complete"
+    assert record.cancel_event.is_set()
+    for method in ("tools/list", "resources/list", "server/discover"):
+        assert server.dispatch(validated_view(method), principal, "owner")["result"]
+    stream = server.dispatch(
+        validated_view("subscriptions/listen", {"notifications": {}}), principal, "owner"
+    )
+    assert stream.events.get(timeout=0)["method"] == "notifications/subscriptions/acknowledged"
+
+
+def test_agent_can_request_a_reachable_folder_during_an_outage(named_session_pair, monkeypatch):
+    server, ((identity, unavailable, _), _) = named_session_pair
+    reachable = unavailable.with_name("reachable")
+    reachable.mkdir()
+    stat = os.stat
+
+    def intermittent(path, *args, **kwargs):
+        if os.fspath(path) == str(unavailable):
+            raise OSError(errno.EIO, "Filesystem temporarily unreachable")
+        return stat(path, *args, **kwargs)
+
+    prompts = []
+
+    def approve(_gui, directory, **_kwargs):
+        prompts.append(directory)
+        return True, False
+
+    monkeypatch.setattr(os, "stat", intermittent)
+    monkeypatch.setattr(server_module.gui_approval, "confirm_project_folder", approve)
+    _reset_dispatcher_for_tests()
+    request = validated_view(
+        "tools/call",
+        {
+            "name": "request_project_folder",
+            "arguments": {"path": str(reachable), "reason": "Continue CAD work"},
+        },
+    )
+    stream = server.dispatch(request, f"agent:{identity}", "designer")
+    result = drain_stream(stream, 2)[0]["result"]
+    assert not result.get("isError")
+    assert prompts == [str(reachable)]
+    assert server.project_status(identity)["projectFolders"] == [str(unavailable), str(reachable)]
+    assert result["structuredContent"]["projectFolders"] == [str(unavailable), str(reachable)]
+    target = str(reachable / "model.FCStd")
+    assert server.canonical_path(target, project=server._current_project(identity)) == target
+
+
+def test_first_named_grant_requires_a_usable_directory_identity(tmp_path, monkeypatch):
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]},
+        settings_path=tmp_path / "settings.json",
+    )
+    server._state = "running"
+    session = server.create_agent_session("Project seat")
+    server.set_agent_session_persistent(session, True)
+    folder = tmp_path / "project"
+    folder.mkdir()
+    real_stat = os.stat
+
+    def stat_with_missing_inode(path, *args, **kwargs):
+        info = real_stat(path, *args, **kwargs)
+        if os.fspath(path) == str(folder):
+            return types.SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=0)
+        return info
+
+    monkeypatch.setattr(os, "stat", stat_with_missing_inode)
+    with pytest.raises(protocol.ToolError) as error:
+        server.approve_project_folder(str(folder), session_id=session)
+    assert error.value.details == {"reason": "folder_target_changed"}
+    assert server._agent_store.load()[0].folders == ()
+
+
+def test_legacy_zero_inode_record_loses_its_grant_without_losing_the_session(tmp_path):
+    config = tmp_path / "settings.json"
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]},
+        settings_path=config,
+    )
+    path = tmp_path / "project"
+    path.mkdir()
+    folder = server_module.SavedFolder(str(path), path.stat().st_dev, 0)
+    record = server_module.SavedAgentSession("1" * 32, "Designer", "A" * 43, folder.path, (folder,))
+    server._agent_store.save([record])
+
+    restored = server._restore_agent_sessions()
+    assert restored is not None and len(restored) == 1
+    assert restored[0].session_id == record.session_id
+    assert restored[0].token == record.token
+    assert restored[0].folders == ()
+    assert server.project_status(record.session_id) == {"projectRoot": None, "projectFolders": []}

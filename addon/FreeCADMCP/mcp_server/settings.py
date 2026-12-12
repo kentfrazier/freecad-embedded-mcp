@@ -40,6 +40,7 @@ _SETTINGS_KEYS = frozenset(
         "remote_enabled",
         "allowed_ips",
         "allowed_roots",
+        "allowed_roots_resolved",
         "recovery_enabled",
         "recovery_directory",
         "allow_scripts",
@@ -53,6 +54,10 @@ class SettingsError(Exception):
     """Raised when settings are unreadable or invalid; callers must fail."""
 
 
+class SettingsWriteAfterPrune(SettingsError):
+    """Saved grants changed before the settings update failed."""
+
+
 def default_settings_path():
     """Return the settings path under FreeCAD's user app data dir.
 
@@ -64,11 +69,11 @@ def default_settings_path():
 
 
 def _default_allowed_roots():
-    """Return the default allowed_roots list: the user's home directory."""
-    return [os.path.abspath(os.path.expanduser("~"))]
+    """Use the physical home directory when no root list has been recorded."""
+    return [os.path.realpath(os.path.expanduser("~"))]
 
 
-def _normalize_settings(raw, *, generate_token):
+def _normalize_settings(raw, *, generate_token, resolve_roots=False, retained_roots=()):
     """Validate a raw settings mapping and return the normalized dict.
 
     The loopback token is always provisioned. The network token is required
@@ -114,14 +119,21 @@ def _normalize_settings(raw, *, generate_token):
     if ip_errors:
         raise SettingsError("Invalid allowed_ips: " + "; ".join(ip_errors))
 
-    roots = raw.get("allowed_roots", _default_allowed_roots())
+    roots = raw["allowed_roots"] if "allowed_roots" in raw else _default_allowed_roots()
     if not isinstance(roots, list):
         raise SettingsError("Invalid allowed_roots: must be a list of directory paths.")
+    recorded_roots = raw.get("allowed_roots_resolved", False)
+    if not isinstance(recorded_roots, bool):
+        raise SettingsError("Invalid allowed_roots_resolved: must be a boolean.")
     normalized_roots = []
     for root in roots:
         if not isinstance(root, str) or not root.strip():
             raise SettingsError(f"Invalid allowed_roots entry: {root!r}")
-        expanded = os.path.abspath(os.path.expanduser(root))
+        expanded = os.path.expanduser(root)
+        if (resolve_roots or not recorded_roots) and expanded not in retained_roots:
+            expanded = os.path.realpath(expanded)
+        else:
+            expanded = os.path.abspath(expanded)
         if expanded not in normalized_roots:
             normalized_roots.append(expanded)
 
@@ -162,6 +174,7 @@ def _normalize_settings(raw, *, generate_token):
         "remote_enabled": remote_enabled,
         "allowed_ips": allowed_ips.strip(),
         "allowed_roots": normalized_roots,
+        "allowed_roots_resolved": True,
         "recovery_enabled": recovery_enabled,
         "recovery_directory": recovery_directory,
         "allow_scripts": allow_scripts,
@@ -184,8 +197,8 @@ def _read_token(raw, key):
 
 
 @contextmanager
-def _settings_lock(path):
-    """Serialize provisioning and writes across FreeCAD instances."""
+def lock_profile_file(path, *, label="settings file"):
+    """Serialize profile file access across FreeCAD instances."""
     directory = os.path.dirname(os.path.abspath(path))
     try:
         os.makedirs(directory, exist_ok=True)
@@ -203,7 +216,7 @@ def _settings_lock(path):
         finally:
             os.close(fd)
     except OSError as exc:
-        raise SettingsError(f"Cannot access settings file {path!r}: {exc}") from exc
+        raise SettingsError(f"Cannot access {label} {os.fspath(path)!r}: {exc}") from exc
 
 
 def load_settings(path=None):
@@ -214,10 +227,10 @@ def load_settings(path=None):
     """
     if path is None:
         path = default_settings_path()
-    with _settings_lock(path) as directory:
+    with lock_profile_file(path) as directory:
         raw, settings, shared = _read_settings(path)
         if raw != settings or shared:
-            _write_settings(settings, path, directory)
+            write_profile_json(settings, path, directory)
         return settings
 
 
@@ -247,29 +260,62 @@ def _read_settings(path):
     return raw, settings, shared
 
 
-def save_settings(settings, path=None):
-    """Validate and atomically persist ``settings`` with user-only permissions."""
+def save_settings(settings, path=None, *, before_write=None):
+    """Persist normalized settings, pruning excluded saved grants before widening roots."""
     if path is None:
         path = default_settings_path()
-    normalized = _normalize_settings(settings, generate_token=False)
-    with _settings_lock(path) as directory:
-        _write_settings(normalized, path, directory)
+    pruned = committed = False
+    try:
+        with lock_profile_file(path) as directory:
+            _, previous, _ = _read_settings(path)
+            normalized = _normalize_settings(
+                settings,
+                generate_token=False,
+                resolve_roots=True,
+                retained_roots=previous["allowed_roots"],
+            )
+            if before_write is not None:
+                before_write(normalized)
+            if previous["allowed_roots"] != normalized["allowed_roots"]:
+                pruned = _reconcile_roots_before_widening(
+                    path, previous["allowed_roots"], normalized["allowed_roots"]
+                )
+            write_profile_json(normalized, path, directory)
+            committed = True
+    except SettingsError as exc:
+        if not committed:
+            if pruned:
+                raise SettingsWriteAfterPrune(str(exc)) from exc
+            raise
+    return normalized
+
+
+def _reconcile_roots_before_widening(path, before, after) -> bool:
+    """Retire excluded saved grants before the settings file drops the narrower policy."""
+    from .agent_sessions import prune_saved_folders
+    from .project_scope import path_in_root
+
+    # Use the earlier saved boundary even if one of its paths has since moved.
+    if any(not any(path_in_root(root, allowed) for allowed in before) for root in after):
+        return prune_saved_folders(path, tuple(before))
+    return False
 
 
 def suppress_project_trust_warning(path=None) -> None:
     """Update just the warning preference in one locked read-modify-write."""
     if path is None:
         path = default_settings_path()
-    with _settings_lock(path) as directory:
+    with lock_profile_file(path) as directory:
         _raw, settings, _shared = _read_settings(path)
         settings["show_project_trust_warning"] = False
-        _write_settings(settings, path, directory)
+        write_profile_json(settings, path, directory)
 
 
-def _write_settings(settings, path, directory):
-    """Replace the settings file atomically while holding the settings lock."""
-    payload = json.dumps(settings, indent=2)
-    fd, tmp_path = tempfile.mkstemp(prefix=".freecad_mcp_settings-", dir=directory)
+def write_profile_json(data, path, directory, *, label="settings file", before_replace=None):
+    """Replace a profile JSON file atomically while holding its lock."""
+    payload = json.dumps(data, indent=2)
+    stem = os.path.splitext(os.path.basename(path))[0]
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{stem}-", dir=directory)
     fd_open = True
     try:
         try:
@@ -280,9 +326,11 @@ def _write_settings(settings, path, directory):
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
+            if before_replace is not None:
+                before_replace()
             os.replace(tmp_path, path)
         except OSError as exc:
-            raise SettingsError(f"Cannot write settings file {path!r}: {exc}") from exc
+            raise SettingsError(f"Cannot write {label} {os.fspath(path)!r}: {exc}") from exc
     finally:
         if fd_open:
             # fdopen never took ownership; avoid leaking the descriptor.

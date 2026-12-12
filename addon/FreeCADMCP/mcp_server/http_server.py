@@ -761,6 +761,15 @@ class _McpRequestHandler(http.server.BaseHTTPRequestHandler):
             # JSON arrays are only valid as legacy 2025-03-26 batches;
             # modern validation supplies the envelope error.
             return self._run_modern(message, lowered, principal)
+        if (
+            self.server.authenticate is not None
+            and isinstance(message, dict)
+            and message.get("method") == "initialize"
+            and self._authenticated_principal() != principal
+        ):
+            # Recheck saved credentials after reading the body, before the
+            # legacy adapter takes its registration lock.
+            return self._reject_unauthorized(close=True)
         return self._emit_legacy_reply(self.server.legacy.handle(message, lowered, principal))
 
     def _run_modern(self, message, lowered, principal):

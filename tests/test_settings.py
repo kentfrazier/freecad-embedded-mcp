@@ -64,7 +64,7 @@ def test_missing_file_bootstraps_local_defaults(tmp_path):
     assert settings["remote_enabled"] is False
     assert settings["show_project_trust_warning"] is True
     assert settings["allowed_ips"] == DEFAULT_ALLOWED_IPS == ""
-    assert settings["allowed_roots"] == [os.path.abspath(os.path.expanduser("~"))]
+    assert settings["allowed_roots"] == [os.path.realpath(os.path.expanduser("~"))]
     assert len(settings["local_token"]) == 43
     assert settings["token"] == ""
 
@@ -136,9 +136,99 @@ def test_save_then_load_roundtrip(tmp_path):
     assert loaded["auto_start"] is True
     assert loaded["allowed_ips"] == "127.0.0.1, 10.0.0.0/8"
     assert loaded["allowed_roots"] == [
-        os.path.abspath(os.path.expanduser("~/Projects")),
-        "/tmp",
+        os.path.realpath(os.path.expanduser("~/Projects")),
+        os.path.realpath("/tmp"),
     ]
+
+
+def test_settings_save_resolves_symlink_before_parent_navigation(tmp_path):
+    path = tmp_path / "settings.json"
+    kept = tmp_path / "kept"
+    child = kept / "child"
+    child.mkdir(parents=True)
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(child, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks are unavailable")
+    checked = []
+
+    saved = save_settings(
+        valid_settings(allowed_roots=[str(link / "..")]), path, before_write=checked.append
+    )
+
+    assert saved["allowed_roots"] == [str(kept.resolve())]
+    assert checked == [saved]
+    assert load_settings(path) == saved
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_default_allowed_root_is_recorded_as_the_resolved_home(tmp_path, monkeypatch, recorded):
+    home = tmp_path / "home"
+    home.mkdir()
+    alias = tmp_path / "home-link"
+    try:
+        alias.symlink_to(home, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks are unavailable")
+    expanduser = os.path.expanduser
+    monkeypatch.setattr(
+        os.path, "expanduser", lambda path: str(alias) if path == "~" else expanduser(path)
+    )
+
+    path = tmp_path / "settings.json"
+    if recorded:
+        path.write_text('{"allowed_roots_resolved": true}', encoding="utf-8")
+    loaded = load_settings(path)
+
+    assert loaded["allowed_roots"] == [str(home.resolve())]
+    assert loaded["allowed_roots_resolved"] is True
+    assert load_settings(path) == loaded
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX profile mode bits")
+def test_widening_leaves_settings_unchanged_when_saved_profile_is_not_private(tmp_path):
+    from mcp_server.agent_sessions import AgentSessionStore
+
+    path = tmp_path / "settings.json"
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    saved = save_settings(valid_settings(allowed_roots=[str(kept)]), path)
+    store = AgentSessionStore(path)
+    store.save([])
+    store.path.chmod(0o644)
+    before = path.read_bytes()
+
+    with pytest.raises(SettingsError, match="must be private"):
+        save_settings(saved | {"allowed_roots": [str(tmp_path)]}, path)
+
+    assert path.read_bytes() == before
+
+
+def test_settings_write_failure_reports_that_saved_grants_were_retired(tmp_path, monkeypatch):
+    from mcp_server import settings as settings_module
+    from mcp_server.agent_sessions import AgentSessionStore, SavedAgentSession, SavedFolder
+
+    config = tmp_path / "settings.json"
+    kept, excluded = tmp_path / "kept", tmp_path / "excluded"
+    kept.mkdir()
+    excluded.mkdir()
+    narrow = save_settings(valid_settings(allowed_roots=[str(kept)]), config)
+    store = AgentSessionStore(config)
+    folder = SavedFolder.current(str(excluded.resolve()))
+    store.save([SavedAgentSession("1" * 32, "Designer", "A" * 43, folder.path, (folder,))])
+
+    def fail(_data, _path, _directory):
+        raise SettingsError("The settings file is read-only.")
+
+    monkeypatch.setattr(settings_module, "write_profile_json", fail)
+
+    with pytest.raises(settings_module.SettingsWriteAfterPrune, match="read-only"):
+        save_settings(narrow | {"allowed_roots": [str(tmp_path)]}, config)
+
+    assert load_settings(config) == narrow
+    (record,) = store.load()
+    assert record.folders == () and record.working_folder is None
 
 
 def test_legacy_local_file_gets_a_persistent_token(tmp_path):

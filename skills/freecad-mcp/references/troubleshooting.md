@@ -30,6 +30,8 @@ Read `details.reason` first. When `details.nextTool` exists, call that tool next
 2. If the client still cannot connect, the embedded server is not running. It lives inside FreeCAD's GUI process, so enable auto-start in MCP Settings or enable the add-on's server start for unattended runs.
 3. For HTTP 401, check that every request sends the bearer token for the running mode. Copy the endpoint from **Connection Details…**. Use its token in shared mode, or copy the individual token from **Manage Agent Sessions…** in separate-session mode.
 4. `PATH_NOT_ALLOWED` can mean the path is outside `allowed_roots` or the active folder grants, or that a relative path has no working folder. An absolute `recovery_directory` is implicitly allowed outside project mode.
+   - `reason: allowed_root_redirected` means a recorded root now points outside its saved location. Ask the FreeCAD operator to add the new destination under **Allowed roots** in **MCP Settings…** if they intend to allow it.
+
    With named sessions, check `details.reason` before requesting a grant. For
    `session_expressions_disabled`, use literal values. For `cross_document_links`,
    use a self-contained model. For `multiple_hard_links`, use a separate copy.
@@ -38,6 +40,10 @@ Read `details.reason` first. When `details.nextTool` exists, call that tool next
    For `invalid_document_archive`, check that the model opens cleanly in FreeCAD.
    For `folder_identity_unavailable`, ask the operator to check the folder identified in FreeCAD's Report view.
    For `file_identity_unavailable`, ask the operator to check access to the requested file and to the saved files of documents open in other sessions.
+   For `project_folder_unavailable`, retry when the approved folders are accessible or use
+   `request_project_folder` to ask the operator to approve another folder. Use absolute paths
+   there until the operator selects an accessible working folder.
+5. For `session_storage` in a tool error or `server/discover`'s `refreshError`, ask the operator to check access to the FreeCAD profile. If saved sessions changed, reload them by restarting the server before retrying the request.
 
 Endpoint, modes, token, and path contract: [protocol-security.md](protocol-security.md#connection), [protocol-security.md](protocol-security.md#settings-and-path-access).
 
