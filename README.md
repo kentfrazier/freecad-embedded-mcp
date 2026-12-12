@@ -181,6 +181,7 @@ Settings live in `freecad_mcp_settings.json` inside FreeCAD's user application d
 - `remote_enabled`
 - `allowed_ips`
 - `allowed_roots`
+- `allowed_roots_resolved` (managed automatically when saving root paths)
 - `recovery_enabled`
 - `recovery_directory`
 - `allow_scripts`
@@ -195,7 +196,7 @@ To rotate the loopback token, stop the MCP server, remove `local_token` from the
 
 Treat bearer tokens as secrets. Each `run_script` call also requires approval in FreeCAD. Approved code executes with the FreeCAD user's privileges and can access files outside the allowed roots and project grants.
 
-`allowed_roots` defaults to the user's home directory. It contains document paths, export destinations, and FEM working directories; it is not a sandbox for `run_script`.
+`allowed_roots` defaults to the resolved path of the user's home directory. It contains document paths, export destinations, and FEM working directories. If a recorded root becomes a symlink to a different location outside that root, requests under the new destination receive `allowed_root_redirected` unless another allowed root covers it. To allow the new location, enter it under **Allowed roots** in **MCP Settings…**. Saving the existing list preserves its recorded paths. Approved `run_script` calls execute with the FreeCAD user's privileges.
 
 Shared-mode recovery copies use an absolute `recovery_directory`. With active project grants, it must be within both `allowed_roots` and an approved tree. Outside project mode, the configured directory is implicitly allowed. Separate sessions use the working-folder checkpoint location described below.
 

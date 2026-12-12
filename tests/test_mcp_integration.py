@@ -737,8 +737,9 @@ def test_moved_recorded_root_requires_an_explicit_new_boundary(tmp_path):
             pytest.skip("Directory symlinks are unavailable")
         folder = moved / "part"
         folder.mkdir()
-        with pytest.raises(ts.protocol.ToolError, match="outside the allowed roots"):
+        with pytest.raises(ts.protocol.ToolError, match="outside its saved location") as exc:
             server.approve_project_folder(str(folder), session_id=identity)
+        assert exc.value.details["reason"] == "allowed_root_redirected"
         current = load_settings(config)
         saved = save_settings(current | {"allowed_roots": [str(moved)]}, config)
         server.apply_settings(saved)
@@ -760,6 +761,7 @@ def test_moved_recorded_root_requires_an_explicit_new_boundary(tmp_path):
 
 @pytest.mark.parametrize("fallback", [False, True])
 def test_shared_fem_scratch_respects_recorded_root_boundaries(tmp_path, fallback):
+    tmp_path = tmp_path.resolve()
     original = tmp_path / "original"
     original.mkdir()
     other = tmp_path / "other"
@@ -775,6 +777,18 @@ def test_shared_fem_scratch_respects_recorded_root_boundaries(tmp_path, fallback
     except OSError:
         pytest.skip("Directory symlinks are unavailable")
 
+    target = moved / "part.FCStd"
+    with pytest.raises(ts.protocol.ToolError) as exc:
+        ctx.canonical_path(str(original / target.name))
+    assert exc.value.details == {
+        "reason": "allowed_root_redirected",
+        "nextAction": "update_allowed_roots",
+        "path": str(target),
+    }
+    with pytest.raises(ts.protocol.ToolError, match="outside the allowed roots") as exc:
+        ctx.canonical_path(str(tmp_path / "unrelated.FCStd"))
+    assert exc.value.details == {"path": str(tmp_path / "unrelated.FCStd")}
+
     if fallback:
         scratch = _create_working_directory(ctx, ctx.require_working_folder())
         assert Path(scratch).parent == other
@@ -783,6 +797,7 @@ def test_shared_fem_scratch_respects_recorded_root_boundaries(tmp_path, fallback
         with pytest.raises(ts.protocol.ToolError) as exc:
             _create_working_directory(ctx, ctx.require_working_folder())
         assert exc.value.code == ts.protocol.PATH_NOT_ALLOWED
+        assert exc.value.details["reason"] == "allowed_root_redirected"
     assert not list(moved.iterdir())
 
 

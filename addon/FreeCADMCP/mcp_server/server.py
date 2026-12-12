@@ -556,6 +556,8 @@ class _Operation:
 class _AllowedRoots:
     configured: tuple[str, ...]
     resolved: tuple[str, ...]
+    # Redirected destinations provide diagnostics and do not change project visibility.
+    redirected: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -575,6 +577,18 @@ def _working_folder_required(message: str, *, path: str | None = None) -> ToolEr
     if path is not None:
         details["path"] = path
     return ToolError(PATH_NOT_ALLOWED, message, details)
+
+
+def _allowed_root_redirected(*, path: str | None = None) -> ToolError:
+    details = {"reason": "allowed_root_redirected", "nextAction": "update_allowed_roots"}
+    if path is not None:
+        details["path"] = path
+    return ToolError(
+        PATH_NOT_ALLOWED,
+        "An allowed root now points outside its saved location. "
+        "To use the new directory, enter its path under Allowed roots in FreeCAD MCP Settings.",
+        details,
+    )
 
 
 @dataclass(frozen=True)
@@ -696,7 +710,10 @@ class _ProjectContext:
 
     def fem_scratch_roots(self) -> tuple[str, ...]:
         """Use the live file policy when choosing a shared-mode FEM scratch root."""
-        return self._server._capture_allowed_roots().resolved
+        roots = self._server._capture_allowed_roots()
+        if not roots.resolved and roots.redirected:
+            raise _allowed_root_redirected()
+        return roots.resolved
 
     def require_document(self, name: str) -> Any:
         doc = self._server.require_document(name, project=self.project)
@@ -1583,12 +1600,15 @@ class Server:
         self, path: str, *, recovery: bool, roots: _AllowedRoots | None = None
     ) -> str:
         real = os.path.realpath(path)
-        allowed = (roots or self._capture_allowed_roots()).resolved
+        roots = roots or self._capture_allowed_roots()
+        allowed = roots.resolved
         recovery_directory = os.path.expanduser(str(self.settings.get("recovery_directory") or ""))
         if recovery and os.path.isabs(recovery_directory) and os.path.isdir(recovery_directory):
             allowed = (*allowed, os.path.realpath(recovery_directory))
         if any(path_in_root(real, root) for root in allowed):
             return real
+        if any(path_in_root(real, root) for root in roots.redirected):
+            raise _allowed_root_redirected(path=real)
         raise ToolError(
             PATH_NOT_ALLOWED, f"path is outside the allowed roots: {path}", {"path": real}
         )
@@ -2495,14 +2515,14 @@ class Server:
         settings = self.settings
         configured = tuple(settings.get("allowed_roots") or ())
         resolved = self._resolve_roots(configured)
-        if settings.get("allowed_roots_resolved"):
+        if not settings.get("allowed_roots_resolved"):
+            return _AllowedRoots(configured, resolved)
+        allowed, redirected = [], []
+        for root, destination in zip(configured, resolved, strict=True):
             # A recorded directory cannot widen the policy by becoming a link.
-            resolved = tuple(
-                destination
-                for root, destination in zip(configured, resolved, strict=True)
-                if path_in_root(destination, root)
-            )
-        return _AllowedRoots(configured, resolved)
+            targets = allowed if path_in_root(destination, root) else redirected
+            targets.append(destination)
+        return _AllowedRoots(configured, tuple(allowed), tuple(redirected))
 
     @staticmethod
     def _resolve_roots(configured: Iterable[str]) -> tuple[str, ...]:
