@@ -1451,7 +1451,7 @@ class Server:
             current = session.project
             if not verify_folders:
                 return current
-            project, available = self._revalidate_session_folders(current)
+            project = self._revalidate_session_folders(current)
             if project is not current:
                 with self._project_changes_lock:
                     with self._state_lock:
@@ -1464,19 +1464,12 @@ class Server:
                     except ToolError as exc:
                         raise ProtocolError(INVALID_REQUEST, exc.message, exc.details) from exc
                 self._publish_documents_updated(session_id)
-            if project.folders and not available:
-                raise ProtocolError(
-                    INVALID_REQUEST,
-                    "The approved project folders are temporarily unavailable.",
-                    {"reason": "project_folder_unavailable"},
-                )
             return project
 
     @staticmethod
-    def _revalidate_session_folders(project: _ProjectScope) -> tuple[_ProjectScope, bool]:
+    def _revalidate_session_folders(project: _ProjectScope) -> _ProjectScope:
         """Retire missing or replaced approvals and retain inaccessible ones."""
         folders = []
-        available = False
         for grant in project.folders:
             try:
                 if (
@@ -1485,11 +1478,9 @@ class Server:
                 ):
                     continue
             except OSError:
-                folders.append(grant)
-                continue
+                pass
             folders.append(grant)
-            available = True
-        return project.with_folders(tuple(folders)), available
+        return project.with_folders(tuple(folders))
 
     def _current_project(self, session_id: str | None) -> _ProjectScope:
         if session_id is not None:
@@ -1550,6 +1541,14 @@ class Server:
             if session.revoked.is_set():
                 raise ToolError(CONSENT_DENIED, "The agent session has ended.")
         if not self._request_project_is_valid(project, verified):
+            if project.folders and project.active_approvals(
+                self._current_project(project.session_id)
+            ):
+                raise ToolError(
+                    PATH_NOT_ALLOWED,
+                    "The approved project folders are unavailable.",
+                    {"reason": "project_folder_unavailable"},
+                )
             raise ToolError(
                 CONSENT_DENIED,
                 "The approved project changed. Retry the request.",
@@ -2275,10 +2274,17 @@ class Server:
         :class:`ProtocolError` for protocol-level failures only."""
 
         method = validated["method"]
-        if method == "tasks/cancel":
-            self._project_for_principal(principal, verify_folders=False)
-            return self._dispatch_tasks_cancel(validated, principal)
-        project = self._project_for_principal(principal)
+        if method in {
+            "tasks/cancel",
+            "tasks/get",
+            "tasks/update",
+            "tools/list",
+            "resources/list",
+            "subscriptions/listen",
+        }:
+            project = self._project_for_principal(principal, verify_folders=False)
+        else:
+            project = self._project_for_principal(principal)
         if method == "server/discover":
             return self._dispatch_discover(validated, project)
         if method == "tools/list":
@@ -2289,6 +2295,8 @@ class Server:
             return self._dispatch_tasks_get(validated, principal)
         if method == "tasks/update":
             return self._dispatch_tasks_update(validated, principal)
+        if method == "tasks/cancel":
+            return self._dispatch_tasks_cancel(validated, principal)
         if method == "subscriptions/listen":
             return self._dispatch_listen(validated, principal, connection_id, project=project)
         if method == "resources/list":

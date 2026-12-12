@@ -4371,8 +4371,8 @@ def test_named_subscription_admission_refuses_a_concurrent_stop(named_session_pa
     server, ((alpha, _, _), _) = named_session_pair
     project_for = server._project_for_principal
 
-    def stop_after_admission(principal):
-        project = project_for(principal)
+    def stop_after_admission(principal, **kwargs):
+        project = project_for(principal, **kwargs)
         server.stop()
         return project
 
@@ -6006,9 +6006,15 @@ def test_temporary_filesystem_outage_preserves_the_grant(tmp_path, monkeypatch, 
     principal = f"agent:{identity}"
     with monkeypatch.context() as patch:
         patch.setattr(os, "stat", intermittent)
-        with pytest.raises(protocol.ProtocolError, match="temporarily unavailable") as refusal:
-            server._project_for_principal(principal)
-        assert refusal.value.data == {"reason": "project_folder_unavailable"}
+        response = server.dispatch(
+            validated_view("tools/call", {"name": "inspect_documents", "arguments": {}}),
+            principal,
+            "agent",
+        )["result"]
+        assert response["isError"]
+        error = response["structuredContent"]["error"]
+        assert error["code"] == protocol.PATH_NOT_ALLOWED
+        assert error["details"] == {"reason": "project_folder_unavailable"}
         assert server._current_project(identity) is original
     assert server._project_for_principal(principal) is original
     assert server._request_project_is_valid(original)
@@ -6053,11 +6059,12 @@ def test_revocation_while_a_folder_check_is_pending_ends_admission(tmp_path, mon
             request.result(timeout=5)
 
 
-def test_task_owner_can_cancel_during_a_project_folder_outage(named_session_pair, monkeypatch):
+def test_task_owner_can_poll_and_cancel_during_a_folder_outage(named_session_pair, monkeypatch):
     server, ((owner, folder, _), (other, _, _)) = named_session_pair
     principal = f"agent:{owner}"
     record = server._task_store.create("export", {}, principal=principal)
     request = validated_view("tasks/cancel", {"taskId": record.task_id}, capabilities=TASKS_CAPS)
+    poll = validated_view("tasks/get", {"taskId": record.task_id}, capabilities=TASKS_CAPS)
     stat = os.stat
 
     def unavailable(path, *args, **kwargs):
@@ -6069,8 +6076,15 @@ def test_task_owner_can_cancel_during_a_project_folder_outage(named_session_pair
     with pytest.raises(protocol.ProtocolError):
         server.dispatch(request, f"agent:{other}", "other")
     assert not record.cancel_event.is_set()
+    assert server.dispatch(poll, principal, "owner")["result"]["status"] == "working"
     assert server.dispatch(request, principal, "owner")["result"]["resultType"] == "complete"
     assert record.cancel_event.is_set()
+    for method in ("tools/list", "resources/list", "server/discover"):
+        assert server.dispatch(validated_view(method), principal, "owner")["result"]
+    stream = server.dispatch(
+        validated_view("subscriptions/listen", {"notifications": {}}), principal, "owner"
+    )
+    assert stream.events.get(timeout=0)["method"] == "notifications/subscriptions/acknowledged"
 
 
 def test_first_named_grant_requires_a_usable_directory_identity(tmp_path, monkeypatch):

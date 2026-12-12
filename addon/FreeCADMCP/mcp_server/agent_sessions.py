@@ -104,7 +104,7 @@ def _parse_session(raw: object) -> SavedAgentSession:
         if not isinstance(row, dict) or set(row) != {"path", "device", "inode"}:
             raise _invalid()
         path, device, inode = row["path"], row["device"], row["inode"]
-        # Early version 1 profiles could contain a zero inode. Read those
+        # Builds before directory identity validation could write a zero inode. Read those
         # records so restore can discard the unusable grant and keep the session.
         if (
             not isinstance(path, str)
