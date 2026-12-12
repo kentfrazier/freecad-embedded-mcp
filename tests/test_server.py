@@ -1204,6 +1204,27 @@ def test_project_paths_resolve_from_root_and_refuse_escapes(project_server):
         assert excinfo.value.code == protocol.PATH_NOT_ALLOWED
 
 
+def test_shared_working_folder_preserves_redirect_guidance(project_server):
+    server, project = project_server
+    project = project.resolve()
+    server.settings.update(allowed_roots=[str(project)], allowed_roots_resolved=True)
+    context = server_module._ProjectContext(server, server._project)
+    relocated = project.rename(project.with_name("relocated"))
+    try:
+        project.symlink_to(relocated, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks are unavailable")
+
+    with pytest.raises(protocol.ToolError, match="under Allowed roots in FreeCAD") as exc:
+        context.require_working_folder()
+    assert exc.value.code == protocol.PATH_NOT_ALLOWED
+    assert exc.value.details == {
+        "reason": "allowed_root_redirected",
+        "nextAction": "update_allowed_roots",
+        "path": str(relocated),
+    }
+
+
 def test_project_inventory_excludes_other_live_documents(project_server):
     server, project = project_server
     inside = FakeDoc("Inside")

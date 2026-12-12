@@ -695,7 +695,10 @@ class _ProjectContext:
         try:
             return self.canonical_path(root)
         except ToolError as exc:
-            if exc.code != PATH_NOT_ALLOWED:
+            if (
+                exc.code != PATH_NOT_ALLOWED
+                or (exc.details or {}).get("reason") == "allowed_root_redirected"
+            ):
                 raise
             raise ToolError(
                 PATH_NOT_ALLOWED,
