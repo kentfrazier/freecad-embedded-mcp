@@ -90,7 +90,7 @@ After FreeCAD approves, use `result._meta["org.freecad-mcp/sessionToken"]` as th
 
 Only one enrollment approval can be pending. If a retry reports `session_exists`, ask the operator to verify the intended session in **Manage Agent Sessions…** before copying its token or revoking it. Choose a different name for a new request. Legacy enrollment transports use a separate pool of four transport slots and one tool call reservation.
 
-If enrollment reports `project_folder_outside_allowed_roots`, ask the operator to choose a folder within **Allowed roots** or update that setting in FreeCAD. For `project_folder_unavailable`, check that the requested folder exists and FreeCAD can access it. The refusal leaves canonical folder paths private.
+If enrollment reports `project_folder_outside_allowed_roots`, ask the operator to choose a folder within **Allowed roots** or update that setting in FreeCAD. For `enrollment_folder_unavailable`, check that the requested folder exists and FreeCAD can access it before retrying `request_agent_session`. The refusal leaves canonical folder paths private.
 
 ## Tasks and cancellation
 

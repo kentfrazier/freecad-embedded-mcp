@@ -1176,6 +1176,7 @@ def test_legacy_enrollment_metadata_and_credential_scope(tmp_path, monkeypatch, 
         "overlapping",
         "redirected",
         "redirected_after",
+        "unavailable",
         "cancelled",
         "new_grant",
         "removed_grant",
@@ -1191,6 +1192,8 @@ def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeyp
     )
     project = workspace / "project"
     project.mkdir(parents=True)
+    if decision == "unavailable":
+        project.rmdir()
     outside = tmp_path / "other"
     if decision in {"redirected", "redirected_after"}:
         outside.mkdir()
@@ -1261,6 +1264,17 @@ def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeyp
             {"label": "Plate modeler", "reason": "Edit the plate", "path": str(project)},
             profile_token,
         )
+        if decision == "unavailable":
+            error = result["structuredContent"]["error"]
+            assert error["code"] == "VALIDATION_FAILED"
+            assert error["details"] == {
+                "reason": "enrollment_folder_unavailable",
+                "nextAction": "check_project_folder",
+            }
+            assert str(project) not in repr(error)
+            assert not prompts and not server.agent_sessions()
+            assert "org.freecad-mcp/sessionToken" not in result["_meta"]
+            return
         if decision == "redirected":
             error = result["structuredContent"]["error"]
             assert error["code"] == "PATH_NOT_ALLOWED"

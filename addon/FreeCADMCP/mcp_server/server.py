@@ -3041,14 +3041,18 @@ class Server:
                             "nextAction": "select_allowed_project_folder",
                         },
                     ) from None
-                raise ToolError(
-                    exc.code,
-                    "Choose an existing project folder that FreeCAD can access.",
-                    {"reason": "project_folder_unavailable", "nextAction": "check_project_folder"},
-                ) from None
-            folder = SavedFolder.current(directory)
+                directory = None
+            if directory is not None:
+                folder = SavedFolder.current(directory)
             if folder is None:
-                raise ToolError(VALIDATION_FAILED, "The project folder is no longer available.")
+                raise ToolError(
+                    VALIDATION_FAILED,
+                    "Choose an existing project folder that FreeCAD can access.",
+                    {
+                        "reason": "enrollment_folder_unavailable",
+                        "nextAction": "check_project_folder",
+                    },
+                )
         with self._state_lock:
             self._check_agent_session_admission(label, enrollment=True)
         if folder is not None:
