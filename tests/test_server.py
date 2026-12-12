@@ -6072,6 +6072,17 @@ def test_failed_grant_retirement_reports_an_application_error(tmp_path, monkeypa
         with pytest.raises(protocol.ProtocolError) as refusal:
             server.dispatch(request, principal, "designer")
         assert refusal.value.code == code
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            server._agent_store, "save", lambda *_a, **_k: pytest.fail("unexpected grant cleanup")
+        )
+        for method, params, code in (
+            ("prompts/list", {}, protocol.METHOD_NOT_FOUND),
+            ("resources/read", {"uri": "freecad://unknown"}, protocol.INVALID_PARAMS),
+        ):
+            with pytest.raises(protocol.ProtocolError) as refusal:
+                server.dispatch(validated_view(method, params), principal, "designer")
+            assert refusal.value.code == code
     discover = validated_view("server/discover", {"refresh": refresh})
     response = server.dispatch(discover, principal, "designer")["result"]
     assert response["supportedTypesDocument"] is None

@@ -40,6 +40,7 @@ _SETTINGS_KEYS = frozenset(
         "remote_enabled",
         "allowed_ips",
         "allowed_roots",
+        "allowed_roots_resolved",
         "recovery_enabled",
         "recovery_directory",
         "allow_scripts",
@@ -51,6 +52,10 @@ _SETTINGS_KEYS = frozenset(
 
 class SettingsError(Exception):
     """Raised when settings are unreadable or invalid; callers must fail."""
+
+
+class SettingsWriteAfterPrune(SettingsError):
+    """Saved grants changed before the settings update failed."""
 
 
 def default_settings_path():
@@ -68,7 +73,7 @@ def _default_allowed_roots():
     return [os.path.abspath(os.path.expanduser("~"))]
 
 
-def _normalize_settings(raw, *, generate_token, resolve_roots=False):
+def _normalize_settings(raw, *, generate_token, resolve_roots=False, retained_roots=()):
     """Validate a raw settings mapping and return the normalized dict.
 
     The loopback token is always provisioned. The network token is required
@@ -117,12 +122,18 @@ def _normalize_settings(raw, *, generate_token, resolve_roots=False):
     roots = raw.get("allowed_roots", _default_allowed_roots())
     if not isinstance(roots, list):
         raise SettingsError("Invalid allowed_roots: must be a list of directory paths.")
+    recorded_roots = raw.get("allowed_roots_resolved", False)
+    if not isinstance(recorded_roots, bool):
+        raise SettingsError("Invalid allowed_roots_resolved: must be a boolean.")
     normalized_roots = []
     for root in roots:
         if not isinstance(root, str) or not root.strip():
             raise SettingsError(f"Invalid allowed_roots entry: {root!r}")
         expanded = os.path.expanduser(root)
-        expanded = os.path.realpath(expanded) if resolve_roots else os.path.abspath(expanded)
+        if (resolve_roots or not recorded_roots) and expanded not in retained_roots:
+            expanded = os.path.realpath(expanded)
+        else:
+            expanded = os.path.abspath(expanded)
         if expanded not in normalized_roots:
             normalized_roots.append(expanded)
 
@@ -163,6 +174,7 @@ def _normalize_settings(raw, *, generate_token, resolve_roots=False):
         "remote_enabled": remote_enabled,
         "allowed_ips": allowed_ips.strip(),
         "allowed_roots": normalized_roots,
+        "allowed_roots_resolved": True,
         "recovery_enabled": recovery_enabled,
         "recovery_directory": recovery_directory,
         "allow_scripts": allow_scripts,
@@ -252,27 +264,41 @@ def save_settings(settings, path=None, *, before_write=None):
     """Persist normalized settings, pruning excluded saved grants before widening roots."""
     if path is None:
         path = default_settings_path()
-    normalized = _normalize_settings(settings, generate_token=False, resolve_roots=True)
-    with lock_profile_file(path) as directory:
-        if before_write is not None:
-            before_write(normalized)
-        _, previous, _ = _read_settings(path)
-        if previous["allowed_roots"] != normalized["allowed_roots"]:
-            _reconcile_roots_before_widening(
-                path, previous["allowed_roots"], normalized["allowed_roots"]
+    pruned = committed = False
+    try:
+        with lock_profile_file(path) as directory:
+            _, previous, _ = _read_settings(path)
+            normalized = _normalize_settings(
+                settings,
+                generate_token=False,
+                resolve_roots=True,
+                retained_roots=previous["allowed_roots"],
             )
-        write_profile_json(normalized, path, directory)
+            if before_write is not None:
+                before_write(normalized)
+            if previous["allowed_roots"] != normalized["allowed_roots"]:
+                pruned = _reconcile_roots_before_widening(
+                    path, previous["allowed_roots"], normalized["allowed_roots"]
+                )
+            write_profile_json(normalized, path, directory)
+            committed = True
+    except SettingsError as exc:
+        if not committed:
+            if pruned:
+                raise SettingsWriteAfterPrune(str(exc)) from exc
+            raise
     return normalized
 
 
-def _reconcile_roots_before_widening(path, before, after):
+def _reconcile_roots_before_widening(path, before, after) -> bool:
     """Retire excluded saved grants before the settings file drops the narrower policy."""
     from .agent_sessions import prune_saved_folders
     from .project_scope import path_in_root
 
     # Use the earlier saved boundary even if one of its paths has since moved.
     if any(not any(path_in_root(root, allowed) for allowed in before) for root in after):
-        prune_saved_folders(path, tuple(before))
+        return prune_saved_folders(path, tuple(before))
+    return False
 
 
 def suppress_project_trust_warning(path=None) -> None:

@@ -2294,28 +2294,21 @@ class Server:
         :class:`ProtocolError` for protocol-level failures only."""
 
         method = validated["method"]
-        if method in {
-            "tasks/cancel",
-            "tasks/get",
-            "tasks/update",
-            "tools/list",
-            "resources/list",
-            "subscriptions/listen",
-        }:
-            project = self._project_for_principal(principal, verify_folders=False)
-        else:
-            try:
-                project = self._project_for_principal(principal)
-            except ToolError as exc:
-                if method == "tools/call":
-                    project = self._project_for_principal(principal, verify_folders=False)
-                    return self._dispatch_tools_call(
-                        validated, principal, connection_id, project, admission_error=exc
-                    )
-                if method == "server/discover":
-                    project = self._project_for_principal(principal, verify_folders=False)
-                    return self._dispatch_discover(validated, project, admission_error=exc)
-                raise ProtocolError(INVALID_REQUEST, exc.message, exc.details) from exc
+        verify_folders = method in {"server/discover", "tools/call"} or (
+            method == "resources/read" and validated["params"].get("uri") == DOCUMENTS_RESOURCE_URI
+        )
+        try:
+            project = self._project_for_principal(principal, verify_folders=verify_folders)
+        except ToolError as exc:
+            if method == "tools/call":
+                project = self._project_for_principal(principal, verify_folders=False)
+                return self._dispatch_tools_call(
+                    validated, principal, connection_id, project, admission_error=exc
+                )
+            if method == "server/discover":
+                project = self._project_for_principal(principal, verify_folders=False)
+                return self._dispatch_discover(validated, project, admission_error=exc)
+            raise ProtocolError(INVALID_REQUEST, exc.message, exc.details) from exc
         if method == "server/discover":
             return self._dispatch_discover(validated, project)
         if method == "tools/list":
@@ -2495,8 +2488,17 @@ class Server:
 
     def _capture_allowed_roots(self) -> _AllowedRoots:
         """Read effective root destinations before taking server state locks."""
-        configured = self._configured_roots()
-        return _AllowedRoots(configured, self._resolve_roots(configured))
+        settings = self.settings
+        configured = tuple(settings.get("allowed_roots") or ())
+        resolved = self._resolve_roots(configured)
+        if settings.get("allowed_roots_resolved"):
+            # A recorded directory cannot widen the policy by becoming a link.
+            resolved = tuple(
+                destination
+                for root, destination in zip(configured, resolved, strict=True)
+                if path_in_root(destination, root)
+            )
+        return _AllowedRoots(configured, resolved)
 
     @staticmethod
     def _resolve_roots(configured: Iterable[str]) -> tuple[str, ...]:

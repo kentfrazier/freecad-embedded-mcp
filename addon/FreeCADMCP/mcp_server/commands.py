@@ -26,6 +26,7 @@ from mcp_server.project_scope import path_in_root
 from mcp_server.protocol import ToolError
 from mcp_server.settings import (
     SettingsError,
+    SettingsWriteAfterPrune,
     load_settings,
     save_settings,
 )
@@ -1334,7 +1335,13 @@ class MCPSettingsCommand:
                 return
             except SettingsError as exc:
                 _report_error(f"[MCP] Cannot save settings: {exc}")
-                _warn(f"Saving the settings failed:\n{exc}\nSettings are unchanged.")
+                if isinstance(exc, SettingsWriteAfterPrune):
+                    message = _tr("The settings write failed after some saved grants were retired.")
+                    if running is not None and running.require_agent_sessions:
+                        message += "\n" + _tr("Restart the MCP server to reload saved sessions.")
+                    _warn(f"{message}\n{exc}", parent=dialog)
+                else:
+                    _warn(f"Saving the settings failed:\n{exc}\nSettings are unchanged.")
                 return
             settings.update(saved)
             outcome["saved"] = saved

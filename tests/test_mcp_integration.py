@@ -620,7 +620,49 @@ def test_widening_reports_when_reconciliation_invalidates_live_saved_sessions(
         server.stop()
 
 
-@pytest.mark.parametrize("after_stop", ["widen", "restart"])
+@pytest.mark.parametrize("save_unrelated_setting", [False, True])
+def test_legacy_symlink_root_migrates_before_persisting_a_grant(tmp_path, save_unrelated_setting):
+    config = tmp_path / "settings.json"
+    workspace = tmp_path / "workspace"
+    folder = workspace / "models"
+    folder.mkdir(parents=True)
+    link = tmp_path / "legacy-link"
+    try:
+        link.symlink_to(workspace, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks are unavailable")
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(link)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        identity = server.create_agent_session("Designer")
+        token = server.agent_session_token(identity).encode()
+        server.approve_project_folder(str(folder.resolve()), session_id=identity)
+        server.set_agent_session_persistent(identity, True)
+    finally:
+        server.stop()
+    stored = json.loads(config.read_text(encoding="utf-8"))
+    assert stored["allowed_roots"] == [str(workspace.resolve())]
+    assert stored["allowed_roots_resolved"] is True
+    if save_unrelated_setting:
+        save_settings(stored | {"auto_start": True}, config)
+
+    restored = ts.server_module.Server(settings_path=config)
+    restored.bind()
+    try:
+        assert restored._authenticate_agent(token) == f"agent:{identity}"
+        assert restored.project_status(identity) == {
+            "projectRoot": str(folder.resolve()),
+            "projectFolders": [str(folder.resolve())],
+        }
+    finally:
+        restored.stop()
+
+
+@pytest.mark.parametrize("after_stop", ["widen", "restart", "unrelated_save"])
 def test_saved_resolved_root_survives_symlink_retargeting(tmp_path, after_stop):
     config = tmp_path / "settings.json"
     config.write_text(
@@ -661,11 +703,56 @@ def test_saved_resolved_root_survives_symlink_retargeting(tmp_path, after_stop):
     kept.symlink_to(tmp_path, target_is_directory=True)
     if after_stop == "widen":
         save_settings(settings, config)
+    elif after_stop == "unrelated_save":
+        saved = save_settings(load_settings(config) | {"auto_start": True}, config)
+        assert saved["allowed_roots"] == narrowed["allowed_roots"]
     restored = ts.server_module.Server(settings_path=config)
     restored.bind()
     try:
         assert restored.project_status(identity) == {"projectRoot": None, "projectFolders": []}
         assert restored._agent_store.load()[0].folders == ()
+    finally:
+        restored.stop()
+
+
+def test_moved_recorded_root_requires_an_explicit_new_boundary(tmp_path):
+    config = tmp_path / "settings.json"
+    root = tmp_path / "projects"
+    disk = tmp_path / "disk"
+    root.mkdir()
+    disk.mkdir()
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(root)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        identity = server.create_agent_session("Designer")
+        moved = root.rename(disk / root.name)
+        try:
+            root.symlink_to(moved, target_is_directory=True)
+        except OSError:
+            pytest.skip("Directory symlinks are unavailable")
+        folder = moved / "part"
+        folder.mkdir()
+        with pytest.raises(ts.protocol.ToolError, match="outside the allowed roots"):
+            server.approve_project_folder(str(folder), session_id=identity)
+        current = load_settings(config)
+        saved = save_settings(current | {"allowed_roots": [str(moved)]}, config)
+        server.apply_settings(saved)
+        server.approve_project_folder(str(folder), session_id=identity)
+        server.set_agent_session_persistent(identity, True)
+    finally:
+        server.stop()
+
+    restored = ts.server_module.Server(settings_path=config)
+    restored.bind()
+    try:
+        assert restored.project_status(identity) == {
+            "projectRoot": str(folder),
+            "projectFolders": [str(folder)],
+        }
     finally:
         restored.stop()
 

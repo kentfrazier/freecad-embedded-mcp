@@ -162,6 +162,25 @@ def test_settings_save_resolves_symlink_before_parent_navigation(tmp_path):
     assert load_settings(path) == saved
 
 
+def test_default_allowed_root_is_recorded_as_the_resolved_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    alias = tmp_path / "home-link"
+    try:
+        alias.symlink_to(home, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks are unavailable")
+    expanduser = os.path.expanduser
+    monkeypatch.setattr(
+        os.path, "expanduser", lambda path: str(alias) if path == "~" else expanduser(path)
+    )
+
+    loaded = load_settings(tmp_path / "settings.json")
+
+    assert loaded["allowed_roots"] == [str(home.resolve())]
+    assert loaded["allowed_roots_resolved"] is True
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX profile mode bits")
 def test_widening_leaves_settings_unchanged_when_saved_profile_is_not_private(tmp_path):
     from mcp_server.agent_sessions import AgentSessionStore
@@ -179,6 +198,32 @@ def test_widening_leaves_settings_unchanged_when_saved_profile_is_not_private(tm
         save_settings(saved | {"allowed_roots": [str(tmp_path)]}, path)
 
     assert path.read_bytes() == before
+
+
+def test_settings_write_failure_reports_that_saved_grants_were_retired(tmp_path, monkeypatch):
+    from mcp_server import settings as settings_module
+    from mcp_server.agent_sessions import AgentSessionStore, SavedAgentSession, SavedFolder
+
+    config = tmp_path / "settings.json"
+    kept, excluded = tmp_path / "kept", tmp_path / "excluded"
+    kept.mkdir()
+    excluded.mkdir()
+    narrow = save_settings(valid_settings(allowed_roots=[str(kept)]), config)
+    store = AgentSessionStore(config)
+    folder = SavedFolder.current(str(excluded.resolve()))
+    store.save([SavedAgentSession("1" * 32, "Designer", "A" * 43, folder.path, (folder,))])
+
+    def fail(_data, _path, _directory):
+        raise SettingsError("The settings file is read-only.")
+
+    monkeypatch.setattr(settings_module, "write_profile_json", fail)
+
+    with pytest.raises(settings_module.SettingsWriteAfterPrune, match="read-only"):
+        save_settings(narrow | {"allowed_roots": [str(tmp_path)]}, config)
+
+    assert load_settings(config) == narrow
+    (record,) = store.load()
+    assert record.folders == () and record.working_folder is None
 
 
 def test_legacy_local_file_gets_a_persistent_token(tmp_path):

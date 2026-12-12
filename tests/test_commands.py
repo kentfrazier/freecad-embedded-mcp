@@ -626,6 +626,24 @@ def test_settings_dialog_checks_pending_grant_prune_before_saving(monkeypatch, t
     assert saved == []
 
 
+def test_settings_dialog_reports_retired_grants_after_partial_write(monkeypatch):
+    server = server_module.Server(settings={"require_agent_sessions": True})
+    server._state = "running"
+    monkeypatch.setattr(server_module, "_server", server)
+
+    def fail_after_prune(_settings, **_kwargs):
+        raise commands.SettingsWriteAfterPrune("The settings file is read-only.")
+
+    monkeypatch.setattr(commands, "save_settings", fail_after_prune)
+    FakeWidget.auto_accept = True
+
+    commands.MCPSettingsCommand().Activated()
+
+    message = FakeMessageBox.warnings[-1][2]
+    assert "saved grants were retired" in message
+    assert "Restart the MCP server to reload saved sessions" in message
+
+
 @pytest.mark.parametrize(
     "field,value",
     [("allowed_ips", "not-an-ip"), ("allowed_roots", [])],
