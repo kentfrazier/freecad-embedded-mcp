@@ -64,7 +64,7 @@ def test_missing_file_bootstraps_local_defaults(tmp_path):
     assert settings["remote_enabled"] is False
     assert settings["show_project_trust_warning"] is True
     assert settings["allowed_ips"] == DEFAULT_ALLOWED_IPS == ""
-    assert settings["allowed_roots"] == [os.path.abspath(os.path.expanduser("~"))]
+    assert settings["allowed_roots"] == [os.path.realpath(os.path.expanduser("~"))]
     assert len(settings["local_token"]) == 43
     assert settings["token"] == ""
 
@@ -162,7 +162,8 @@ def test_settings_save_resolves_symlink_before_parent_navigation(tmp_path):
     assert load_settings(path) == saved
 
 
-def test_default_allowed_root_is_recorded_as_the_resolved_home(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recorded", [False, True])
+def test_default_allowed_root_is_recorded_as_the_resolved_home(tmp_path, monkeypatch, recorded):
     home = tmp_path / "home"
     home.mkdir()
     alias = tmp_path / "home-link"
@@ -175,10 +176,14 @@ def test_default_allowed_root_is_recorded_as_the_resolved_home(tmp_path, monkeyp
         os.path, "expanduser", lambda path: str(alias) if path == "~" else expanduser(path)
     )
 
-    loaded = load_settings(tmp_path / "settings.json")
+    path = tmp_path / "settings.json"
+    if recorded:
+        path.write_text('{"allowed_roots_resolved": true}', encoding="utf-8")
+    loaded = load_settings(path)
 
     assert loaded["allowed_roots"] == [str(home.resolve())]
     assert loaded["allowed_roots_resolved"] is True
+    assert load_settings(path) == loaded
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX profile mode bits")

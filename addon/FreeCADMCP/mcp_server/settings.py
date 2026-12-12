@@ -69,8 +69,8 @@ def default_settings_path():
 
 
 def _default_allowed_roots():
-    """Return the default allowed_roots list: the user's home directory."""
-    return [os.path.abspath(os.path.expanduser("~"))]
+    """Use the physical home directory when no root list has been recorded."""
+    return [os.path.realpath(os.path.expanduser("~"))]
 
 
 def _normalize_settings(raw, *, generate_token, resolve_roots=False, retained_roots=()):
@@ -119,7 +119,7 @@ def _normalize_settings(raw, *, generate_token, resolve_roots=False, retained_ro
     if ip_errors:
         raise SettingsError("Invalid allowed_ips: " + "; ".join(ip_errors))
 
-    roots = raw.get("allowed_roots", _default_allowed_roots())
+    roots = raw["allowed_roots"] if "allowed_roots" in raw else _default_allowed_roots()
     if not isinstance(roots, list):
         raise SettingsError("Invalid allowed_roots: must be a list of directory paths.")
     recorded_roots = raw.get("allowed_roots_resolved", False)
