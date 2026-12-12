@@ -2257,6 +2257,12 @@ class Server:
         )
         snapshot = copy.deepcopy(probe.snapshot)
         with self._state_lock, self._capabilities_lock:
+            if self._bound and self._state != "running":
+                raise ToolError(
+                    GUI_DISPATCH_FAILED,
+                    f"Capability refresh could not be published. MCP server is {self._state}.",
+                    {"reason": "server_not_running"},
+                )
             if cancel_event is not None and cancel_event.is_set():
                 raise ToolError(
                     CONSENT_DENIED,

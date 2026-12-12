@@ -22,7 +22,7 @@ import threading
 import time
 import types
 import zlib
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -5234,3 +5234,55 @@ def test_discovery_tool_refuses_publication_after_gui_completion(
         assert error["code"] == protocol.GUI_DISPATCH_FAILED
         assert "draining" in error["message"]
     assert cache.probe is previous
+
+
+@pytest.mark.parametrize("entrypoint", ["server/discover", "discover_capabilities"])
+def test_shared_discovery_cannot_publish_after_stop_during_source_check(
+    lifecycle, monkeypatch, entrypoint
+):
+    model = FakeDoc("Model")
+    model.supportedTypes = lambda: ["Part::Box"]
+    FC_STATE["documents"] = {model.Name: model}
+    FC_STATE["active_document"] = model
+    server_module.start_server()
+    server = server_module.get_server()
+    waker = install_waker()
+    previous = server._static_capabilities
+    model.supportedTypes = lambda: ["Part::Sphere"]
+    entered, release = threading.Event(), threading.Event()
+    check_source = server._capability_source_in_scope
+
+    def wait_for_stop(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return check_source(*args, **kwargs)
+
+    def refresh():
+        if entrypoint == "server/discover":
+            reply = dispatch(server, entrypoint, {"refresh": True})["result"]
+            return reply["refreshError"]
+        stream = dispatch(
+            server,
+            "tools/call",
+            {"name": entrypoint, "arguments": {"refresh": True}},
+        )
+        result = drain_stream(stream, 2)[0]["result"]
+        return result["structuredContent"].get("error")
+
+    monkeypatch.setattr(server, "_capability_source_in_scope", wait_for_stop)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        response = executor.submit(refresh)
+        try:
+            assert entered.wait(timeout=5.0)
+            assert server.pending_operation_count() == 1  # The publication scope is still active.
+            assert server_module.stop_server()["state"] == "draining"
+        finally:
+            release.set()
+        error = response.result(timeout=5.0)
+
+    assert error["code"] == protocol.GUI_DISPATCH_FAILED
+    assert error["details"] == {"reason": "server_not_running"}
+    assert server._static_capabilities is previous
+    waker.join()
+    run_gui_cleanups()
+    assert server.status()["state"] == "stopped"
