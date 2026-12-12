@@ -1,20 +1,28 @@
-"""Private profile storage for opted-in agent credentials and grants."""
+"""Private profile storage for opted-in agent credentials and grants.
+
+The JSON file lives beside FreeCAD's MCP settings. Its revision fences other
+running instances from using saved credentials that an operator has changed.
+Folder identity is rechecked before accepting a restored grant.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import stat
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath
 
-from mcp_server.settings import SettingsError, _settings_lock, _write_settings
+from mcp_server.agent_paths import file_identity
+from mcp_server.settings import SettingsError, lock_profile_file, write_profile_json
 
 MAX_AGENT_SESSIONS = 32
 _SESSION_FILENAME = "freecad_mcp_sessions.json"
 _SESSION_ID = re.compile(r"[0-9a-f]{32}")
 _SESSION_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
+_UNAVAILABLE_STAMP: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -29,10 +37,13 @@ class SavedFolder:
         try:
             info = os.stat(path)
             if stat.S_ISDIR(info.st_mode) and os.path.realpath(path) == path:
-                return cls(path, info.st_dev, info.st_ino)
+                return cls(path, *file_identity(info))
         except OSError:
             pass
         return None
+
+    def is_current(self) -> bool:
+        return self == self.current(self.path)
 
 
 @dataclass(frozen=True)
@@ -44,8 +55,9 @@ class SavedAgentSession:
     folders: tuple[SavedFolder, ...]
 
 
-def _invalid() -> SettingsError:
-    return SettingsError("Invalid saved agent sessions in the FreeCAD profile.")
+def _invalid(path: Path | None = None) -> SettingsError:
+    where = path if path is not None else "the FreeCAD profile"
+    return SettingsError(f"Invalid saved agent sessions in {where}.")
 
 
 def _parse_session(raw: object) -> SavedAgentSession:
@@ -81,7 +93,7 @@ def _parse_session(raw: object) -> SavedAgentSession:
         if (
             not isinstance(path, str)
             or "\x00" in path
-            or not os.path.isabs(path)
+            or not PurePath(path).is_absolute()
             or path in paths
             or type(device) is not int
             or type(inode) is not int
@@ -113,12 +125,18 @@ def _file_stamp(info: os.stat_result) -> tuple[int, ...]:
     )
 
 
+def _profile_digest(payload: object) -> bytes:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode()).digest()
+
+
 class AgentSessionStore:
     """Load privately, then reject writes based on a stale profile snapshot."""
 
     def __init__(self, settings_path: str) -> None:
         self.path = Path(settings_path).with_name(_SESSION_FILENAME)
         self._stamp: tuple[int, ...] | None = None
+        self._digest: bytes | None = None
 
     def _current_stamp(self) -> tuple[int, ...] | None:
         try:
@@ -128,24 +146,44 @@ class AgentSessionStore:
 
     def is_current(self) -> bool:
         try:
-            return self._current_stamp() == self._stamp
-        except OSError:
+            stamp = self._current_stamp()
+            if stamp == self._stamp:
+                return True
+            if stamp is None or self._digest is None or self._stamp == _UNAVAILABLE_STAMP:
+                return False
+            # A touch or atomic copy of the same private contents is harmless.
+            raw, stamp = self._read_profile()
+            if _profile_digest(raw) != self._digest or stamp != self._current_stamp():
+                return False
+            self._stamp = stamp
+            return True
+        except SettingsError:
+            self._stamp = _UNAVAILABLE_STAMP
+            return False
+        except (OSError, ValueError, RecursionError):
             return False
 
+    def _read_profile(self) -> tuple[object, tuple[int, ...]]:
+        with self.path.open(encoding="utf-8") as handle:
+            info = os.fstat(handle.fileno())
+            if os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+                # Client credentials may already have been exposed.
+                raise SettingsError(
+                    f"Saved agent sessions must be private to your user. "
+                    f"Discard {self.path} and create new sessions if its credentials were exposed."
+                )
+            return json.load(handle), _file_stamp(info)
+
     def load(self) -> list[SavedAgentSession]:
-        with _settings_lock(self.path):
+        with lock_profile_file(self.path, label="saved sessions file"):
             try:
-                with self.path.open(encoding="utf-8") as handle:
-                    info = os.fstat(handle.fileno())
-                    if os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
-                        raise SettingsError("Saved agent sessions must be private to your user.")
-                    raw = json.load(handle)
-                    stamp = _file_stamp(info)
+                raw, stamp = self._read_profile()
             except FileNotFoundError:
                 self._stamp = None
+                self._digest = None
                 return []
             except (ValueError, RecursionError):
-                raise _invalid() from None
+                raise _invalid(self.path) from None
 
             if (
                 not isinstance(raw, dict)
@@ -155,15 +193,19 @@ class AgentSessionStore:
                 or not isinstance(raw["sessions"], list)
                 or len(raw["sessions"]) > MAX_AGENT_SESSIONS
             ):
-                raise _invalid()
-            sessions = [_parse_session(row) for row in raw["sessions"]]
+                raise _invalid(self.path)
+            try:
+                sessions = [_parse_session(row) for row in raw["sessions"]]
+            except SettingsError as exc:
+                raise _invalid(self.path) from exc
             for values in (
                 {row.session_id for row in sessions},
                 {row.label.casefold() for row in sessions},
                 {row.token for row in sessions},
             ):
                 if len(values) != len(sessions):
-                    raise _invalid()
+                    raise _invalid(self.path)
+            self._digest = _profile_digest(raw)
             self._stamp = stamp
             return sessions
 
@@ -184,8 +226,14 @@ class AgentSessionStore:
                 for session in sessions
             ],
         }
-        with _settings_lock(self.path) as directory:
+        with lock_profile_file(self.path, label="saved sessions file") as directory:
             if not self.is_current():
                 raise SettingsError("Saved agent sessions changed. Restart the MCP server.")
-            _write_settings(payload, self.path, directory)
-            self._stamp = self._current_stamp()
+            write_profile_json(payload, self.path, directory, label="saved sessions file")
+            self._digest = _profile_digest(payload)
+            # The replacement has committed. An unavailable stamp blocks future
+            # authentication and writes until this profile is loaded again.
+            try:
+                self._stamp = self._current_stamp() or _UNAVAILABLE_STAMP
+            except OSError:
+                self._stamp = _UNAVAILABLE_STAMP

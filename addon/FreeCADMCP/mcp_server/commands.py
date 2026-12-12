@@ -976,24 +976,43 @@ class ManageAgentSessionsCommand:
         dialog.addAction(copy_action)
         listed_sessions = None
 
-        def fit_sessions(count: int) -> None:
+        def fit_sessions(count: int, *, resize_dialog: bool) -> None:
             empty_message.setVisible(count == 0)
             note.setVisible(count > 0)
             sessions.setVisible(count > 0)
             if count:
+                frame = 2 * sessions.frameWidth()
                 height = (
                     header.sizeHint().height()
                     + min(count, 8) * sessions.sizeHintForRow(0)
-                    + 2 * sessions.frameWidth()
+                    + sessions.horizontalScrollBar().sizeHint().height()
+                    + frame
                 )
-                sessions.setFixedHeight(height)
+                sessions.setMinimumHeight(height)
+                margins = layout.contentsMargins()
+                width = (
+                    max(160, header.sectionSizeHint(0))
+                    + max(
+                        sessions.sizeHintForColumn(actions_column),
+                        header.sectionSizeHint(actions_column),
+                    )
+                    + max(
+                        sessions.sizeHintForColumn(keep_column), header.sectionSizeHint(keep_column)
+                    )
+                    + sessions.verticalScrollBar().sizeHint().width()
+                    + frame
+                    + margins.left()
+                    + margins.right()
+                )
+                dialog.setMinimumWidth(max(520, width))
             else:
                 add.setFocus()
-            dialog.setMinimumWidth(520 if count else 340)
+                dialog.setMinimumWidth(340)
             layout.activate()
-            dialog.adjustSize()
+            if resize_dialog:
+                dialog.adjustSize()
 
-        def row_actions(session_id, label):
+        def row_actions(session_id, label, available):
             panel = QtWidgets.QWidget(sessions)
             controls = QtWidgets.QHBoxLayout(panel)
             controls.setContentsMargins(3, 1, 3, 1)
@@ -1026,6 +1045,10 @@ class ManageAgentSessionsCommand:
                 description = tooltip.format(session=label)
                 button.setToolTip(description)
                 button.setAccessibleName(description)
+                if callback is copy:
+                    button.setEnabled(available)
+                if callback is end:
+                    controls.addSpacing(8)
                 button.clicked.connect(
                     lambda _checked=False, handler=callback: with_session(session_id, handler)
                 )
@@ -1034,33 +1057,35 @@ class ManageAgentSessionsCommand:
 
         def refresh(selection=None):
             nonlocal listed_sessions
-            current = [
-                (session_id, label, server.agent_session_is_persistent(session_id))
-                for session_id, label in server.agent_sessions()
-            ]
+            current = server.agent_session_rows()
             if current == listed_sessions:
                 return
-            selected = sessions.currentItem()
-            if selection is None and selected is not None:
-                selection = selected.data(0, QtCore.Qt.UserRole)
-            layout_changed = listed_sessions is None or len(current) != len(listed_sessions)
+            selected = sessions.selectedItems()
+            if selection is None and selected:
+                selection = selected[0].data(0, QtCore.Qt.UserRole)
+            resize_dialog = listed_sessions is None or bool(current) != bool(listed_sessions)
             listed_sessions = current
             with QtCore.QSignalBlocker(sessions):
                 sessions.clear()
-                for session_id, label, persistent in current:
-                    row = QtWidgets.QTreeWidgetItem(sessions, [f"{label} ({session_id[:8]})"])
+                for session_id, label, persistent, available in current:
+                    name = f"{label} ({session_id[:8]})"
+                    if not available:
+                        name += _tr(" — Unavailable")
+                    row = QtWidgets.QTreeWidgetItem(sessions, [name])
                     row.setData(0, QtCore.Qt.UserRole, session_id)
                     row.setCheckState(
                         keep_column, QtCore.Qt.Checked if persistent else QtCore.Qt.Unchecked
                     )
-                    row.setToolTip(0, label)
-                    panel = row_actions(session_id, label)
+                    row.setToolTip(
+                        0,
+                        label if available else _tr("Restart the server to reload saved sessions."),
+                    )
+                    panel = row_actions(session_id, label, available)
                     row.setSizeHint(actions_column, panel.sizeHint())
                     sessions.setItemWidget(row, actions_column, panel)
                     if session_id == selection:
                         sessions.setCurrentItem(row)
-            if layout_changed:
-                fit_sessions(len(current))
+            fit_sessions(len(current), resize_dialog=resize_dialog)
             update_copy_action()
 
         def persistence_changed(row, column):
@@ -1077,10 +1102,11 @@ class ManageAgentSessionsCommand:
                         keep_column, QtCore.Qt.Unchecked if persistent else QtCore.Qt.Checked
                     )
                 _warn(str(exc), parent=dialog)
+                refresh()
                 return
             listed_sessions = [
-                (identity, label, persistent if identity == session_id else checked)
-                for identity, label, checked in listed_sessions
+                (identity, label, persistent if identity == session_id else checked, available)
+                for identity, label, checked, available in listed_sessions
             ]
 
         def create():
@@ -1110,15 +1136,27 @@ class ManageAgentSessionsCommand:
 
         def copy_selected():
             selected = sessions.selectedItems()
+            focused = QtWidgets.QApplication.focusWidget()
+            if focused is not None:
+                # Row buttons can take focus without changing tree selection.
+                for index in range(sessions.topLevelItemCount()):
+                    row = sessions.topLevelItem(index)
+                    panel = sessions.itemWidget(row, actions_column)
+                    if panel is not None and panel.isAncestorOf(focused):
+                        selected = [row]
+                        break
             if selected:
                 with_session(selected[0].data(0, QtCore.Qt.UserRole), copy)
 
         def end(session_id):
-            token = server.agent_session_token(session_id)
-            server.revoke_agent_session(session_id)
             clipboard = QtWidgets.QApplication.clipboard()
-            if clipboard.text() == token:
-                clipboard.clear()
+            value = clipboard.text()
+            clear_clipboard = server.agent_session_matches_token(session_id, value)
+            try:
+                server.revoke_agent_session(session_id)
+            finally:
+                if clear_clipboard and clipboard.text() == value:
+                    clipboard.clear()
             refresh()
 
         sessions.itemChanged.connect(persistence_changed)
@@ -1142,7 +1180,7 @@ class ManageAgentSessionsCommand:
         layout = QtWidgets.QVBoxLayout(dialog)
         layout.addWidget(empty_message)
         layout.addWidget(note)
-        layout.addWidget(sessions)
+        layout.addWidget(sessions, 1)
         layout.addLayout(footer)
         _show_manager_dialog(dialog, server, refresh)
 
@@ -1289,7 +1327,17 @@ class MCPSettingsCommand:
                 _report_error(f"[MCP] Cannot save settings: {exc}")
                 _warn(f"Saving the settings failed:\n{exc}\nSettings are unchanged.")
                 return
+            try:
+                applied = mcp_server_module.apply_settings(saved)
+            except ToolError as exc:
+                _warn(
+                    f"The settings were saved to the profile. The running server still uses "
+                    f"its previous settings.\n{exc}",
+                    parent=dialog,
+                )
+                return
             outcome["saved"] = saved
+            outcome["applied"] = applied
             outcome["token_generated"] = token_generated
             dialog.accept()
 
@@ -1332,7 +1380,7 @@ class MCPSettingsCommand:
         if "saved" not in outcome:
             return
         saved = outcome["saved"]
-        applied = mcp_server_module.apply_settings(saved)
+        applied = outcome["applied"]
         _controller_settings_changed()
         _report_message(
             "[MCP] Settings saved: port "

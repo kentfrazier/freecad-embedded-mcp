@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, replace
 from pathlib import PurePath
+from typing import TYPE_CHECKING
 
-from .agent_sessions import SavedFolder
+if TYPE_CHECKING:
+    from .agent_sessions import SavedFolder
 
 
 def path_in_root(path: str, root: str) -> bool:
@@ -41,6 +43,9 @@ class FolderGrant:
     root: str
     directory: SavedFolder | None = None
 
+    def is_current(self) -> bool:
+        return self.directory is None or self.directory.is_current()
+
 
 @dataclass(frozen=True)
 class ProjectScope:
@@ -56,9 +61,13 @@ class ProjectScope:
         """Named sessions with no grants still have a restricted scope."""
         return self.session_id is not None or bool(self.folders)
 
-    def retained_folders(self, current: ProjectScope) -> tuple[FolderGrant, ...]:
-        """Keep only approvals whose original lifetime is still active."""
+    def active_approvals(self, current: ProjectScope) -> tuple[FolderGrant, ...]:
+        """Match original approvals against the currently granted lifetimes."""
         return tuple(grant for grant in self.folders if grant in current.folders)
+
+    def retained_folders(self, current: ProjectScope) -> tuple[FolderGrant, ...]:
+        """Keep active approvals for the original directory identities."""
+        return tuple(grant for grant in self.active_approvals(current) if grant.is_current())
 
     def is_valid_for(self, current: ProjectScope) -> bool:
         """Entering project mode invalidates requests admitted with broader access."""

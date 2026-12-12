@@ -37,7 +37,7 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -609,6 +609,7 @@ class _AgentDiscovery:
 
 @dataclass(frozen=True)
 class _AgentSession:
+    # Replacements share discovery state and the revocation event for this session.
     label: str
     token: str = field(repr=False)
     project: _ProjectScope
@@ -946,6 +947,9 @@ class Server:
         self._doc_lock = threading.Lock()
         self._doc_entries: dict[str, _DocEntry] = {}
         self._ops_lock = threading.Lock()
+        # Serialize project changes across the disk write and in-memory commit.
+        # Request admission and temporary sessions do not need this lock.
+        self._project_changes_lock = threading.Lock()
         self._ops: dict[str, _Operation] = {}
         self._direct_gui_jobs = 0  # guarded by _state_lock
         # Stop ownership, guarded by _state_lock: teardown still running,
@@ -1221,21 +1225,41 @@ class Server:
         with self._state_lock:
             return [(identity, session.label) for identity, session in self._agent_sessions.items()]
 
+    def agent_session_rows(self) -> list[tuple[str, str, bool, bool]]:
+        """Snapshot the session manager's rows under one lock."""
+        with self._state_lock:
+            return [
+                (identity, session.label, session.persistent, not session.revoked.is_set())
+                for identity, session in self._agent_sessions.items()
+            ]
+
     def agent_session_token(self, session_id: str) -> str:
-        return self._require_agent_session(session_id).token
+        session = self._live_agent_session(session_id)
+        if session is None:
+            raise ToolError(CONSENT_DENIED, "The agent session is no longer available.")
+        return session.token
+
+    def agent_session_matches_token(self, session_id: str, value: str) -> bool:
+        """Identify the local clipboard value even if the session is unavailable."""
+        with self._state_lock:
+            session = self._agent_sessions.get(session_id)
+            return session is not None and session.token == value
 
     def agent_session_is_persistent(self, session_id: str) -> bool:
         return self._require_agent_session(session_id).persistent
 
     def set_agent_session_persistent(self, session_id: str, persistent: bool) -> None:
         """Commit the checkbox change before publishing it to the session manager."""
-        with self._state_lock:
-            if self._state != "running":
-                raise ToolError(SERVER_BUSY, "Start the MCP server to change session persistence.")
-            session = self._require_agent_session(session_id)
-            if persistent != session.persistent:
+        with self._project_changes_lock:
+            with self._state_lock:
+                self._check_project_change(session_id)
+                session = self._require_agent_session(session_id)
+                if persistent == session.persistent:
+                    return
                 updated = replace(session, persistent=persistent)
-                self._save_agent_session(session_id, updated)
+            self._save_agent_sessions({session_id: updated})
+            with self._state_lock:
+                self._check_project_change(session_id)
                 self._agent_sessions[session_id] = updated
 
     def _saved_agent_sessions(self) -> dict[str, SavedAgentSession]:
@@ -1256,20 +1280,29 @@ class Server:
             tuple(grant.directory for grant in session.project.folders),
         )
 
-    def _save_agent_session(self, session_id: str, updated: _AgentSession | None) -> None:
-        """Write the proposed persistent set while holding the server state lock."""
-        saved = self._saved_agent_sessions()
-        if updated is not None and updated.persistent:
-            saved[session_id] = self._saved_agent_session(session_id, updated)
-        else:
-            saved.pop(session_id, None)
+    def _save_agent_sessions(self, changes: Mapping[str, _AgentSession | None]) -> None:
+        """Write proposed records while holding only the project changes lock."""
+        with self._state_lock:
+            saved = self._saved_agent_sessions()
+        for session_id, updated in changes.items():
+            if updated is not None and updated.persistent:
+                saved[session_id] = self._saved_agent_session(session_id, updated)
+            else:
+                saved.pop(session_id, None)
         try:
             self._agent_store.save(list(saved.values()))
         except SettingsError as exc:
-            raise ToolError(VALIDATION_FAILED, str(exc), {"reason": "session_storage"}) from exc
+            raise ToolError(
+                VALIDATION_FAILED,
+                "Could not save agent sessions. Check access to the FreeCAD profile. "
+                "Restart the server if the saved sessions changed.",
+                {"reason": "session_storage"},
+            ) from exc
 
     def _agent_session_current(self, session: _AgentSession) -> bool:
-        return not session.persistent or self._agent_store.is_current()
+        return not session.revoked.is_set() and (
+            not session.persistent or self._agent_store.is_current()
+        )
 
     def _require_agent_session(self, session_id: str) -> _AgentSession:
         session = self._agent_sessions.get(session_id)
@@ -1279,44 +1312,125 @@ class Server:
 
     def revoke_agent_session(self, session_id: str) -> None:
         """Revoke the credential and cancel only that session's outstanding work."""
-        # Subscription admission follows this order too. Release these locks
-        # before entering the legacy adapter, whose admission rechecks liveness.
-        with self._subscription_admission_lock, self._state_lock, self._ops_lock:
-            session = self._agent_sessions.get(session_id)
-            if session is None:
+        session = None
+        try:
+            with self._project_changes_lock:
+                with self._subscription_admission_lock, self._state_lock, self._ops_lock:
+                    session = self._agent_sessions.pop(session_id, None)
+                    if session is None:
+                        return
+                    self._end_agent_session_work(session_id, session)
+                if session.persistent:
+                    self._save_agent_sessions({session_id: None})
+        except ToolError as exc:
+            self._invalidate_stale_agent_sessions(wait=True)
+            raise ToolError(
+                VALIDATION_FAILED,
+                "The session was revoked in this running server. Its saved credential "
+                "may return after a restart until the session file is updated or removed.",
+                {"reason": "session_storage"},
+            ) from exc
+        finally:
+            if session is not None:
+                self._end_legacy_agent_sessions((session_id,))
+
+    def _end_agent_session_work(self, session_id: str, session: _AgentSession) -> None:
+        """Retire the credential, operations and streams under the admission locks."""
+        session.revoked.set()
+        for op in self._ops.values():
+            if op.project.session_id == session_id:
+                op.cancel_event.set()
+        self._registry.close_matching(lambda principal: _agent_id(principal) == session_id)
+
+    def _end_legacy_agent_sessions(self, session_ids: Iterable[str]) -> None:
+        http = self._http
+        if http is not None:
+            for session_id in session_ids:
+                http.legacy.revoke_principal(f"{_AGENT_PRINCIPAL_PREFIX}{session_id}")
+
+    def _invalidate_stale_agent_sessions(self, *, wait: bool = False) -> None:
+        """Stop work relying on an obsolete saved profile without changing the file."""
+        if self._agent_store is None or not self._project_changes_lock.acquire(blocking=wait):
+            return
+        try:
+            with self._state_lock:
+                sessions = {
+                    identity: session
+                    for identity, session in self._agent_sessions.items()
+                    if session.persistent and not session.revoked.is_set()
+                }
+            if not sessions or self._agent_store.is_current():
                 return
-            if session.persistent:
-                self._save_agent_session(session_id, None)
-            del self._agent_sessions[session_id]
-            session.revoked.set()
-            for op in self._ops.values():
-                if op.project.session_id == session_id:
-                    op.cancel_event.set()
-            self._registry.close_matching(lambda principal: _agent_id(principal) == session_id)
-        if self._http is not None:
-            self._http.legacy.revoke_principal(f"{_AGENT_PRINCIPAL_PREFIX}{session_id}")
+            # The file revision covers the whole saved set. We cannot tell
+            # which session or grant changed without reloading the profile.
+            with self._subscription_admission_lock, self._state_lock, self._ops_lock:
+                for identity, session in sessions.items():
+                    if self._agent_sessions.get(identity) is session:
+                        self._end_agent_session_work(identity, session)
+        finally:
+            self._project_changes_lock.release()
+        self._end_legacy_agent_sessions(sessions)
+
+    def _check_subscription_profile(self, session_id: str) -> None:
+        with self._state_lock:
+            session = self._agent_sessions.get(session_id)
+        if session is not None and session.persistent:
+            self._invalidate_stale_agent_sessions(wait=True)
+
+    def _live_agent_session(self, session_id: str | None) -> _AgentSession | None:
+        """Check saved credentials without blocking unrelated state readers."""
+        with self._state_lock:
+            session = self._agent_sessions.get(session_id)
+            if self._state != "running" or session is None:
+                return None
+            if not session.persistent:
+                return session
+        with self._project_changes_lock:
+            with self._state_lock:
+                session = self._agent_sessions.get(session_id)
+            if session is not None and self._agent_session_current(session):
+                with self._state_lock:
+                    if self._state == "running" and self._agent_sessions.get(session_id) is session:
+                        return session
+        return None
 
     def _authenticate_agent(self, candidate: bytes) -> str | None:
         with self._state_lock:
             for session_id, session in self._agent_sessions.items():
                 if hmac.compare_digest(candidate, session.token.encode("ascii")):
-                    if self._agent_session_current(session):
-                        return f"{_AGENT_PRINCIPAL_PREFIX}{session_id}"
-                    return None
-        return None
+                    matched_id = session_id
+                    break
+            else:
+                return None
+        if self._live_agent_session(matched_id) is None:
+            return None
+        return f"{_AGENT_PRINCIPAL_PREFIX}{matched_id}"
 
     def _agent_principal_is_live(self, principal: str) -> bool:
-        with self._state_lock:
-            return self._state == "running" and _agent_id(principal) in self._agent_sessions
+        return self._live_agent_session(_agent_id(principal)) is not None
 
     def _project_for_principal(self, principal: str) -> _ProjectScope:
         if not self.require_agent_sessions:
             return self._project
-        with self._state_lock:
-            session = self._agent_sessions.get(_agent_id(principal))
-            if session is None or not self._agent_session_current(session):
+        session_id = _agent_id(principal)
+        while True:
+            session = self._live_agent_session(session_id)
+            if session is None:
                 raise ProtocolError(INVALID_REQUEST, "The agent session has ended.")
-            return session.project
+            current = session.project
+            project = current.with_folders(current.retained_folders(current))
+            if project is current:
+                return current
+            with self._project_changes_lock:
+                with self._state_lock:
+                    if self._agent_sessions.get(session_id) is not session:
+                        continue
+                try:
+                    self._change_project(project)
+                except ToolError as exc:
+                    raise ProtocolError(INVALID_REQUEST, exc.message, exc.details) from exc
+            self._publish_documents_updated(session_id)
+            return project
 
     def _current_project(self, session_id: str | None) -> _ProjectScope:
         if session_id is not None:
@@ -1332,37 +1446,47 @@ class Server:
             "projectFolders": [grant.root for grant in project.folders],
         }
 
-    def _retained_folders(self, project: _ProjectScope) -> tuple[_FolderGrant, ...]:
+    def _retained_folders(
+        self, project: _ProjectScope, verified: tuple[_FolderGrant, ...] | None = None
+    ) -> tuple[_FolderGrant, ...]:
         try:
-            retained = project.retained_folders(self._current_project(project.session_id))
+            current = self._current_project(project.session_id)
         except ToolError:
             return ()
-        return tuple(
-            grant
-            for grant in retained
-            if grant.directory is None or grant.directory == SavedFolder.current(grant.root)
-        )
+        if verified is None:
+            return project.retained_folders(current)
+        return tuple(grant for grant in project.active_approvals(current) if grant in verified)
 
-    def _request_project_is_valid(self, project: _ProjectScope) -> bool:
+    def _request_project_is_valid(
+        self, project: _ProjectScope, verified: tuple[_FolderGrant, ...] | None = None
+    ) -> bool:
         try:
-            if not project.folders:
-                return project is self._current_project(project.session_id)
-            return bool(self._retained_folders(project))
+            if project.folders:
+                return bool(self._retained_folders(project, verified))
+            return project is self._current_project(project.session_id)
         except ToolError:
             return False
 
     def _project_contains(self, path: str, project: _ProjectScope) -> bool:
         return any(path_in_root(path, grant.root) for grant in self._retained_folders(project))
 
-    def _check_project(self, project: _ProjectScope) -> None:
+    def _verify_project_folders(self, project: _ProjectScope) -> tuple[_FolderGrant, ...]:
+        """Read file identities before taking locks to compare approval lifetimes."""
+        if project.session_id is not None and self._live_agent_session(project.session_id) is None:
+            raise ToolError(CONSENT_DENIED, "The agent session is no longer available.")
+        return project.retained_folders(project)
+
+    def _check_project(
+        self, project: _ProjectScope, verified: tuple[_FolderGrant, ...] | None = None
+    ) -> None:
         """Fail a request once it has lost its entire admitted scope."""
+        if verified is None:
+            verified = self._verify_project_folders(project)
         if project.session_id is not None:
             session = self._require_agent_session(project.session_id)
-            if not self._agent_session_current(session):
-                raise ToolError(
-                    CONSENT_DENIED, "Saved agent sessions changed. Reconnect after restart."
-                )
-        if not self._request_project_is_valid(project):
+            if session.revoked.is_set():
+                raise ToolError(CONSENT_DENIED, "The agent session has ended.")
+        if not self._request_project_is_valid(project, verified):
             raise ToolError(
                 CONSENT_DENIED,
                 "The approved project changed. Retry the request.",
@@ -1416,23 +1540,26 @@ class Server:
                     {"reason": "folder_target_changed"},
                 )
         checked_grants = self.check_project_folder_available(approved_directory, session_id)
-        with self._state_lock, self._ops_lock:
-            self._check_project_change(session_id, approved_operation, expected_project)
-            if roots.configured != self._configured_roots():
-                raise ToolError(
-                    CONSENT_DENIED,
-                    "Allowed roots changed. Approve the folder again.",
-                    {"reason": "allowed_roots_changed"},
-                )
-            current = self._current_project(session_id)
-            if any(grant.root == approved_directory for grant in self._retained_folders(current)):
+        with self._project_changes_lock:
+            with self._state_lock, self._ops_lock:
+                self._check_project_change(session_id, approved_operation, expected_project)
+                if roots.configured != self._configured_roots():
+                    raise ToolError(
+                        CONSENT_DENIED,
+                        "Allowed roots changed. Approve the folder again.",
+                        {"reason": "allowed_roots_changed"},
+                    )
+                current = self._current_project(session_id)
+                if not self._other_session_grants(session_id) <= checked_grants:
+                    raise ToolError(
+                        CONSENT_DENIED,
+                        "Agent folder grants changed. Request approval again.",
+                        {"reason": "project_changed"},
+                    )
+            if any(
+                grant.root == approved_directory and grant.is_current() for grant in current.folders
+            ):
                 return current
-            if not self._other_session_grants(session_id) <= checked_grants:
-                raise ToolError(
-                    CONSENT_DENIED,
-                    "Agent folder grants changed. Request approval again.",
-                    {"reason": "project_changed"},
-                )
             folders = tuple(grant for grant in current.folders if grant.root != approved_directory)
             project = current.with_folders((*folders, _FolderGrant(approved_directory, directory)))
             self._change_project(project, approved_operation=approved_operation)
@@ -1443,9 +1570,10 @@ class Server:
         self, directory: str | None = None, *, session_id: str | None = None
     ) -> None:
         """Remove grants and update native document visibility on the GUI thread."""
-        with self._state_lock, self._ops_lock:
-            self._check_project_change(session_id)
-            current = self._current_project(session_id)
+        with self._project_changes_lock:
+            with self._state_lock:
+                self._check_project_change(session_id)
+                current = self._current_project(session_id)
             folders = tuple(
                 grant
                 for grant in current.folders
@@ -1458,10 +1586,11 @@ class Server:
 
     def set_working_folder(self, directory: str, *, session_id: str | None = None) -> None:
         """Change the relative-path base for future requests within the approved set."""
-        with self._state_lock, self._ops_lock:
-            self._check_project_change(session_id)
-            current = self._current_project(session_id)
-            if not any(grant.root == directory for grant in self._retained_folders(current)):
+        with self._project_changes_lock:
+            with self._state_lock:
+                self._check_project_change(session_id)
+                current = self._current_project(session_id)
+            if not any(grant.root == directory and grant.is_current() for grant in current.folders):
                 raise ToolError(PATH_NOT_ALLOWED, "Select an approved project folder.")
             try:
                 project = current.with_working_folder(directory)
@@ -1544,25 +1673,42 @@ class Server:
     def _change_project(
         self, project: _ProjectScope, *, approved_operation: _Operation | None = None
     ) -> None:
-        """Commit a validated scope under the state and operation locks."""
-        if project.session_id is None:
-            self._project = project
-        else:
-            session_id = project.session_id
-            updated = replace(self._require_agent_session(session_id), project=project)
+        """Save then publish a scope while holding the project changes lock."""
+        session_id = project.session_id
+        if session_id is not None:
+            with self._state_lock:
+                session = self._require_agent_session(session_id)
+                updated = replace(session, project=project)
             if updated.persistent:
-                self._save_agent_session(session_id, updated)
-            self._agent_sessions[session_id] = updated
-        self._cancel_out_of_scope_operations(approved_operation)
+                self._save_agent_sessions({session_id: updated})
+        with self._state_lock, self._ops_lock:
+            self._check_project_change(session_id)
+            if session_id is None:
+                self._project = project
+            else:
+                self._agent_sessions[session_id] = updated
+            self._cancel_out_of_scope_operations(approved_operation)
 
     def _cancel_out_of_scope_operations(self, approved_operation: _Operation | None = None) -> None:
         """Cancel lost scopes and work already known to depend on a revoked path."""
+        checked = {}
         for op in self._ops.values():
             # The operation that obtained local approval must return its grant receipt.
             if op is approved_operation:
                 continue
-            if not self._request_project_is_valid(op.project) or any(
-                not self._project_contains(path, op.project) for path in op.project_paths
+            if op.project not in checked:
+                try:
+                    current = self._current_project(op.project.session_id)
+                except ToolError:
+                    folders, valid = (), False
+                else:
+                    folders = op.project.active_approvals(current)
+                    valid = bool(folders) if op.project.folders else op.project is current
+                checked[op.project] = (folders, valid)
+            folders, valid = checked[op.project]
+            if not valid or any(
+                not any(path_in_root(path, grant.root) for grant in folders)
+                for path in op.project_paths
             ):
                 op.cancel_event.set()
 
@@ -1934,7 +2080,11 @@ class Server:
                 source_path = self._owned_document_location(documents.get(name), entry, project)
                 with self._state_lock, self._capabilities_lock:
                     current = self._agent_sessions.get(session_id)
-                    if current is not session or current.project is not project:
+                    if (
+                        current is None
+                        or current.project is not project
+                        or current.revoked.is_set()
+                    ):
                         continue
                     visible = source_path is not None
                     visibility_changed = visible != entry.visible_to_session
@@ -1983,10 +2133,8 @@ class Server:
                 for name, entry in owned
             ]
             with self._state_lock:
-                if (
-                    self._agent_sessions.get(session_id) is not session
-                    or session.project is not project
-                ):
+                current = self._agent_sessions.get(session_id)
+                if current is None or current.project is not project or current.revoked.is_set():
                     return
                 for entry, in_scope in visible:
                     entry.visible_to_session = in_scope
@@ -2244,26 +2392,38 @@ class Server:
         return _AllowedRoots(configured, resolved)
 
     def _project_visibility(
-        self, project: _ProjectScope, roots: _AllowedRoots
+        self,
+        project: _ProjectScope,
+        roots: _AllowedRoots,
+        verified: tuple[_FolderGrant, ...] | None = None,
     ) -> _ProjectVisibility:
-        return _ProjectVisibility(self._retained_folders(project), roots)
+        return _ProjectVisibility(self._retained_folders(project, verified), roots)
 
     def _checked_project_visibility(
-        self, project: _ProjectScope, roots: _AllowedRoots
+        self,
+        project: _ProjectScope,
+        roots: _AllowedRoots,
+        verified: tuple[_FolderGrant, ...] | None = None,
     ) -> _ProjectVisibility:
-        self._check_project(project)
+        if verified is None:
+            verified = self._verify_project_folders(project)
+        self._check_project(project, verified)
         if roots.configured != self._configured_roots():
             raise ToolError(
                 CONSENT_DENIED,
                 "Allowed roots changed. Retry the request.",
                 {"reason": "project_changed"},
             )
-        return self._project_visibility(project, roots)
+        return self._project_visibility(project, roots, verified)
 
     def _require_unchanged_visibility(
-        self, project: _ProjectScope, visibility: _ProjectVisibility, roots: _AllowedRoots
+        self,
+        project: _ProjectScope,
+        visibility: _ProjectVisibility,
+        roots: _AllowedRoots,
+        verified: tuple[_FolderGrant, ...] | None = None,
     ) -> None:
-        if self._checked_project_visibility(project, roots) != visibility:
+        if self._checked_project_visibility(project, roots, verified) != visibility:
             raise ToolError(
                 CONSENT_DENIED,
                 "The approved project changed. Retry the request.",
@@ -2312,8 +2472,9 @@ class Server:
     def _probe_capabilities(self, project: _ProjectScope, document: str | None) -> _CapabilityProbe:
         """Probe the admitted scope on the GUI thread and record its visibility policy."""
         roots = self._capture_allowed_roots()
+        verified = self._verify_project_folders(project)
         with self._state_lock, self._capabilities_lock:
-            visibility = self._checked_project_visibility(project, roots)
+            visibility = self._checked_project_visibility(project, roots, verified)
             epoch = self._capability_epoch(project)
             link_epoch = self._link_visibility_epoch
         if document is not None:
@@ -2342,9 +2503,10 @@ class Server:
         project: _ProjectScope,
         roots: _AllowedRoots,
         source_visible: bool,
+        verified: tuple[_FolderGrant, ...],
     ) -> None:
         """Check a verified source and scope while the state lock is held."""
-        self._require_unchanged_visibility(project, probe.visibility, roots)
+        self._require_unchanged_visibility(project, probe.visibility, roots, verified)
         if not source_visible:
             raise ToolError(
                 CONSENT_DENIED,
@@ -2369,6 +2531,9 @@ class Server:
             isolated=project.session_id is not None,
         )
         snapshot = copy.deepcopy(probe.snapshot)
+        verified = self._verify_project_folders(project)
+        current = self._current_project(project.session_id)
+        current_verified = verified if current is project else current.retained_folders(current)
         with self._state_lock, self._capabilities_lock:
             if self._bound and self._state != "running":
                 raise ToolError(
@@ -2384,7 +2549,7 @@ class Server:
                 )
             if deadline_mono is not None and self._clock() >= deadline_mono:
                 raise _capability_deadline_error()
-            self._check_probe_visibility(probe, project, roots, source_visible)
+            self._check_probe_visibility(probe, project, roots, source_visible, verified)
             source_entry = probe.source_entry
             if probe.epoch != self._capability_epoch(project) or (
                 source_entry is not None and source_entry.retired
@@ -2397,9 +2562,12 @@ class Server:
                     raise _ProbeLinkVisibilityPending()
                 # The observer may already have marked this source hidden before
                 # the probe observed it. Matching epochs alone are insufficient.
-                self._check_probe_visibility(probe, project, roots, source_entry.visible_to_session)
-            current = self._current_project(project.session_id)
-            if probe.visibility == self._project_visibility(current, roots):
+                self._check_probe_visibility(
+                    probe, project, roots, source_entry.visible_to_session, verified
+                )
+            if current is self._current_project(
+                project.session_id
+            ) and probe.visibility == self._project_visibility(current, roots, current_verified):
                 if project.session_id is None:
                     self._static_capabilities = probe.snapshot
                     self._capabilities_visibility = probe.visibility
@@ -2452,6 +2620,10 @@ class Server:
         source_visible = self._capability_source_in_scope(
             snapshot, probe.source_path, probe.visibility, isolated=True
         )
+        try:
+            verified = self._verify_project_folders(project)
+        except ToolError:
+            return copy.deepcopy(self._without_document_types(snapshot))
         with self._state_lock, self._capabilities_lock:
             source_entry = probe.source_entry
             update = self._owned_document_updates.get(source_entry)
@@ -2463,9 +2635,10 @@ class Server:
                 or (source_entry is not None and source_entry.retired)
                 or (update is not None and update[1])
                 or not source_visible
-                or not self._request_project_is_valid(project)
+                or session.revoked.is_set()
+                or not self._request_project_is_valid(project, verified)
                 or roots.configured != self._configured_roots()
-                or self._project_visibility(project, roots) != probe.visibility
+                or self._project_visibility(project, roots, verified) != probe.visibility
             ):
                 snapshot = self._without_document_types(snapshot)
         return copy.deepcopy(snapshot)
@@ -2589,10 +2762,11 @@ class Server:
         directory = self.project_folder(path)
         admitted = ctx.project
         session_id = admitted.session_id
+        verified = self._verify_project_folders(admitted)
         with self._state_lock:
-            self._check_project(admitted)
+            self._check_project(admitted, verified)
             self._check_approval_active(ctx.operation)
-            folders = self._retained_folders(admitted)
+            folders = self._retained_folders(admitted, verified)
             covered = any(path_in_root(directory, grant.root) for grant in folders)
             if not covered:
                 self._check_project_change(session_id, ctx.operation, admitted)
@@ -2984,11 +3158,12 @@ class Server:
         project: _ProjectScope | None = None,
     ) -> _Operation:
         """Reserve one shared operation slot (32 cap) with its monotonic deadline."""
+        verified = self._verify_project_folders(project) if project is not None else None
         # State stays locked through insertion so Stop can never observe
         # an admitted operation missing from the registry.
         with self._state_lock:
             if project is not None:
-                self._check_project(project)
+                self._check_project(project, verified)
             if self._bound and self._state != "running":
                 raise ToolError(
                     SERVER_BUSY,
@@ -3801,29 +3976,34 @@ class Server:
                 # stream is registered; a foreign id is indistinguishable
                 # from an unknown one.
                 self._task_store.get(task_id, principal=principal)
-        with self._subscription_admission_lock:
-            project = self._project_for_principal(principal)
-            with self._state_lock:
-                session = self._agent_sessions.get(project.session_id)
-                if self._state == "draining" or (self._bound and self._state != "running"):
-                    raise ProtocolError(INVALID_REQUEST, "The MCP server is stopping.")
-                if project.session_id is not None and session is None:
-                    raise ProtocolError(INVALID_REQUEST, "The agent session has ended.")
-                revoked = session.revoked if session is not None else None
-                if len(self._registry) >= MAX_SUBSCRIPTIONS:
-                    raise ToolError(
-                        SERVER_BUSY,
-                        "Too many active subscriptions; close one and retry",
-                        {"reason": "subscription_limit", "limit": MAX_SUBSCRIPTIONS},
-                    )
-                subscription = self._registry.register(
-                    connection_id,
-                    subscription_id,
-                    notifications,
-                    principal=principal,
+        project = self._project_for_principal(principal)
+        with self._subscription_admission_lock, self._state_lock:
+            session = self._agent_sessions.get(project.session_id)
+            if self._state == "draining" or (self._bound and self._state != "running"):
+                raise ProtocolError(INVALID_REQUEST, "The MCP server is stopping.")
+            if project.session_id is not None and (session is None or session.revoked.is_set()):
+                raise ProtocolError(INVALID_REQUEST, "The agent session has ended.")
+            revoked = session.revoked if session is not None else None
+            if len(self._registry) >= MAX_SUBSCRIPTIONS:
+                raise ToolError(
+                    SERVER_BUSY,
+                    "Too many active subscriptions; close one and retry",
+                    {"reason": "subscription_limit", "limit": MAX_SUBSCRIPTIONS},
                 )
+            subscription = self._registry.register(
+                connection_id,
+                subscription_id,
+                notifications,
+                principal=principal,
+            )
         return StreamResponse(
-            _SubscriptionStream(subscription, revoked),
+            _SubscriptionStream(
+                subscription,
+                revoked,
+                (lambda: self._check_subscription_profile(project.session_id))
+                if revoked is not None
+                else None,
+            ),
             on_disconnect=subscription.close,
         )
 
@@ -3935,6 +4115,7 @@ class Server:
         """
 
         self._task_store.service_tick()
+        self._invalidate_stale_agent_sessions()
         for op in self._overdue_operations():
             # Cooperative request only: OCC/Python work cannot be killed,
             # and the handler's own finalizer decides the real outcome.
@@ -3977,8 +4158,8 @@ class Server:
     # Startup / shutdown
     # ------------------------------------------------------------------
 
-    def _restore_agent_sessions(self) -> None:
-        """Load opted-in sessions and retire grants whose directories have changed."""
+    def _restore_agent_sessions(self) -> list[SavedAgentSession] | None:
+        """Load sessions in memory and return any records that still need saving."""
         if self._agent_store is None:
             return
         saved = self._agent_store.load()
@@ -3986,18 +4167,24 @@ class Server:
             grants = []
             for folder in session.folders:
                 try:
-                    if self.project_folder(folder.path) != folder.path:
-                        continue
+                    location_matches = self.project_folder(folder.path) == folder.path
                 except ToolError:
-                    continue
-                if SavedFolder.current(folder.path) != folder:
+                    location_matches = False
+                if not location_matches or not folder.is_current():
+                    FreeCAD.Console.PrintWarning(
+                        f"[MCP] Saved session {session.label!r} could not restore folder "
+                        f"{folder.path!r}. Check the allowed roots and approve the folder again.\n"
+                    )
                     continue
                 try:
                     self.check_project_folder_available(folder.path, session.session_id)
                 except ToolError as exc:
-                    raise SettingsError(
-                        "Saved agent sessions have overlapping project folders."
-                    ) from exc
+                    if (exc.details or {}).get("reason") == "project_overlap":
+                        raise SettingsError(
+                            f"Saved agent sessions have overlapping project folders in "
+                            f"{self._agent_store.path}."
+                        ) from exc
+                    raise SettingsError(exc.message) from exc
                 grants.append(_FolderGrant(folder.path, folder))
             roots = [grant.root for grant in grants]
             working = session.working_folder if session.working_folder in roots else None
@@ -4008,8 +4195,7 @@ class Server:
                 persistent=True,
             )
         current = list(self._saved_agent_sessions().values())
-        if current != saved:
-            self._agent_store.save(current)
+        return current if current != saved else None
 
     def bind(self) -> None:
         """Capture capabilities, initialize the dispatcher, start HTTP,
@@ -4026,7 +4212,7 @@ class Server:
             token = self.connection_token()
             if not token and not self.require_agent_sessions:
                 raise RuntimeError("MCP HTTP requires a bearer token")
-            self._restore_agent_sessions()
+            pruned_sessions = self._restore_agent_sessions()
             self._capture_static_capabilities()
             gui_dispatch.initialize()
             self._http = McpHTTPServer(
@@ -4042,10 +4228,11 @@ class Server:
                 remote_enabled=remote,
                 service_hook=self._service_actions,
             )
-            # Constructor binds; failure above leaves nothing to unwind
-            # except the dispatcher waker, handled by the caller.
             self._http.start()
             self._register_observer()
+            # A failed startup must not invalidate another instance's profile.
+            if pruned_sessions is not None:
+                self._agent_store.save(pruned_sessions)
             # Deadline sweeping rides the HTTP server's own service loop
             # (ThreadingHTTPServer.service_actions); no GUI timer, no extra
             # thread.
@@ -4186,7 +4373,7 @@ class Server:
         per tier as ``{"applied": [...], "restartRequired": [...]}``.
         """
 
-        with self._settings_lock:
+        with self._settings_lock, self._project_changes_lock:
             old = self.settings
             active = dict(new_settings)
             # Bind-time transport values stay active until a restart.
@@ -4221,22 +4408,21 @@ class Server:
                 if roots_changed
                 else ()
             )
+            if roots_changed:
+                old_project, pruned_project, changed = self._scopes_within_roots(roots)
+                if any(session.persistent for session in changed.values()):
+                    self._save_agent_sessions(changed)
             with self._state_lock, self._ops_lock:
                 previous = self._enabled_tool_names()
                 self.settings = active
                 if roots_changed:
-                    projects = [
-                        self._project,
-                        *(session.project for session in self._agent_sessions.values()),
-                    ]
-                    for project in projects:
-                        folders = tuple(
-                            grant
-                            for grant in project.folders
-                            if any(path_in_root(grant.root, root) for root in roots)
-                        )
-                        if folders != project.folders:
-                            self._change_project(project.with_folders(folders))
+                    # Stop can clear the current scopes while a disk write is pending.
+                    for session_id, session in changed.items():
+                        if session_id in self._agent_sessions:
+                            self._agent_sessions[session_id] = session
+                    if self._project is old_project:
+                        self._project = pruned_project
+                    self._cancel_out_of_scope_operations()
                     with self._capabilities_lock:
                         self._capabilities_epoch += 1
                         if self._static_capabilities:
@@ -4265,6 +4451,28 @@ class Server:
         )
         return {"applied": applied, "restartRequired": restart}
 
+    def _scopes_within_roots(
+        self, roots: tuple[str, ...]
+    ) -> tuple[_ProjectScope, _ProjectScope, dict[str, _AgentSession]]:
+        """Stage all affected grants under one state snapshot."""
+
+        def within_roots(project: _ProjectScope) -> _ProjectScope:
+            return project.with_folders(
+                tuple(
+                    grant
+                    for grant in project.folders
+                    if any(path_in_root(grant.root, root) for root in roots)
+                )
+            )
+
+        with self._state_lock:
+            changed = {}
+            for session_id, session in self._agent_sessions.items():
+                project = within_roots(session.project)
+                if project is not session.project:
+                    changed[session_id] = replace(session, project=project)
+            return self._project, within_roots(self._project), changed
+
 
 class _SubscriptionStream:
     """``StreamResponse`` source bridging one ``Subscription``.
@@ -4278,14 +4486,22 @@ class _SubscriptionStream:
     are dropped), which would hang the stream forever.
     """
 
-    __slots__ = ("_revoked", "_subscription")
+    __slots__ = ("_check_revocation", "_revoked", "_subscription")
 
-    def __init__(self, subscription: Any, revoked: threading.Event | None = None) -> None:
+    def __init__(
+        self,
+        subscription: Any,
+        revoked: threading.Event | None = None,
+        check_revocation: Callable[[], None] | None = None,
+    ) -> None:
         """Hold one subscription as this stream's message source."""
         self._subscription = subscription
         self._revoked = revoked
+        self._check_revocation = check_revocation
 
     def _discard_if_revoked(self) -> bool:
+        if self._check_revocation is not None:
+            self._check_revocation()
         if self._revoked is None or not self._revoked.is_set():
             return False
         self._subscription.close(discard_pending=True)

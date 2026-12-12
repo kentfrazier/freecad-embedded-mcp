@@ -184,8 +184,8 @@ def _read_token(raw, key):
 
 
 @contextmanager
-def _settings_lock(path):
-    """Serialize provisioning and writes across FreeCAD instances."""
+def lock_profile_file(path, *, label="settings file"):
+    """Serialize profile file access across FreeCAD instances."""
     directory = os.path.dirname(os.path.abspath(path))
     try:
         os.makedirs(directory, exist_ok=True)
@@ -203,7 +203,7 @@ def _settings_lock(path):
         finally:
             os.close(fd)
     except OSError as exc:
-        raise SettingsError(f"Cannot access settings file {path!r}: {exc}") from exc
+        raise SettingsError(f"Cannot access {label} {os.fspath(path)!r}: {exc}") from exc
 
 
 def load_settings(path=None):
@@ -214,10 +214,10 @@ def load_settings(path=None):
     """
     if path is None:
         path = default_settings_path()
-    with _settings_lock(path) as directory:
+    with lock_profile_file(path) as directory:
         raw, settings, shared = _read_settings(path)
         if raw != settings or shared:
-            _write_settings(settings, path, directory)
+            write_profile_json(settings, path, directory)
         return settings
 
 
@@ -252,24 +252,25 @@ def save_settings(settings, path=None):
     if path is None:
         path = default_settings_path()
     normalized = _normalize_settings(settings, generate_token=False)
-    with _settings_lock(path) as directory:
-        _write_settings(normalized, path, directory)
+    with lock_profile_file(path) as directory:
+        write_profile_json(normalized, path, directory)
 
 
 def suppress_project_trust_warning(path=None) -> None:
     """Update just the warning preference in one locked read-modify-write."""
     if path is None:
         path = default_settings_path()
-    with _settings_lock(path) as directory:
+    with lock_profile_file(path) as directory:
         _raw, settings, _shared = _read_settings(path)
         settings["show_project_trust_warning"] = False
-        _write_settings(settings, path, directory)
+        write_profile_json(settings, path, directory)
 
 
-def _write_settings(settings, path, directory):
-    """Replace the settings file atomically while holding the settings lock."""
-    payload = json.dumps(settings, indent=2)
-    fd, tmp_path = tempfile.mkstemp(prefix=".freecad_mcp_settings-", dir=directory)
+def write_profile_json(data, path, directory, *, label="settings file"):
+    """Replace a profile JSON file atomically while holding its lock."""
+    payload = json.dumps(data, indent=2)
+    stem = os.path.splitext(os.path.basename(path))[0]
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{stem}-", dir=directory)
     fd_open = True
     try:
         try:
@@ -282,7 +283,7 @@ def _write_settings(settings, path, directory):
                 os.fsync(handle.fileno())
             os.replace(tmp_path, path)
         except OSError as exc:
-            raise SettingsError(f"Cannot write settings file {path!r}: {exc}") from exc
+            raise SettingsError(f"Cannot write {label} {os.fspath(path)!r}: {exc}") from exc
     finally:
         if fd_open:
             # fdopen never took ownership; avoid leaking the descriptor.

@@ -552,6 +552,32 @@ def test_settings_save_uses_existing_owner_and_never_restarts(monkeypatch):
     assert saved[0]["token"]
 
 
+def test_settings_dialog_reports_live_failure_and_allows_retry(monkeypatch):
+    monkeypatch.setattr(commands, "load_settings", lambda: dict(SAVED_SETTINGS))
+    monkeypatch.setattr(commands, "save_settings", lambda _settings: None)
+    calls = []
+
+    def apply(settings):
+        calls.append(settings)
+        if len(calls) == 1:
+            raise protocol.ToolError(protocol.VALIDATION_FAILED, "Cannot save agent sessions.")
+        return {"applied": ["allowed_roots"], "restartRequired": []}
+
+    class Dialog(FakeWidget):
+        def exec(self):
+            accept = FakeDialogButtonBox.instances[-1].accepted
+            accept.emit()
+            assert not getattr(self, "_accepted", False)
+            assert "previous settings" in FakeMessageBox.warnings[-1][2]
+            accept.emit()
+            assert self._accepted
+
+    monkeypatch.setattr(server_module, "apply_settings", apply)
+    monkeypatch.setattr(commands.QtWidgets, "QDialog", Dialog)
+    commands.MCPSettingsCommand().Activated()
+    assert len(calls) == 2
+
+
 @pytest.mark.parametrize(
     "field,value",
     [("allowed_ips", "not-an-ip"), ("allowed_roots", [])],
@@ -1104,8 +1130,10 @@ def test_session_folder_overlap_is_reported_before_the_trust_prompt(tmp_path, mo
     assert not server.project_status(other)["projectFolders"]
 
 
-def test_modeless_agent_manager_revokes_only_the_selected_session(monkeypatch):
-    server = server_module.Server(settings={"require_agent_sessions": True})
+def test_modeless_agent_manager_routes_copy_persistence_and_revocation(monkeypatch, tmp_path):
+    server = server_module.Server(
+        settings={"require_agent_sessions": True}, settings_path=tmp_path / "settings.json"
+    )
     server._state = "running"
     first, second = (server.create_agent_session(name) for name in ("First", "Second"))
     monkeypatch.setattr(server_module, "_server", server)
@@ -1135,8 +1163,12 @@ def test_modeless_agent_manager_revokes_only_the_selected_session(monkeypatch):
     monkeypatch.setattr(
         FakeWidget, "setToolTip", lambda self, text: setattr(self, "tip", text), raising=False
     )
-    monkeypatch.setattr(FakeClipboard, "text", lambda: "", raising=False)
-    for method in ("addLayout", "setContentsMargins", "setSpacing", "activate"):
+    monkeypatch.setattr(FakeClipboard, "text", lambda: FakeClipboard.text_value, raising=False)
+    monkeypatch.setattr(FakeClipboard, "clear", lambda: FakeClipboard.setText(""), raising=False)
+    monkeypatch.setattr(
+        FakeWidget, "setFocus", lambda self: setattr(self, "focused", True), raising=False
+    )
+    for method in ("addLayout", "setContentsMargins", "setSpacing", "addSpacing", "activate"):
         monkeypatch.setattr(FakeLayout, method, lambda *_a: None, raising=False)
 
     class Dialog(FakeWidget):
@@ -1144,12 +1176,16 @@ def test_modeless_agent_manager_revokes_only_the_selected_session(monkeypatch):
             super().__init__(parent)
             self.finished = FakeSignal()
             self.shown = False
+            self.actions = []
 
-        def addAction(self, _action):
-            pass
+        def addAction(self, action):
+            self.actions.append(action)
 
         def adjustSize(self):
-            pass
+            self.adjust_count = getattr(self, "adjust_count", 0) + 1
+
+        def setMinimumWidth(self, width):
+            self.minimum_width = width
 
         def setObjectName(self, name):
             self.name = name
@@ -1188,6 +1224,7 @@ def test_modeless_agent_manager_revokes_only_the_selected_session(monkeypatch):
                 setSectionsMovable=lambda _state: None,
                 setStretchLastSection=lambda _state: None,
                 setSectionResizeMode=lambda *_args: None,
+                sectionSizeHint=lambda _column: 20,
                 sizeHint=lambda: types.SimpleNamespace(height=lambda: 20),
             )
 
@@ -1197,11 +1234,29 @@ def test_modeless_agent_manager_revokes_only_the_selected_session(monkeypatch):
         def frameWidth(self):
             return 1
 
-        def setFixedHeight(self, _height):
-            pass
+        def setMinimumHeight(self, height):
+            self.minimum_height = height
+
+        def sizeHintForColumn(self, column):
+            return 360 if column == 1 else 120
+
+        def horizontalScrollBar(self):
+            return types.SimpleNamespace(sizeHint=lambda: types.SimpleNamespace(height=lambda: 14))
+
+        def verticalScrollBar(self):
+            return types.SimpleNamespace(sizeHint=lambda: types.SimpleNamespace(width=lambda: 14))
 
         def setItemWidget(self, row, _column, panel):
             row.panel = panel
+
+        def itemWidget(self, row, _column):
+            return row.panel
+
+        def topLevelItemCount(self):
+            return len(self.rows)
+
+        def topLevelItem(self, index):
+            return self.rows[index]
 
         def currentItem(self):
             return self.selected
@@ -1220,6 +1275,7 @@ def test_modeless_agent_manager_revokes_only_the_selected_session(monkeypatch):
     class Row:
         def __init__(self, sessions, _label):
             sessions.rows.append(self)
+            self.checks = {}
 
         def setData(self, _column, _role, session):
             self.session = session
@@ -1227,8 +1283,11 @@ def test_modeless_agent_manager_revokes_only_the_selected_session(monkeypatch):
         def data(self, _column, _role):
             return self.session
 
-        def setCheckState(self, _column, _state):
-            pass
+        def setCheckState(self, column, state):
+            self.checks[column] = state
+
+        def checkState(self, column):
+            return self.checks[column]
 
         def setToolTip(self, _column, _text):
             pass
@@ -1241,15 +1300,18 @@ def test_modeless_agent_manager_revokes_only_the_selected_session(monkeypatch):
             super().__init__(*args)
             self.triggered = FakeSignal()
 
-        def setShortcuts(self, _keys):
-            pass
+        def setShortcuts(self, keys):
+            self.shortcuts = keys
 
-        def setShortcutContext(self, _context):
-            pass
+        def setShortcutContext(self, context):
+            self.shortcut_context = context
 
     class Panel(FakeWidget):
         def sizeHint(self):
             return object()
+
+        def isAncestorOf(self, widget):
+            return getattr(widget, "panel", None) is self
 
     class ToolButton(FakeWidget):
         def __init__(self, panel):
@@ -1281,11 +1343,71 @@ def test_modeless_agent_manager_revokes_only_the_selected_session(monkeypatch):
         raising=False,
     )
     monkeypatch.setattr(commands.QtWidgets, "QVBoxLayout", lambda *_a: FakeLayout(), raising=False)
+    monkeypatch.setattr(
+        FakeLayout,
+        "contentsMargins",
+        lambda _layout: types.SimpleNamespace(left=lambda: 8, right=lambda: 8),
+        raising=False,
+    )
+    managed = []
+    monkeypatch.setattr(
+        commands, "_manage_project_folders", lambda _server, identity: managed.append(identity)
+    )
 
     commands.ManageAgentSessionsCommand().Activated()
     dialog = next(widget for widget in FakeWidget.instances if isinstance(widget, Dialog))
     sessions = next(widget for widget in FakeWidget.instances if isinstance(widget, SessionList))
     assert [row.session for row in sessions.rows] == [first, second]
+    assert sessions.minimum_height == 76
+    assert dialog.minimum_width >= 672
+    (copy_action,) = dialog.actions
+    assert copy_action.shortcuts == "copy"
+    assert copy_action.shortcut_context == commands.QtCore.Qt.WidgetWithChildrenShortcut
+    assert not copy_action.isEnabled()
+    sessions.setCurrentItem(sessions.rows[1])
+    assert copy_action.isEnabled()
+    copy_first = next(
+        widget
+        for widget in FakeWidget.instances
+        if isinstance(widget, ToolButton)
+        and widget.panel is sessions.rows[0].panel
+        and widget.text() == "Copy Token"
+    )
+    copy_first.clicked.emit()
+    assert FakeClipboard.text_value == server.agent_session_token(first)
+    monkeypatch.setattr(FakeApp, "focusWidget", lambda: copy_first, raising=False)
+    copy_action.triggered.emit()
+    assert FakeClipboard.text_value == server.agent_session_token(first)
+    monkeypatch.setattr(FakeApp, "focusWidget", lambda: sessions)
+    copy_action.triggered.emit()
+    assert FakeClipboard.text_value == server.agent_session_token(second)
+    row = sessions.rows[0]
+    manage_first = next(
+        widget
+        for widget in FakeWidget.instances
+        if isinstance(widget, ToolButton)
+        and widget.panel is row.panel
+        and widget.text() == "Manage Folders…"
+    )
+    manage_first.clicked.emit()
+    assert managed == [first]
+    row.setCheckState(2, commands.QtCore.Qt.Checked)
+    sessions.itemChanged.emit(row, 2)
+    assert server.agent_session_is_persistent(first)
+
+    def fail(_records):
+        raise server_module.SettingsError("Could not save agent sessions.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server._agent_store, "save", fail)
+        row.setCheckState(2, commands.QtCore.Qt.Unchecked)
+        sessions.itemChanged.emit(row, 2)
+    assert row.checkState(2) == commands.QtCore.Qt.Checked
+    assert server.agent_session_is_persistent(first)
+    assert "Could not save agent sessions" in FakeMessageBox.warnings[-1][2]
+    row.setCheckState(2, commands.QtCore.Qt.Unchecked)
+    sessions.itemChanged.emit(row, 2)
+    assert not server.agent_session_is_persistent(first)
     revoke = next(
         widget
         for widget in FakeWidget.instances
@@ -1299,6 +1421,21 @@ def test_modeless_agent_manager_revokes_only_the_selected_session(monkeypatch):
     revoke.clicked.emit()
     assert server.agent_sessions() == [(second, "Second")]
     assert first != second and len(sessions.rows) == 1
+    assert dialog.adjust_count == 1
+    assert FakeClipboard.text_value == server.agent_session_token(second)
+
+    revoke_second = next(
+        widget
+        for widget in FakeWidget.instances
+        if isinstance(widget, ToolButton)
+        and widget.panel is sessions.rows[0].panel
+        and widget.text() == "Revoke"
+    )
+    revoke_second.clicked.emit()
+    assert server.agent_sessions() == []
+    assert not sessions._visible and dialog.minimum_width == 340
+    assert FakeClipboard.text_value == ""
+    assert dialog.adjust_count == 2
 
     monkeypatch.setattr(server_module, "_server", None)
     timer.timeout.emit()
