@@ -5764,6 +5764,7 @@ def test_startup_sweep_does_not_invalidate_its_own_pruned_profile(tmp_path, monk
         "allowed_roots": [str(tmp_path)],
         "port": 0,
         "local_token": "C" * 43,
+        "session_request_seed": "R" * 43,
     }
     first = server_module.Server(settings=settings, settings_path=config)
     first._state = "running"

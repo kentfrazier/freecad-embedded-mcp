@@ -25,6 +25,7 @@ from mcp_server.settings import (
     DEFAULT_ALLOWED_IPS,
     DEFAULT_PORT,
     SettingsError,
+    connection_credential,
     load_settings,
     save_settings,
     suppress_project_trust_warning,
@@ -99,6 +100,59 @@ def test_second_load_returns_same_generated_token(tmp_path):
     other = load_settings(tmp_path / "other-profile" / "settings.json")
     assert first["local_token"] == second["local_token"]
     assert first["local_token"] != other["local_token"]
+
+
+def test_enrollment_secret_is_independent_and_can_rotate(tmp_path):
+    config = valid_settings(require_agent_sessions=True, token="network-bearer")
+    path, other_path = tmp_path / "settings.json", tmp_path / "other" / "settings.json"
+    first = save_settings(config, path)
+    other = save_settings(config, other_path)
+    request_token = connection_credential(first)
+    assert request_token == connection_credential(load_settings(path))
+    assert request_token != connection_credential(other)
+    assert request_token != connection_credential(first | {"remote_enabled": True})
+
+    # Removing the private seed rotates enrollment, while both shared bearers remain.
+    before = json.loads(path.read_text(encoding="utf-8"))
+    del before["session_request_seed"]
+    path.write_text(json.dumps(before), encoding="utf-8")
+    rotated = load_settings(path)
+    assert connection_credential(rotated) != request_token
+    assert rotated["local_token"] == first["local_token"]
+    assert rotated["token"] == first["token"]
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX profile mode bits")
+def test_load_rotates_a_seed_from_a_group_readable_file(tmp_path):
+    path = tmp_path / "settings.json"
+    first = save_settings(valid_settings(require_agent_sessions=True), path)
+    path.chmod(0o640)
+    loaded = load_settings(path)
+    assert connection_credential(loaded) != connection_credential(first)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("rotate", ["remove_seed", "tighten_permissions"])
+def test_stale_settings_save_preserves_rotated_enrollment_credentials(tmp_path, rotate):
+    path = tmp_path / "settings.json"
+    stale = save_settings(valid_settings(require_agent_sessions=True, token="network-bearer"), path)
+    if rotate == "remove_seed":
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        del raw["session_request_seed"]
+        path.write_text(json.dumps(raw), encoding="utf-8")
+    else:
+        if not POSIX:
+            pytest.skip("POSIX profile mode bits")
+        path.chmod(0o640)
+    rotated = load_settings(path)
+
+    saved = save_settings(stale | {"auto_start": True}, path)
+    assert saved["auto_start"]
+    reloaded = load_settings(path)
+    for remote in (False, True):
+        fresh = connection_credential(rotated | {"remote_enabled": remote})
+        assert fresh != connection_credential(stale | {"remote_enabled": remote})
+        assert connection_credential(reloaded | {"remote_enabled": remote}) == fresh
 
 
 @pytest.mark.parametrize("legacy_file", [False, True])

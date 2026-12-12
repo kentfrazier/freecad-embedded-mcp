@@ -124,7 +124,7 @@ The menu also provides:
 - **Manage Project Folders…** — approve, revoke or switch working folders in shared mode.
 - **Manage Agent Sessions…** — create or revoke individual credentials and manage their folder access in separate-session mode.
 - **End Project Access** — revoke all shared-mode folder grants immediately.
-- **Connection Details…** — endpoint, access mode, bind address, and allowed IPs. Shared mode shows the profile token here. Separate sessions use credentials from **Manage Agent Sessions…**.
+- **Connection Details…** — endpoint, access mode, bind address, and allowed IPs. Shared mode shows the shared bearer. Separate-session mode shows the session request token. **Manage Agent Sessions…** lists the credentials for model access.
 - **MCP Settings…** — port, auto-start, network access, allowed IPs, allowed roots, verified recovery copies, Python access, the project folder warning, and separate agent sessions. Scripting, allowed roots, recovery settings, and the warning preference apply when saved. Recovery changes that depend on switching to separate sessions take effect with that restart. Port, network access, allowed IPs, and the session setting take effect on the next server start.
 
 A status-bar indicator shows the confirmed state, such as **MCP: Running (Local only)**, **MCP: Running (Network enabled)**, **MCP: Running — GUI blocked**, **MCP: Starting**, **MCP: Stopping (N operations)**, or **MCP: Stopped**, and opens **Connection Details…** when clicked.
@@ -151,7 +151,13 @@ Use **Revoke** to remove the selected grant. In shared mode, **Revoke All** retu
 
 A session with no folder grants has an empty document inventory and needs a grant before it can work on files or create documents. Approved folder trees for different sessions must be disjoint. Use one filesystem view per project, since bind mounts can present separate views of the same tree. If FreeCAD cannot verify a folder during the overlap check against other sessions’ grants, it refuses the folder request and identifies the affected folder in the Report view. Restore access before retrying. You can also revoke a grant that still appears in the folder manager and retry after any work admitted under that grant finishes. A session can have several folders and can access the open documents it creates or opens in those folders. A file you opened at the desktop becomes visible to a session when the session opens it through MCP under one of its grants.
 
-`discover_capabilities`, `inspect_documents`, and the documents resource include `sessionId` and `sessionLabel`. The ID remains stable across turns and transport reconnects while the session is active. The bearer token selects the session on every request. The profile-wide bearer token is disabled in this mode.
+`discover_capabilities`, `inspect_documents`, and the documents resource include `sessionId` and `sessionLabel`. The ID remains stable across turns and transport reconnects while the session is active. The bearer token selects the session on every request.
+
+To let an agent request its own session, copy the **Session request token** from **Connection Details…**. This distinct credential works for enrollment only while separate sessions are enabled. The client calls `request_agent_session` with a `label`, a short `reason`, and an optional absolute folder `path`. FreeCAD shows the session name, folder, and reason in one approval prompt. The session is temporary. If you approve a folder in that prompt, FreeCAD sets it as the session’s working folder.
+
+The client reads the issued credential from `result._meta["org.freecad-mcp/sessionToken"]` and uses it as the bearer token for model requests. A legacy Streamable HTTP client closes the enrollment transport with its request token and initializes a new transport with the issued token. For clients that cannot read result metadata or switch bearer tokens, create the session in **Manage Agent Sessions…** and copy its token manually. After connecting, the agent can use `request_project_folder` for additional folder access.
+
+FreeCAD handles one enrollment approval at a time. If approval succeeds and the client misses the result, verify the existing session in **Manage Agent Sessions…** before copying its token or revoking it. For a different request, choose a new name. Legacy enrollment can use up to four transport sessions and reserves at most one tool call across those sessions and their batches. Model transports have their own capacity.
 
 Sessions expire when the server stops by default. Check **Keep after restart** on a row in **Manage Agent Sessions…** to keep that session’s ID, token, approved folders, and working folder. The change applies immediately. Unchecking keeps the current session active until the server stops. FreeCAD stores the selected sessions in its private profile. Startup removes saved grants it cannot verify, including during a filesystem outage, and reports the affected folders in FreeCAD’s Report view. A reboot or remount can change the filesystem’s directory identifiers and require fresh folder approval. A running session loses a grant when its directory is removed or replaced. If the filesystem is temporarily unreachable, the server preserves the grant and checks it again on a later request. Use the restored grants to reopen saved models by path.
 
@@ -177,6 +183,7 @@ Settings live in `freecad_mcp_settings.json` inside FreeCAD's user application d
 - `port`
 - `local_token` (Local only)
 - `token` (Network access)
+- `session_request_seed` (private secret generated for enrollment)
 - `auto_start`
 - `remote_enabled`
 - `allowed_ips`
@@ -188,11 +195,13 @@ Settings live in `freecad_mcp_settings.json` inside FreeCAD's user application d
 - `show_project_trust_warning`
 - `require_agent_sessions` (defaults to `false`)
 
-If you downgrade, back up the profile settings and remove any keys the older version does not support. A version before separate sessions rejects `require_agent_sessions`, even if it was saved as `false`. Versions before project folders also reject `show_project_trust_warning`. Versions without saved root boundaries reject `allowed_roots_resolved`.
+If you downgrade, back up the profile settings and remove any keys the older version does not support. Versions before enrollment reject `session_request_seed`. Versions before separate sessions reject `require_agent_sessions`, even if it was saved as `false`. Versions before project folders also reject `show_project_trust_warning`. Versions without saved root boundaries reject `allowed_roots_resolved`.
 
 FreeCAD generates a random loopback token on first use, including when upgrading an existing settings file. On POSIX, it writes the settings with user-only permissions and refuses settings owned by another user or writable by a group or other users. Existing network credentials stay valid in Network access mode. If network access is enabled without a network token, FreeCAD generates one before binding the listener.
 
 To rotate the loopback token, stop the MCP server, remove `local_token` from the settings file, then start the server and update your clients.
+
+To rotate the Local and Network session request tokens, stop the MCP server, remove `session_request_seed` from the settings file, then start the server and copy the new request token from **Connection Details…**.
 
 Treat bearer tokens as secrets. Each `run_script` call also requires approval in FreeCAD. Approved code executes with the FreeCAD user's privileges and can access files outside the allowed roots and project grants.
 
@@ -310,6 +319,7 @@ surface. `run_script` is hidden unless the `allow_scripts` setting is enabled.
 | --- | --- |
 | `discover_capabilities` | Report FreeCAD/OCC versions, workbenches, supported types, exporter and FEM availability, and GUI dispatch health. |
 | `inspect_documents` | List open documents with `name`, `label`, `fileName`, `objectCount`, `generation`, `dirty`, `active`, `transactionOpen`, and `editObject`, plus the `activeDocument`. |
+| `request_agent_session` | With a session request token, ask FreeCAD to create a temporary agent session and optionally approve its first folder. |
 | `request_project_folder` | Ask for approval of a project folder in FreeCAD. Returns the approved folder and the session's active folder grants. |
 | `new_document` | Create an empty document and return its actual sanitized `Name`, `Label`, and object count. |
 | `open_document` | Open an FCStd file. |
@@ -478,7 +488,7 @@ The CI workflow runs the lock check, Ruff lint, Ruff format check, add-on compil
 
 | Area | Changes |
 | --- | --- |
-| **Architecture** | One embedded server speaks MCP over Streamable HTTP (JSON-RPC + SSE) at `http://127.0.0.1:9876/mcp`. **Connection Details…** shows the endpoint and the shared-mode bearer token. In separate-session mode, copy the client’s token from **Manage Agent Sessions…**. |
+| **Architecture** | One embedded server speaks MCP over Streamable HTTP (JSON-RPC + SSE) at `http://127.0.0.1:9876/mcp`. **Connection Details…** shows the endpoint and the applicable shared or enrollment credential. **Manage Agent Sessions…** shows the credentials for individual sessions. |
 | **Protocol** | XML-RPC with ad-hoc dictionaries became the MCP JSON-RPC wire protocol, version `2026-07-28`, with request-metadata headers, capability negotiation, and session-based support for the 2025 Streamable HTTP revisions. |
 | **Tools** | Fifteen loosely typed tools became a structured surface validated against JSON input and output schemas, with structured error codes and paginated results. `run_script` is opt-in through the `allow_scripts` setting. `execute_code` became `run_script`; `get_view` became `capture_view`; `get_rpc_status` became `discover_capabilities`; `inspect_documents` was added for live document inventory; `create_objects` adds atomic 1–32 object creation. |
 | **Security** | Both modes require bearer authentication. Local mode binds loopback and checks Host/Origin. Network mode binds all interfaces and has an optional CIDR allow-list. Shared mode uses the profile credential, and separate-session mode uses individual session credentials. File paths follow `allowed_roots` and active grants. Recovery writes to the configured directory in shared mode and the session working folder in separate-session mode. |

@@ -14,6 +14,7 @@ never interpreted as v2 auto-start consent. Secrets are written atomically
 (temp file + ``os.replace``) with user-only permissions.
 """
 
+import hmac
 import json
 import os
 import re
@@ -36,6 +37,7 @@ _SETTINGS_KEYS = frozenset(
         "port",
         "local_token",
         "token",
+        "session_request_seed",
         "auto_start",
         "remote_enabled",
         "allowed_ips",
@@ -56,6 +58,20 @@ class SettingsError(Exception):
 
 class SettingsWriteAfterPrune(SettingsError):
     """Saved grants changed before the settings update failed."""
+
+
+def connection_credential(settings) -> str:
+    """Return the shared bearer or a separate enrollment-only credential."""
+    network = bool(settings.get("remote_enabled"))
+    token = settings.get("token" if network else "local_token", "")
+    if not token or not settings.get("require_agent_sessions"):
+        return token
+    secret = settings.get("session_request_seed", "")
+    if not secret:
+        return ""
+    purpose = b"freecad-mcp/session-request/v1/"
+    scope = b"network" if network else b"loopback"
+    return "request_" + hmac.digest(secret.encode("ascii"), purpose + scope, "sha256").hex()
 
 
 def default_settings_path():
@@ -140,6 +156,13 @@ def _normalize_settings(raw, *, generate_token, resolve_roots=False, retained_ro
     require_agent_sessions = raw.get("require_agent_sessions", False)
     if not isinstance(require_agent_sessions, bool):
         raise SettingsError("Invalid require_agent_sessions: must be a boolean.")
+    request_seed = _read_token(raw, "session_request_seed")
+    if request_seed and (
+        not _LOCAL_TOKEN_RE.fullmatch(request_seed) or request_seed in (local_token, token)
+    ):
+        raise SettingsError("session_request_seed must be a distinct 43-character secret.")
+    if not request_seed and require_agent_sessions:
+        request_seed = secrets.token_urlsafe(32)
 
     recovery_enabled = raw.get("recovery_enabled", False)
     if not isinstance(recovery_enabled, bool):
@@ -166,7 +189,7 @@ def _normalize_settings(raw, *, generate_token, resolve_roots=False, retained_ro
     if not isinstance(show_project_trust_warning, bool):
         raise SettingsError("Invalid show_project_trust_warning: must be a boolean.")
 
-    return {
+    settings = {
         "port": port,
         "local_token": local_token,
         "token": token,
@@ -181,6 +204,9 @@ def _normalize_settings(raw, *, generate_token, resolve_roots=False, retained_ro
         "show_project_trust_warning": show_project_trust_warning,
         "require_agent_sessions": require_agent_sessions,
     }
+    if request_seed:
+        settings["session_request_seed"] = request_seed
+    return settings
 
 
 def _read_token(raw, key):
@@ -254,22 +280,35 @@ def _read_settings(path):
         raise SettingsError(f"Invalid JSON in settings file {path!r}.") from None
 
     settings = _normalize_settings(raw, generate_token=True)
-    if shared and raw.get("local_token"):
+    if shared:
         # Restricting access to the file cannot undo prior disclosure.
-        settings["local_token"] = secrets.token_urlsafe(32)
+        for key in ("local_token", "session_request_seed"):
+            if raw.get(key):
+                settings[key] = secrets.token_urlsafe(32)
     return raw, settings, shared
 
 
 def save_settings(settings, path=None, *, before_write=None):
-    """Persist normalized settings, pruning excluded saved grants before widening roots."""
+    """Save settings while preserving the current profile's private enrollment seed.
+
+    Retire grants outside the previous root policy before widening it.
+    """
     if path is None:
         path = default_settings_path()
+    if not isinstance(settings, dict):
+        raise SettingsError("Settings must be a JSON object.")
     pruned = committed = False
     try:
         with lock_profile_file(path) as directory:
             _, previous, _ = _read_settings(path)
+            requested = dict(settings)
+            requested.pop("session_request_seed", None)
+            # A Settings dialog can outlive a rotation by another process.
+            # Only the current profile may supply the seed for a settings save.
+            if "session_request_seed" in previous:
+                requested["session_request_seed"] = previous["session_request_seed"]
             normalized = _normalize_settings(
-                settings,
+                requested,
                 generate_token=False,
                 resolve_roots=True,
                 retained_roots=previous["allowed_roots"],

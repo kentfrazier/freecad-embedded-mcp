@@ -327,6 +327,93 @@ def test_session_limit_returns_503_at_32_sessions():
     assert "MCP session limit reached" in overflow.payload["error"]["message"]
 
 
+def test_enrollment_transports_have_separate_session_limits(monkeypatch):
+    monkeypatch.setattr(legacy, "MAX_LEGACY_SESSIONS", 1)
+    monkeypatch.setattr(legacy, "MAX_LEGACY_ENROLLMENT_SESSIONS", 1)
+    adapter = make_adapter(make_server())
+    principal = protocol.SESSION_REQUEST_PRINCIPAL
+    session_of(initialize(adapter, principal=principal))
+    assert initialize(adapter, principal=principal).status == 503
+    session_of(initialize(adapter))
+    assert initialize(adapter).status == 503
+    adapter.revoke_principal(principal)
+    session_of(initialize(adapter, principal=principal))
+
+
+def test_enrollment_batch_reservation_is_shared_with_single_enrollment(monkeypatch):
+    monkeypatch.setattr(legacy, "MAX_INFLIGHT_LEGACY_REQUESTS", 1)
+    principal = protocol.SESSION_REQUEST_PRINCIPAL
+    entered, release = threading.Event(), threading.Event()
+    dispatched = []
+
+    def dispatch(request, owner, _connection):
+        if legacy.authentication_principal(owner) == principal:
+            dispatched.append(request["id"])
+            entered.set()
+            assert release.wait(3)
+        return {"jsonrpc": "2.0", "id": request["id"], "result": {"content": []}}
+
+    adapter = legacy.LegacyProtocol(dispatch)
+    enrollment = session_of(initialize(adapter, version="2025-03-26", principal=principal))
+    model = session_of(initialize(adapter))
+    for sid, owner in ((enrollment, principal), (model, PRINCIPAL)):
+        send(adapter, sid, request("notifications/initialized", None), principal=owner)
+    batch = adapter.handle(
+        [call_tool("request_agent_session", 10), call_tool("request_agent_session", 11)],
+        {"mcp-session-id": enrollment},
+        principal,
+    )
+    try:
+        assert entered.wait(3)
+        pending = send(
+            adapter, enrollment, call_tool("request_agent_session", 12), principal=principal
+        )
+        assert pending.payload["result"]["isError"]
+        assert "session_request_pending" in pending.payload["result"]["content"][0]["text"]
+        current = send(adapter, model, call_tool("inspect_documents", 13))
+        assert next_event(current.stream)["id"] == 13
+        assert next_event(current.stream) is None
+    finally:
+        release.set()
+    assert next_event(batch.stream)["id"] == 10
+    refused = next_event(batch.stream)
+    assert refused["id"] == 11
+    assert refused["result"]["isError"]
+    assert "session_request_pending" in refused["result"]["content"][0]["text"]
+    assert next_event(batch.stream) is None
+    assert dispatched == [10]
+    retry = send(adapter, enrollment, call_tool("request_agent_session", 14), principal=principal)
+    assert next_event(retry.stream)["id"] == 14
+    assert next_event(retry.stream) is None
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_enrollment_reservation_is_released_when_worker_cannot_start(monkeypatch, overflow):
+    principal = protocol.SESSION_REQUEST_PRINCIPAL
+
+    def dispatch(message, _principal, _connection):
+        return {"jsonrpc": "2.0", "id": message["id"], "result": {"content": []}}
+
+    adapter = legacy.LegacyProtocol(dispatch)
+    sid = session_of(initialize(adapter, "2025-03-26", principal=principal))
+    send(adapter, sid, request("notifications/initialized", None), principal=principal)
+    call = call_tool("request_agent_session", 1)
+    message = [call, call_tool("request_agent_session", 2)] if overflow else call
+
+    def worker_unavailable(_thread):
+        raise RuntimeError("worker unavailable")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(threading.Thread, "start", worker_unavailable)
+        refused = send(adapter, sid, message, principal=principal)
+        assert refused.status == 503
+
+    # Retry the same call and ID to verify both the pool slot and ID were released.
+    retry = send(adapter, sid, call, principal=principal)
+    assert next_event(retry.stream)["id"] == 1
+    assert next_event(retry.stream) is None
+
+
 def test_idle_session_expires_but_active_session_survives():
     clock = FakeClock()
     server = make_server(clock=clock)

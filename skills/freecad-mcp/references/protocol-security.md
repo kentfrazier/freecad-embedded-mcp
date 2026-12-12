@@ -23,9 +23,9 @@ HTTP worker threads never touch FreeCAD. The server sends every document and GUI
 
 ## Security modes
 
-Use local mode by default. It binds loopback, accepts loopback peers, and checks Host and Origin. Copy the endpoint from **Connection Details…**. In shared mode, copy the profile token there. In separate-session mode, copy the individual token from **Manage Agent Sessions…**. Send that token in the Authorization header on every request.
+Use local mode by default. It binds loopback, accepts loopback peers, and checks Host and Origin. Copy the endpoint from **Connection Details…**. That dialog shows the shared bearer in shared mode and the enrollment credential in separate-session mode. For model access in separate-session mode, use an individual session token. Send the applicable credential in the Authorization header on every request.
 
-Use network mode only when the task requires it. It binds `0.0.0.0`. Shared mode uses the profile’s network token, and separate-session mode uses individual session tokens. In both modes, an empty `allowed_ips` list lets any peer present the applicable credential.
+Use network mode only when the task requires it. It binds `0.0.0.0`. Shared mode uses the profile’s network token. Separate-session mode uses individual session tokens for model access and a distinct request token for enrollment. An empty `allowed_ips` list lets any peer present the applicable credential.
 
 The server does not provide TLS or CORS. Never forward, proxy, or tunnel the endpoint to an untrusted network.
 
@@ -81,6 +81,16 @@ An empty `projectFolders` list in this mode means the session needs an approved 
 When recovery is enabled, each named session writes checkpoints to
 `.freecad-mcp-recovery` inside its selected working folder. Shared mode uses
 the configured `recovery_directory`.
+
+### Session enrollment
+
+If the client lists only `request_agent_session`, it is connected with a session request token. This credential works only for enrollment in separate-session mode. Call the tool with an agent `label` and a short `reason`. If the user has authorized a project, include its absolute folder `path` so FreeCAD can approve the session and folder together.
+
+After FreeCAD approves, use `result._meta["org.freecad-mcp/sessionToken"]` as the bearer for model calls. For legacy transport, close the enrollment connection using its request credential and initialize a new session with the issued credential. The agent session starts temporary. The result includes `projectRoot` and `projectFolders` if the operator granted a folder. If the client cannot use result metadata or switch credentials, the operator can create a session and copy its token in **Manage Agent Sessions…**.
+
+Only one enrollment approval can be pending. If a retry reports `session_exists`, ask the operator to verify the intended session in **Manage Agent Sessions…** before copying its token or revoking it. Choose a different name for a new request. Legacy enrollment transports use a separate pool of four transport slots and one tool call reservation.
+
+If enrollment reports `project_folder_outside_allowed_roots`, ask the operator to choose a folder within **Allowed roots** or update that setting in FreeCAD. For `enrollment_folder_unavailable`, check that the requested folder exists and FreeCAD can access it before retrying `request_agent_session`. The refusal leaves canonical folder paths private.
 
 ## Tasks and cancellation
 

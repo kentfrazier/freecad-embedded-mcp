@@ -38,7 +38,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -73,6 +73,7 @@ from mcp_server.protocol import (
     OBJECT_NOT_FOUND,
     PATH_NOT_ALLOWED,
     SERVER_BUSY,
+    SESSION_REQUEST_PRINCIPAL,
     SUPPORTED_PROTOCOL_VERSION,
     VALIDATION_FAILED,
     ConsentSigner,
@@ -91,6 +92,7 @@ from mcp_server.protocol import (
 )
 from mcp_server.settings import (
     SettingsError,
+    connection_credential,
     default_settings_path,
     load_settings,
     suppress_project_trust_warning,
@@ -199,6 +201,9 @@ _READ_ONLY_TOOLS = frozenset(
     }
 )
 _IDEMPOTENT_TOOLS = _READ_ONLY_TOOLS | {"inspect_sketch", "capture_view"}
+_SESSION_REQUEST_TOOL = "request_agent_session"
+_SESSION_TOKEN_META_KEY = "org.freecad-mcp/sessionToken"
+
 _OPEN_WORLD_TOOLS = frozenset(
     {
         "open_document",
@@ -210,6 +215,7 @@ _OPEN_WORLD_TOOLS = frozenset(
         "run_fem",
         "run_script",
         "request_project_folder",
+        _SESSION_REQUEST_TOOL,
     }
 )
 
@@ -231,6 +237,7 @@ _RESTART_SETTINGS_KEYS = (
     "allowed_ips",
     "local_token",
     "token",
+    "session_request_seed",
     "require_agent_sessions",
 )
 _AGENT_PRINCIPAL_PREFIX = "agent:"
@@ -963,6 +970,7 @@ class Server:
         self._state = "stopped"  # stopped | starting | running | draining
         self._bound = False
         self._project = _ProjectScope()
+        self._session_request_scope = _ProjectScope()
         self._agent_sessions: dict[str, _AgentSession] = {}
         self.require_agent_sessions = bool(self.settings.get("require_agent_sessions", False))
         self._agent_store = (
@@ -1052,16 +1060,25 @@ class Server:
             {"request_project_folder": self._tool_request_project_folder},
             None,
         )
+        self._add_definition(
+            _request_agent_session_definition(),
+            {_SESSION_REQUEST_TOOL: self._tool_request_agent_session},
+            None,
+        )
         self._tool_defs = list(self._definitions.values())
 
-    def _tool_enabled(self, name: str) -> bool:
-        """Return whether one registered tool is exposed on the wire.
+    def _session_requests_only(self, principal: str | None) -> bool:
+        return (
+            self.require_agent_sessions
+            and principal is not None
+            and authentication_principal(principal) == SESSION_REQUEST_PRINCIPAL
+        )
 
-        Only ``run_script`` depends on a setting: full local scripting is
-        opt-in through ``allow_scripts`` (default false). Every other
-        registered tool is always enabled.
-        """
-
+    def _tool_enabled(self, name: str, principal: str | None = None) -> bool:
+        """Match the available tool surface to the caller's credential."""
+        request_only = self._session_requests_only(principal)
+        if request_only or name == _SESSION_REQUEST_TOOL:
+            return request_only and name == _SESSION_REQUEST_TOOL
         if name != "run_script":
             return True
         return not self.require_agent_sessions and bool(self.settings.get("allow_scripts", False))
@@ -1231,24 +1248,73 @@ class Server:
 
     # -- Named agent credentials and project grants ------------------------
 
-    def create_agent_session(self, label: str) -> str:
-        """Create a credential for one client from the local workbench."""
-        label = " ".join(label.split())
+    def _check_agent_session_admission(self, label: str, *, enrollment: bool = False) -> None:
+        """Check session creation under the server state lock."""
         if not 1 <= len(label) <= 80:
             raise ToolError(VALIDATION_FAILED, "Enter a session name of 1 to 80 characters.")
-        with self._state_lock:
-            if not self.require_agent_sessions or self._state != "running":
-                raise ToolError(SERVER_BUSY, "Start the MCP server with separate sessions enabled.")
-            if len(self._agent_sessions) >= MAX_AGENT_SESSIONS:
-                raise ToolError(SERVER_BUSY, "Revoke a session before creating another.")
-            if any(
-                session.label.casefold() == label.casefold()
-                for session in self._agent_sessions.values()
-            ):
+        if not label.isprintable():
+            raise ToolError(VALIDATION_FAILED, "Use printable characters in the session name.")
+        if not self.require_agent_sessions or self._state != "running":
+            raise ToolError(SERVER_BUSY, "Start the MCP server with separate sessions enabled.")
+        if any(
+            session.label.casefold() == label.casefold()
+            for session in self._agent_sessions.values()
+        ):
+            if not enrollment:
                 raise ToolError(VALIDATION_FAILED, "Use a distinct name for each agent session.")
+            raise ToolError(
+                VALIDATION_FAILED,
+                "A session already has this name. Verify it is the session you requested before "
+                "copying its token or revoking it in Manage Agent Sessions. "
+                "Choose a different name for a new request.",
+                {"reason": "session_exists", "nextAction": "manage_agent_sessions"},
+            )
+        if len(self._agent_sessions) >= MAX_AGENT_SESSIONS:
+            raise ToolError(SERVER_BUSY, "Revoke a session before creating another.")
+
+    def create_agent_session(
+        self,
+        label: str,
+        *,
+        approved_operation: _Operation | None = None,
+        approved_folder: SavedFolder | None = None,
+    ) -> str:
+        """Publish the credential and any initial folder grant together."""
+        label = " ".join(label.split())
+        roots = None
+        checked_grants = frozenset()
+        if approved_folder is not None:
+            root = approved_folder.path
+            roots = self._capture_allowed_roots()
+            try:
+                current_root = self.project_folder(root, roots=roots)
+            except ToolError:
+                current_root = None
+            if current_root != root or SavedFolder.current(root) != approved_folder:
+                raise ToolError(
+                    CONSENT_DENIED,
+                    "The project folder changed. Approve it again.",
+                    {"reason": "folder_target_changed"},
+                )
+            checked_grants = self.check_project_folder_available(root, None)
+        project_change = (
+            self._project_changes_lock if approved_folder is not None else nullcontext()
+        )
+        with project_change, self._state_lock, self._ops_lock:
+            self._check_agent_session_admission(label, enrollment=approved_operation is not None)
             session_id = uuid.uuid4().hex
+            project = _ProjectScope(session_id=session_id)
+            if approved_folder is not None:
+                self._check_folder_commit(roots, checked_grants, session_id=None)
+                project = _ProjectScope(
+                    root=approved_folder.path,
+                    folders=(_FolderGrant(approved_folder.path, approved_folder),),
+                    session_id=session_id,
+                )
+            if approved_operation is not None:
+                self._check_local_approval(approved_operation)
             self._agent_sessions[session_id] = _AgentSession(
-                label, secrets.token_urlsafe(32), _ProjectScope(session_id=session_id)
+                label, secrets.token_urlsafe(32), project
             )
         return session_id
 
@@ -1457,6 +1523,11 @@ class Server:
         return None
 
     def _authenticate_agent(self, candidate: bytes) -> str | None:
+        request_token = self.connection_token()
+        if request_token and hmac.compare_digest(candidate, request_token.encode("utf-8")):
+            if self._agent_principal_is_live(SESSION_REQUEST_PRINCIPAL):
+                return SESSION_REQUEST_PRINCIPAL
+            return None
         with self._state_lock:
             for session_id, session in self._agent_sessions.items():
                 if hmac.compare_digest(candidate, session.token.encode("ascii")):
@@ -1471,8 +1542,12 @@ class Server:
     def _agent_principal_is_live(self, principal: str) -> bool:
         """Check in-memory admission under the adapter's registration lock."""
         with self._state_lock:
+            if self._state != "running":
+                return False
+            if principal == SESSION_REQUEST_PRINCIPAL:
+                return self.require_agent_sessions
             session = self._agent_sessions.get(_agent_id(principal))
-            return self._state == "running" and session is not None and not session.revoked.is_set()
+            return session is not None and not session.revoked.is_set()
 
     def _project_for_principal(
         self, principal: str, *, verify_folders: bool = True
@@ -1543,6 +1618,8 @@ class Server:
     def _request_project_is_valid(
         self, project: _ProjectScope, verified: tuple[_FolderGrant, ...] | None = None
     ) -> bool:
+        if project is self._session_request_scope:
+            return self._state == "running"
         try:
             if project.folders:
                 return bool(self._retained_folders(project, verified))
@@ -1652,19 +1729,8 @@ class Server:
         with self._project_changes_lock:
             with self._state_lock, self._ops_lock:
                 self._check_project_change(session_id, approved_operation, expected_project)
-                if roots.configured != self._configured_roots():
-                    raise ToolError(
-                        CONSENT_DENIED,
-                        "Allowed roots changed. Approve the folder again.",
-                        {"reason": "allowed_roots_changed"},
-                    )
+                self._check_folder_commit(roots, checked_grants, session_id=session_id)
                 current = self._current_project(session_id)
-                if not self._other_session_grants(session_id) <= checked_grants:
-                    raise ToolError(
-                        CONSENT_DENIED,
-                        "Agent folder grants changed. Request approval again.",
-                        {"reason": "project_changed"},
-                    )
             if any(
                 grant.root == approved_directory and grant.is_current() for grant in current.folders
             ):
@@ -1674,6 +1740,27 @@ class Server:
             self._change_project(project, approved_operation=approved_operation)
         self._publish_grant_change(session_id)
         return project
+
+    def _check_folder_commit(
+        self,
+        roots: _AllowedRoots,
+        checked_grants: frozenset[_FolderGrant],
+        *,
+        session_id: str | None,
+    ) -> None:
+        """Under state and operation locks, reject additions since the filesystem checks."""
+        if roots.configured != self._configured_roots():
+            raise ToolError(
+                CONSENT_DENIED,
+                "Allowed roots changed. Approve the folder again.",
+                {"reason": "allowed_roots_changed"},
+            )
+        if not self._other_session_grants(session_id) <= checked_grants:
+            raise ToolError(
+                CONSENT_DENIED,
+                "Agent folder grants changed. Request approval again.",
+                {"reason": "project_changed"},
+            )
 
     def revoke_project_folder(
         self, directory: str | None = None, *, session_id: str | None = None
@@ -1753,7 +1840,7 @@ class Server:
                 )
         return grants
 
-    def _check_approval_active(self, operation: _Operation) -> None:
+    def _check_local_approval(self, operation: _Operation) -> None:
         if operation.cancel_event.is_set():
             raise ToolError(CONSENT_DENIED, "FreeCAD approval cancelled", {"reason": "cancelled"})
         if self._clock() >= operation.deadline_mono:
@@ -1771,7 +1858,7 @@ class Server:
         if session_id is not None:
             self._require_available_agent_session(session_id)
         if operation is not None:
-            self._check_approval_active(operation)
+            self._check_local_approval(operation)
         if expected_project is not None and expected_project is not self._current_project(
             session_id
         ):
@@ -1813,7 +1900,10 @@ class Server:
                 continue
             if op.project not in checked:
                 try:
-                    current = self._current_project(op.project.session_id)
+                    if op.project is self._session_request_scope:
+                        current = self._session_request_scope
+                    else:
+                        current = self._current_project(op.project.session_id)
                 except ToolError:
                     folders, valid = (), False
                 else:
@@ -1869,7 +1959,7 @@ class Server:
         """Check saved paths or the native identity of a project-created untitled document."""
         project = project or self._project
         if not project.folders:
-            return not project.restricted
+            return not project.restricted and project is not self._session_request_scope
         if doc is None:
             return False
         try:
@@ -1935,6 +2025,8 @@ class Server:
         if not isinstance(path, str) or not path:
             raise ToolError(VALIDATION_FAILED, "path must be a non-empty string")
         project = project or self._project
+        if project is self._session_request_scope:
+            raise ToolError(PATH_NOT_ALLOWED, "Session request credentials cannot access files.")
         if project.session_id is not None and not project.folders:
             raise ToolError(PATH_NOT_ALLOWED, "Request approval for a project folder first.")
         resolved = os.path.expanduser(path)
@@ -2321,25 +2413,33 @@ class Server:
         :class:`ProtocolError` for protocol-level failures only."""
 
         method = validated["method"]
-        verify_folders = method in {"server/discover", "tools/call"} or (
-            method == "resources/read" and validated["params"].get("uri") == DOCUMENTS_RESOURCE_URI
-        )
-        try:
-            project = self._project_for_principal(principal, verify_folders=verify_folders)
-        except ToolError as exc:
-            if method == "tools/call":
-                project = self._project_for_principal(principal, verify_folders=False)
-                return self._dispatch_tools_call(
-                    validated, principal, connection_id, project, admission_error=exc
+        if self._session_requests_only(principal):
+            if method not in {"server/discover", "tools/list", "tools/call"}:
+                raise ProtocolError(
+                    METHOD_NOT_FOUND, "Use an agent session token for this request."
                 )
-            if method == "server/discover":
-                project = self._project_for_principal(principal, verify_folders=False)
-                return self._dispatch_discover(validated, project, admission_error=exc)
-            raise ProtocolError(INVALID_REQUEST, exc.message, exc.details) from exc
+            project = self._session_request_scope
+        else:
+            verify_folders = method in {"server/discover", "tools/call"} or (
+                method == "resources/read"
+                and validated["params"].get("uri") == DOCUMENTS_RESOURCE_URI
+            )
+            try:
+                project = self._project_for_principal(principal, verify_folders=verify_folders)
+            except ToolError as exc:
+                if method == "tools/call":
+                    project = self._project_for_principal(principal, verify_folders=False)
+                    return self._dispatch_tools_call(
+                        validated, principal, connection_id, project, admission_error=exc
+                    )
+                if method == "server/discover":
+                    project = self._project_for_principal(principal, verify_folders=False)
+                    return self._dispatch_discover(validated, project, admission_error=exc)
+                raise ProtocolError(INVALID_REQUEST, exc.message, exc.details) from exc
         if method == "server/discover":
             return self._dispatch_discover(validated, project)
         if method == "tools/list":
-            return self._dispatch_tools_list(validated)
+            return self._dispatch_tools_list(validated, principal)
         if method == "tools/call":
             return self._dispatch_tools_call(validated, principal, connection_id, project)
         if method == "tasks/get":
@@ -2377,6 +2477,18 @@ class Server:
             raise ProtocolError(
                 INVALID_PARAMS,
                 "invalid parameters: document must be a non-empty string",
+            )
+        if project is self._session_request_scope:
+            if refresh or document is not None:
+                raise ProtocolError(
+                    METHOD_NOT_FOUND, "Use an agent session token for this request."
+                )
+            payload = {
+                "supportedVersions": [SUPPORTED_PROTOCOL_VERSION],
+                "capabilities": {"tools": {"listChanged": False}},
+            }
+            return _with_caching(
+                _rpc_result(validated["id"], complete_result(payload)), CACHE_PRIVATE
             )
         if document is not None and refresh is not True:
             return _rpc_result(
@@ -2785,9 +2897,11 @@ class Server:
                 snapshot = self._without_document_types(snapshot)
         return copy.deepcopy(snapshot)
 
-    def _dispatch_tools_list(self, validated: dict) -> dict:
-        """Return the enabled tool definitions, privately cached (ttl 0)."""
-        payload = {"tools": [dict(d) for d in self._tool_defs if self._tool_enabled(d["name"])]}
+    def _dispatch_tools_list(self, validated: dict, principal: str) -> dict:
+        """Return the tools available to the authenticated caller."""
+        payload = {
+            "tools": [dict(d) for d in self._tool_defs if self._tool_enabled(d["name"], principal)]
+        }
         # The exposed surface depends on the active settings, so the list is
         # never publicly cacheable: a cached full list would outlive a
         # restart that disables scripting.
@@ -2893,6 +3007,83 @@ class Server:
             suppress_project_trust_warning(self._settings_path)
             self.settings = self.settings | {"show_project_trust_warning": False}
 
+    def _save_project_warning_choice(self, suppress_warning: bool) -> None:
+        if suppress_warning:
+            try:
+                self.suppress_project_trust_warning()
+            except SettingsError as exc:
+                FreeCAD.Console.PrintError(
+                    f"[MCP] Could not save the project warning preference: {exc}\n"
+                )
+
+    def _tool_request_agent_session(self, ctx: _OpContext, arguments: dict) -> dict:
+        """Get one local approval for a temporary session and its optional first folder."""
+        label = " ".join(arguments["label"].split())
+        reason = " ".join(arguments["reason"].split())
+        if not reason:
+            raise ToolError(VALIDATION_FAILED, "Explain why an agent session is needed.")
+        folder = None
+        path = arguments.get("path")
+        if path is not None:
+            path = os.path.expanduser(path)
+            if not os.path.isabs(path) or "\x00" in path:
+                raise ToolError(VALIDATION_FAILED, "Provide an absolute project folder path.")
+            try:
+                directory = self.project_folder(path)
+            except ToolError as exc:
+                # Give recovery guidance without exposing the resolved path.
+                if exc.code == PATH_NOT_ALLOWED:
+                    raise ToolError(
+                        PATH_NOT_ALLOWED,
+                        "Choose a project folder inside Allowed roots in FreeCAD MCP Settings.",
+                        {
+                            "reason": "project_folder_outside_allowed_roots",
+                            "nextAction": "select_allowed_project_folder",
+                        },
+                    ) from None
+                directory = None
+            if directory is not None:
+                folder = SavedFolder.current(directory)
+            if folder is None:
+                raise ToolError(
+                    VALIDATION_FAILED,
+                    "Choose an existing project folder that FreeCAD can access.",
+                    {
+                        "reason": "enrollment_folder_unavailable",
+                        "nextAction": "check_project_folder",
+                    },
+                )
+        with self._state_lock:
+            self._check_agent_session_admission(label, enrollment=True)
+        if folder is not None:
+            self.check_project_folder_available(folder.path, None)
+        approved, suppress_warning = gui_approval.confirm_agent_session(
+            self.Gui,
+            label,
+            reason,
+            directory=folder.path if folder is not None else None,
+            show_warning=folder is not None
+            and self.settings.get("show_project_trust_warning", True),
+            cancel_event=ctx.cancel_event,
+            timeout_s=min(_APPROVAL_TIMEOUT_S, ctx.deadline_mono - self._clock()),
+        )
+        if approved is not True:
+            raise ToolError(CONSENT_DENIED, "FreeCAD approval declined", {"reason": "declined"})
+        session_id = self.create_agent_session(
+            label, approved_operation=ctx.operation, approved_folder=folder
+        )
+        self._save_project_warning_choice(suppress_warning)
+        result = {
+            "sessionId": session_id,
+            "sessionLabel": label,
+            "persistent": False,
+            "token": self.agent_session_token(session_id),
+        }
+        if folder is not None:
+            result["projectRoot"] = folder.path
+            result["projectFolders"] = [folder.path]
+        return result
+
     def _tool_request_project_folder(self, ctx: _OpContext, arguments: dict) -> dict:
         """Nominate a folder and apply the grant only after a local decision."""
         path = os.path.expanduser(arguments["path"])
@@ -2908,7 +3099,7 @@ class Server:
         with self._state_lock:
             # Nominating a new folder does not use any existing grant.
             self._check_project(admitted, verified, allow_unavailable=True)
-            self._check_approval_active(ctx.operation)
+            self._check_local_approval(ctx.operation)
             folders = self._retained_folders(admitted, verified.available)
             covered = any(path_in_root(directory, grant.root) for grant in folders)
             if not covered:
@@ -2933,13 +3124,7 @@ class Server:
                 approved_operation=ctx.operation,
                 expected_project=admitted,
             )
-            if suppress_warning:
-                try:
-                    self.suppress_project_trust_warning()
-                except SettingsError as exc:
-                    FreeCAD.Console.PrintError(
-                        f"[MCP] Could not save the project warning preference: {exc}\n"
-                    )
+            self._save_project_warning_choice(suppress_warning)
             folders = committed.folders
         result = {"folder": directory, "alreadyApproved": covered}
         self._add_project_metadata(result, committed, folders)
@@ -2967,7 +3152,7 @@ class Server:
                 INVALID_PARAMS,
                 "invalid parameters: tools/call name must be a non-empty string",
             )
-        if name in self._definitions and not self._tool_enabled(name):
+        if name in self._definitions and not self._tool_enabled(name, principal):
             # A disabled tool is not part of the surface: reject it before
             # argument-shape validation, schema checks, consent, operation
             # allocation or GUI dispatch.
@@ -3291,7 +3476,7 @@ class Server:
                     "The document changed during approval. Retry the operation.",
                     {"reason": "target_changed"},
                 )
-        self._check_approval_active(ctx.operation)
+        self._check_local_approval(ctx.operation)
         self._check_project(project)
         ctx.approved_target = _target_identity(current)
 
@@ -3324,6 +3509,14 @@ class Server:
                     {"reason": "server_not_running", "state": self._state},
                 )
             with self._ops_lock:
+                if name == _SESSION_REQUEST_TOOL and any(
+                    active.name == _SESSION_REQUEST_TOOL for active in self._ops.values()
+                ):
+                    raise ToolError(
+                        SERVER_BUSY,
+                        "A session request is already pending in FreeCAD. Wait for it to finish.",
+                        {"reason": "session_request_pending"},
+                    )
                 if len(self._ops) >= MAX_OPERATIONS:
                     raise ToolError(
                         SERVER_BUSY,
@@ -3539,7 +3732,7 @@ class Server:
 
         def runner() -> Any:
             """Run the handler, merging the recovery receipt and carrying ToolErrors as values."""
-            if not self._tool_enabled(name):
+            if not self._tool_enabled(name, principal):
                 return ToolError(
                     VALIDATION_FAILED, f"tool '{name}' is disabled", {"reason": "tool_disabled"}
                 )
@@ -3982,6 +4175,10 @@ class Server:
             return self._error_result(value)
         definition = self._definitions[name]
         raw_schema = self._raw_output_schemas.get(name) or definition["outputSchema"]
+        token = None
+        if name == _SESSION_REQUEST_TOOL:
+            value = dict(value)
+            token = value.pop("token")
         try:
             # Validate the handler's raw payload against the registered raw
             # schema BEFORE the capture_view image conversion: the raw
@@ -4035,6 +4232,9 @@ class Server:
             ) from exc
         if structured is not None:
             result["structuredContent"] = structured
+        if token is not None:
+            result["_meta"][_SESSION_TOKEN_META_KEY] = token
+            result.update(CACHE_PRIVATE)
         return result
 
     # -- task methods ---------------------------------------------------------
@@ -4367,7 +4567,7 @@ class Server:
             settings = self.settings
             remote = bool(settings.get("remote_enabled", False))
             token = self.connection_token()
-            if not token and not self.require_agent_sessions:
+            if not token:
                 raise RuntimeError("MCP HTTP requires a bearer token")
             pruned_sessions = self._restore_agent_sessions()
             self._capture_static_capabilities()
@@ -4507,12 +4707,8 @@ class Server:
         }
 
     def connection_token(self) -> str:
-        """Return the active credential for the native Connection Details dialog."""
-        if self.require_agent_sessions:
-            return ""
-        settings = self.settings
-        key = "token" if settings.get("remote_enabled") else "local_token"
-        return settings.get(key, "")
+        """Return the credential shown in Connection Details for this mode."""
+        return connection_credential(self.settings)
 
     def _enabled_tool_names(self) -> frozenset[str]:
         """Return the tools currently exposed on the wire."""
@@ -5328,6 +5524,40 @@ def _inspect_documents_definition() -> dict:
                 "sessionLabel": {"type": "string"},
             },
             "required": ["documents", "activeDocument"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def _request_agent_session_definition() -> dict:
+    """Describe enrollment using the profile credential in separate session mode."""
+    return {
+        "name": _SESSION_REQUEST_TOOL,
+        "description": (
+            "Ask the user in FreeCAD to create a temporary agent session. Optionally include "
+            "an absolute project folder path to request a folder grant in the same prompt. "
+            "Use the issued bearer token from the result metadata for a new connection."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "label": {"type": "string", "minLength": 1, "maxLength": 80},
+                "reason": {"type": "string", "minLength": 1, "maxLength": 400},
+                "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+            },
+            "required": ["label", "reason"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "sessionId": {"type": "string"},
+                "sessionLabel": {"type": "string"},
+                "persistent": {"type": "boolean", "enum": [False]},
+                "projectRoot": {"type": "string"},
+                "projectFolders": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["sessionId", "sessionLabel", "persistent"],
             "additionalProperties": False,
         },
     }

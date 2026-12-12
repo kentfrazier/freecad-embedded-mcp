@@ -27,6 +27,7 @@ from mcp_server.protocol import ToolError
 from mcp_server.settings import (
     SettingsError,
     SettingsWriteAfterPrune,
+    connection_credential,
     load_settings,
     save_settings,
 )
@@ -517,7 +518,7 @@ def _connection_details(status: dict, saved: dict | None) -> dict:
 
     state = status.get("state")
     connection = status.get("connection") or {}
-    if not connection and saved is not None:
+    if not status.get("port") and saved is not None:
         connection = {
             "remote_enabled": saved.get("remote_enabled", False),
             "allowed_ips": saved.get("allowed_ips", ""),
@@ -577,14 +578,9 @@ class ConnectionDetailsCommand:
             saved = None
 
         model = _connection_details(status, saved)
-        saved_token = ""
-        if saved is not None:
-            key = "token" if saved.get("remote_enabled") else "local_token"
-            saved_token = saved.get(key, "")
+        saved_token = connection_credential(saved) if saved is not None else ""
         token = active.connection_token() if active is not None else saved_token
-        if model["agent_sessions"]:
-            token = ""
-        elif saved_token and token != saved_token and not model["restart_required"]:
+        if saved_token and token != saved_token and not model["restart_required"]:
             model["restart_required"].append("authentication")
 
         parent = _main_window()
@@ -611,12 +607,7 @@ class ConnectionDetailsCommand:
         token_field.setEchoMode(QtWidgets.QLineEdit.Password)
         token_field.setText(token)
         if not token:
-            hint = (
-                "Copy a credential from Manage Agent Sessions"
-                if model["agent_sessions"]
-                else "Available after the server starts"
-            )
-            token_field.setPlaceholderText(_tr(hint))
+            token_field.setPlaceholderText(_tr("Available after the server starts"))
 
         reveal = QtWidgets.QCheckBox(_tr("Reveal"), dialog)
         reveal.setChecked(False)
@@ -663,8 +654,18 @@ class ConnectionDetailsCommand:
         layout.addRow(_tr("Endpoint:"), endpoint_field)
         layout.addRow(_tr("Bind address:"), bind_field)
         layout.addRow(_tr("Allowed IPs:"), allowed_field)
-        layout.addRow(_tr("Bearer token:"), token_field)
+        token_label = (
+            _tr("Session request token:") if model["agent_sessions"] else _tr("Bearer token:")
+        )
+        layout.addRow(token_label, token_field)
         layout.addRow("", reveal)
+        if model["agent_sessions"]:
+            note = QtWidgets.QLabel(
+                _tr("Use the request token to ask FreeCAD for a temporary agent session."),
+                dialog,
+            )
+            note.setWordWrap(True)
+            layout.addRow(note)
         buttons_row = QtWidgets.QHBoxLayout()
         buttons_row.addWidget(copy_endpoint)
         buttons_row.addWidget(copy_token)

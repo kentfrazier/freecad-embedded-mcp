@@ -1117,7 +1117,7 @@ def test_sse_chunked_framing_terminates_with_zero_chunk():
                 header_map[name.strip().lower()] = value.strip()
             assert header_map["transfer-encoding"].lower() == "chunked"
             assert header_map["content-type"] == "text/event-stream"
-            assert header_map["cache-control"] == "no-cache"
+            assert header_map["cache-control"] == "no-cache, no-store"
             assert header_map["x-accel-buffering"] == "no"
 
             fixture.queue.put(

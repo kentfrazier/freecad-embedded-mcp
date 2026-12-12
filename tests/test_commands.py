@@ -407,6 +407,7 @@ SAVED_SETTINGS = {
     "port": 9876,
     "local_token": "saved-loopback-token",
     "token": "saved-token-value",
+    "session_request_seed": "r" * 43,
     "auto_start": False,
     "remote_enabled": False,
     "allowed_ips": "127.0.0.1",
@@ -667,7 +668,8 @@ def test_settings_refuses_invalid_ip_or_empty_roots(monkeypatch, field, value):
 
 
 @pytest.mark.parametrize("remote", [False, True])
-def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch, remote):
+@pytest.mark.parametrize("separate", [False, True])
+def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch, remote, separate):
     host = "0.0.0.0" if remote else "127.0.0.1"
     status = _status(
         state="running",
@@ -678,12 +680,14 @@ def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch, re
             "remote_enabled": remote,
             "allowed_ips": "192.168.1.0/24",
             "configured_port": 9876,
+            "require_agent_sessions": separate,
         },
     )
     active = server_module.Server(
         settings=dict(
             SAVED_SETTINGS,
             remote_enabled=remote,
+            require_agent_sessions=separate,
             local_token="active-loopback-token",
             token="active-network-token",
         ),
@@ -695,6 +699,8 @@ def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch, re
     monkeypatch.setattr(server_module, "get_server", lambda: active)
     monkeypatch.setattr(commands, "_network_host", lambda: "192.168.1.50")
     window = _make_window(monkeypatch, [])
+    rows = []
+    monkeypatch.setattr(FakeLayout, "addRow", lambda self, *row: rows.append(row))
 
     commands.ConnectionDetailsCommand().Activated()
 
@@ -710,7 +716,7 @@ def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch, re
     assert all("0.0.0.0" not in message for message in ts.FakeConsole.messages)
     assert all("0.0.0.0" not in message for message, _ms in window.status_bar.messages)
     # The dialog used the ACTIVE server's token, never a stale saved one.
-    active_token = active.settings["token" if remote else "local_token"]
+    active_token = active.connection_token()
     assert all(active_token not in message for message, _ms in window.status_bar.messages)
     assert active_token not in "".join(ts.FakeConsole.messages)
     # Masking: one token field, holding the ACTIVE token, password-echoed
@@ -721,6 +727,8 @@ def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch, re
     assert len(token_fields) == 1
     assert token_fields[0].text() == active_token
     assert token_fields[0].isReadOnly() is True
+    label = "Session request token:" if separate else "Bearer token:"
+    assert (label, token_fields[0]) in rows
     copy = next(widget for widget in FakeWidget.instances if widget.text() == "Copy Token")
     assert copy.isEnabled()
     assert FakeClipboard.calls == []
@@ -738,6 +746,32 @@ def test_connection_details_shows_saved_local_endpoint_and_token_when_stopped(mo
         widget for widget in FakeWidget.instances if widget.echoMode() == FakeWidget.Password
     )
     assert token_field.text() == SAVED_SETTINGS["local_token"]
+
+
+@pytest.mark.parametrize("state", ["draining", "stopped"])
+@pytest.mark.parametrize("saved_separate", [False, True])
+def test_connection_details_uses_saved_mode_and_credential_together(
+    monkeypatch, state, saved_separate
+):
+    saved = dict(SAVED_SETTINGS, require_agent_sessions=saved_separate)
+    status = _status(state=state)
+    status["connection"].update(
+        remote_enabled=True, require_agent_sessions=not saved_separate, configured_port=7654
+    )
+    monkeypatch.setattr(server_module, "server_status", lambda: status)
+    monkeypatch.setattr(commands, "load_settings", lambda: saved)
+
+    model = commands._connection_details(status, saved)
+    assert model["agent_sessions"] is saved_separate
+    assert model["mode"] == "Local only"
+    assert model["endpoint"] == "http://127.0.0.1:9876/mcp"
+
+    commands.ConnectionDetailsCommand().Activated()
+    token_field = next(
+        widget for widget in FakeWidget.instances if widget.echoMode() == FakeWidget.Password
+    )
+    assert token_field.text() == commands.connection_credential(saved)
+    assert (token_field.text() != saved["local_token"]) is saved_separate
 
 
 def test_connection_details_network_mode_uses_configured_port_when_stopped(monkeypatch):

@@ -38,6 +38,8 @@ Read `references/mcp-tools.md` only when the active tool schema or a server edge
 
 ## Execute this loop
 
+If `request_agent_session` is the only available tool, follow [session enrollment](references/protocol-security.md#session-enrollment) before starting the model workflow.
+
 1. Call `discover_capabilities`.
 2. If `gui.state` is busy, wait before dependent GUI calls.
 3. If `gui.state` is stuck, stop GUI calls.

@@ -48,6 +48,7 @@ from typing import Any
 # ---------------------------------------------------------------------------
 
 SUPPORTED_PROTOCOL_VERSION = "2026-07-28"
+SESSION_REQUEST_PRINCIPAL = "session-request"
 JSONRPC_VERSION = "2.0"
 
 SERVER_INFO = {"name": "freecad-mcp-addon", "version": "2.0.1"}
