@@ -429,8 +429,9 @@ class _DocumentObserver:
 
     def slotDeletedDocument(self, doc) -> None:
         """Bump and publish the deletion, then retire cached supported-types provenance."""
-        # Keep the retired entry for pending updates and to recognize a
-        # creation callback on the same object during Revert.
+        # Retain the entry after pending updates finish. It keeps stale
+        # instances from adopting a new identity and preserves the generation
+        # across reopen. It also identifies a Revert on the same object.
         self._server._queue_link_visibility_check()
         self._server._on_document_event(doc, bump=True, publish=True, deleted=True)
         if not self._server.require_agent_sessions:

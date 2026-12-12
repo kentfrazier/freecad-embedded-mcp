@@ -5150,6 +5150,29 @@ def test_revert_starts_a_new_document_lifetime_in_shared_mode():
     assert server.document_identity(doc) != uid
 
 
+def test_close_and_flush_keep_document_identity_and_generation_history(named_session_pair):
+    server, ((_, folder, scope), _) = named_session_pair
+    observer = server_module._DocumentObserver(server)
+    old = FakeDoc("Model")
+    old.FileName = str(folder / "model.FCStd")
+    FC_STATE["documents"][old.Name] = old
+    observer.slotCreatedDocument(old)
+    server.claim_opened_document(old, scope)
+    previous_generation = server.document_generation(old)
+
+    del FC_STATE["documents"][old.Name]
+    observer.slotDeletedDocument(old)
+    server._flush_owned_document_updates()
+
+    with pytest.raises(protocol.ToolError):
+        server.document_identity(old)
+
+    reopened = FakeDoc(old.Name)
+    FC_STATE["documents"][reopened.Name] = reopened
+    observer.slotCreatedDocument(reopened)
+    assert server.document_generation(reopened) > previous_generation
+
+
 def test_retired_open_document_blocks_only_its_own_file(named_session_pair):
     server, ((_, folder, owner), (_, other_folder, sibling)) = named_session_pair
     doc = FakeDoc("RetiringModel")
