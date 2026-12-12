@@ -552,9 +552,14 @@ def test_settings_save_uses_existing_owner_and_never_restarts(monkeypatch):
     assert saved[0]["token"]
 
 
-def test_settings_dialog_reports_live_failure_and_allows_retry(monkeypatch):
-    monkeypatch.setattr(commands, "load_settings", lambda: dict(SAVED_SETTINGS))
-    monkeypatch.setattr(commands, "save_settings", lambda _settings: None)
+@pytest.mark.parametrize("retry", [False, True])
+def test_settings_dialog_reports_live_failure_and_keeps_saved_edits(monkeypatch, retry):
+    original = dict(SAVED_SETTINGS, remote_enabled=True, token="")
+    monkeypatch.setattr(commands, "load_settings", lambda: dict(original))
+    saved = []
+    refreshed = []
+    monkeypatch.setattr(commands, "save_settings", lambda value: saved.append(dict(value)))
+    monkeypatch.setattr(commands, "_controller_settings_changed", lambda: refreshed.append(True))
     calls = []
 
     def apply(settings):
@@ -569,13 +574,20 @@ def test_settings_dialog_reports_live_failure_and_allows_retry(monkeypatch):
             accept.emit()
             assert not getattr(self, "_accepted", False)
             assert "previous settings" in FakeMessageBox.warnings[-1][2]
-            accept.emit()
-            assert self._accepted
+            if retry:
+                accept.emit()
+                assert self._accepted
+            else:
+                self.reject()
 
     monkeypatch.setattr(server_module, "apply_settings", apply)
     monkeypatch.setattr(commands.QtWidgets, "QDialog", Dialog)
     commands.MCPSettingsCommand().Activated()
-    assert len(calls) == 2
+    assert len(calls) == (2 if retry else 1)
+    assert len(saved) == len(calls)
+    assert saved[0]["token"] and all(value["token"] == saved[0]["token"] for value in saved)
+    assert refreshed == [True]
+    assert any("A bearer token was generated" in message for message in ts.FakeConsole.messages)
 
 
 @pytest.mark.parametrize(

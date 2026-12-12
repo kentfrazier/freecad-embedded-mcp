@@ -4370,16 +4370,13 @@ def test_overflowed_stream_discards_pending_events_after_credential_revocation(n
 def test_named_subscription_admission_refuses_a_concurrent_stop(named_session_pair, monkeypatch):
     server, ((alpha, _, _), _) = named_session_pair
     project_for = server._project_for_principal
-    admissions = []
 
-    def stop_on_recheck(principal):
+    def stop_after_admission(principal):
         project = project_for(principal)
-        admissions.append(project)
-        if len(admissions) == 2:
-            server.stop()
+        server.stop()
         return project
 
-    monkeypatch.setattr(server, "_project_for_principal", stop_on_recheck)
+    monkeypatch.setattr(server, "_project_for_principal", stop_after_admission)
     with pytest.raises(protocol.ProtocolError, match=r"stopping|ended"):
         server.dispatch(
             validated_view("subscriptions/listen", {"notifications": {}}), f"agent:{alpha}", "alpha"
@@ -5618,9 +5615,13 @@ def test_stopping_before_a_pruned_snapshot_preserves_other_saved_sessions(tmp_pa
 @pytest.mark.parametrize("change", ["transient_stat_failure", "external_records"])
 def test_unavailable_saved_session_cannot_be_revived_by_unchecking(tmp_path, monkeypatch, change):
     config = tmp_path / "settings.json"
-    server = server_module.Server(settings={"require_agent_sessions": True}, settings_path=config)
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    server = server_module.Server(settings=settings, settings_path=config)
     server._state = "running"
     identity = server.create_agent_session("Project seat")
+    folder = tmp_path / "project"
+    folder.mkdir()
+    server.approve_project_folder(str(folder), session_id=identity)
     token = server.agent_session_token(identity).encode()
     server.set_agent_session_persistent(identity, True)
     if change == "transient_stat_failure":
@@ -5641,8 +5642,16 @@ def test_unavailable_saved_session_cannot_be_revived_by_unchecking(tmp_path, mon
     assert server.agent_session_rows() == [(identity, "Project seat", True, False)]
     with pytest.raises(protocol.ToolError, match="Reload saved sessions"):
         server.set_agent_session_persistent(identity, False)
+    with pytest.raises(protocol.ToolError, match="Reload saved sessions"):
+        server.project_status(identity)
+    with pytest.raises(protocol.ToolError, match="Reload saved sessions"):
+        server.approve_project_folder(str(folder), session_id=identity)
     assert server._authenticate_agent(token) is None
     assert not server._agent_principal_is_live(f"agent:{identity}")
+    unrelated = server.create_agent_session("Another seat")
+    with pytest.raises(protocol.ToolError) as refused:
+        server.set_agent_session_persistent(unrelated, True)
+    assert refused.value.details == {"reason": "session_storage"}
 
 
 @pytest.mark.parametrize("cause", ["cancelled", "timeout"])
@@ -5870,7 +5879,10 @@ def test_failed_root_narrowing_leaves_all_grants_intact_until_retry(tmp_path, mo
     assert all(not server.project_status(identity)["projectFolders"] for identity in sessions)
 
 
-def test_stale_saved_profile_does_not_block_live_root_narrowing(tmp_path):
+@pytest.mark.parametrize("invalidate_first", [False, True])
+def test_stale_saved_profile_does_not_block_live_root_narrowing(
+    tmp_path, monkeypatch, invalidate_first
+):
     config = tmp_path / "settings.json"
     settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
     server = server_module.Server(settings=settings, settings_path=config)
@@ -5886,6 +5898,13 @@ def test_stale_saved_profile_does_not_block_live_root_narrowing(tmp_path):
     external.load()
     external.save([])
     before = external.path.read_bytes()
+    if invalidate_first:
+        server._service_actions()
+
+        def fail(*_args, **_kwargs):
+            pytest.fail("already-unavailable saved sessions must not be written")
+
+        monkeypatch.setattr(server._agent_store, "save", fail)
 
     kept = tmp_path / "kept"
     kept.mkdir()
@@ -5987,3 +6006,23 @@ def test_first_named_grant_requires_a_usable_directory_identity(tmp_path, monkey
         server.approve_project_folder(str(folder), session_id=session)
     assert error.value.details == {"reason": "folder_target_changed"}
     assert server._agent_store.load()[0].folders == ()
+
+
+def test_legacy_zero_inode_record_loses_its_grant_without_losing_the_session(tmp_path):
+    config = tmp_path / "settings.json"
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]},
+        settings_path=config,
+    )
+    path = tmp_path / "project"
+    path.mkdir()
+    folder = server_module.SavedFolder(str(path), path.stat().st_dev, 0)
+    record = server_module.SavedAgentSession("1" * 32, "Designer", "A" * 43, folder.path, (folder,))
+    server._agent_store.save([record])
+
+    restored = server._restore_agent_sessions()
+    assert restored is not None and len(restored) == 1
+    assert restored[0].session_id == record.session_id
+    assert restored[0].token == record.token
+    assert restored[0].folders == ()
+    assert server.project_status(record.session_id) == {"projectRoot": None, "projectFolders": []}

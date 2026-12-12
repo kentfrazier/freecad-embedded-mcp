@@ -1045,7 +1045,7 @@ class ManageAgentSessionsCommand:
                 description = tooltip.format(session=label)
                 button.setToolTip(description)
                 button.setAccessibleName(description)
-                if callback is copy:
+                if callback is not end:
                     button.setEnabled(available)
                 if callback is end:
                     controls.addSpacing(8)
@@ -1331,6 +1331,10 @@ class MCPSettingsCommand:
                 _report_error(f"[MCP] Cannot save settings: {exc}")
                 _warn(f"Saving the settings failed:\n{exc}\nSettings are unchanged.")
                 return
+            settings.update(saved)
+            outcome["saved"] = saved
+            outcome["applied"] = {"applied": [], "restartRequired": []}
+            outcome["token_generated"] = outcome.get("token_generated", False) or token_generated
             try:
                 applied = mcp_server_module.apply_settings(saved)
             except ToolError as exc:
@@ -1340,9 +1344,7 @@ class MCPSettingsCommand:
                     parent=dialog,
                 )
                 return
-            outcome["saved"] = saved
             outcome["applied"] = applied
-            outcome["token_generated"] = token_generated
             dialog.accept()
 
         buttons = QtWidgets.QDialogButtonBox(

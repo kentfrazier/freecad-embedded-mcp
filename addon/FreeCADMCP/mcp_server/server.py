@@ -1255,10 +1255,6 @@ class Server:
             with self._state_lock:
                 self._check_project_change(session_id)
                 session = self._require_agent_session(session_id)
-                if session.revoked.is_set():
-                    raise ToolError(
-                        CONSENT_DENIED, "Reload saved sessions before changing persistence."
-                    )
                 if persistent == session.persistent:
                     return
                 updated = replace(session, persistent=persistent)
@@ -1271,7 +1267,7 @@ class Server:
         return {
             identity: self._saved_agent_session(identity, session)
             for identity, session in self._agent_sessions.items()
-            if session.persistent
+            if session.persistent and not session.revoked.is_set()
         }
 
     @staticmethod
@@ -1330,6 +1326,12 @@ class Server:
             raise ToolError(CONSENT_DENIED, "The agent session has ended.")
         return session
 
+    def _require_available_agent_session(self, session_id: str) -> _AgentSession:
+        session = self._require_agent_session(session_id)
+        if session.revoked.is_set():
+            raise ToolError(CONSENT_DENIED, "Reload saved sessions before changing this session.")
+        return session
+
     def revoke_agent_session(self, session_id: str) -> None:
         """Revoke the credential and cancel only that session's outstanding work."""
         session = None
@@ -1383,6 +1385,7 @@ class Server:
                 }
             if not sessions or self._agent_store.is_current():
                 return
+            self._agent_store.invalidate()
             # The file revision covers the whole saved set. We cannot tell
             # which session or grant changed without reloading the profile.
             with self._subscription_admission_lock, self._state_lock, self._ops_lock:
@@ -1489,7 +1492,11 @@ class Server:
         return self._project
 
     def project_status(self, session_id: str | None) -> dict:
-        project = self._current_project(session_id)
+        project = (
+            self._require_available_agent_session(session_id).project
+            if session_id is not None
+            else self._current_project(session_id)
+        )
         return {
             "projectRoot": project.root,
             "projectFolders": [grant.root for grant in project.folders],
@@ -1708,6 +1715,8 @@ class Server:
         """Check the server and approval lifetime before a project transition."""
         if self._state != "running":
             raise ToolError(SERVER_BUSY, "Start the MCP server before selecting a project.")
+        if session_id is not None:
+            self._require_available_agent_session(session_id)
         if operation is not None:
             self._check_approval_active(operation)
         if expected_project is not None and expected_project is not self._current_project(
@@ -2273,7 +2282,7 @@ class Server:
         if method == "tasks/cancel":
             return self._dispatch_tasks_cancel(validated, principal)
         if method == "subscriptions/listen":
-            return self._dispatch_listen(validated, principal, connection_id)
+            return self._dispatch_listen(validated, principal, connection_id, project=project)
         if method == "resources/list":
             return self._dispatch_resources_list(validated)
         if method == "resources/read":
@@ -3991,7 +4000,7 @@ class Server:
     # -- subscriptions ----------------------------------------------------------
 
     def _dispatch_listen(
-        self, validated: dict, principal: str, connection_id: Any
+        self, validated: dict, principal: str, connection_id: Any, *, project: _ProjectScope
     ) -> StreamResponse:
         """Open one bounded subscription stream for the requested notifications."""
         params = validated["params"]
@@ -4029,7 +4038,6 @@ class Server:
                 # stream is registered; a foreign id is indistinguishable
                 # from an unknown one.
                 self._task_store.get(task_id, principal=principal)
-        project = self._project_for_principal(principal)
         with self._subscription_admission_lock, self._state_lock:
             session = self._agent_sessions.get(project.session_id)
             if self._state == "draining" or (self._bound and self._state != "running"):
@@ -4469,7 +4477,10 @@ class Server:
             )
             if roots_changed:
                 old_project, pruned_project, changed = self._scopes_within_roots(roots)
-                if any(session.persistent for session in changed.values()):
+                saved_changes = [session for session in changed.values() if session.persistent]
+                if saved_changes and all(session.revoked.is_set() for session in saved_changes):
+                    profile_reload_required = True
+                elif saved_changes:
                     profile_reload_required = not self._save_agent_sessions(
                         changed, defer_on_stale=True
                     )
