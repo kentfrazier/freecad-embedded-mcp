@@ -1132,7 +1132,7 @@ class ManageAgentSessionsCommand:
             _show_status_bar(_tr("Agent token copied."))
 
         def update_copy_action():
-            copy_action.setEnabled(bool(sessions.selectedItems()))
+            copy_action.setEnabled(sessions.topLevelItemCount() > 0)
 
         def copy_selected():
             selected = sessions.selectedItems()
@@ -1160,7 +1160,6 @@ class ManageAgentSessionsCommand:
             refresh()
 
         sessions.itemChanged.connect(persistence_changed)
-        sessions.itemSelectionChanged.connect(update_copy_action)
         copy_action.triggered.connect(copy_selected)
         add.clicked.connect(create)
         close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close, parent=dialog)

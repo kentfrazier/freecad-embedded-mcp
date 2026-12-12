@@ -23,6 +23,7 @@ import time
 import types
 import zlib
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -5373,7 +5374,7 @@ def test_persisted_folder_storage_failure_keeps_live_and_saved_state_consistent(
     server.set_agent_session_persistent(session, True)
     token = server.agent_session_token(session)
 
-    def fail(_records):
+    def fail(_records, **_kwargs):
         raise server_module.SettingsError("The profile is temporarily read-only.")
 
     with monkeypatch.context() as patch:
@@ -5415,7 +5416,7 @@ def test_unwritable_store_cannot_keep_a_locally_revoked_session_active(tmp_path,
         validated_view("subscriptions/listen", {"notifications": {}}), principal, "saved"
     )
 
-    def fail(_records):
+    def fail(_records, **_kwargs):
         raise server_module.SettingsError("The profile is temporarily read-only.")
 
     with monkeypatch.context() as patch:
@@ -5553,6 +5554,143 @@ def test_unavailable_stamp_after_persistence_cannot_acknowledge_revocation(tmp_p
     assert store.load() == []
 
 
+def test_lock_cleanup_failure_after_opt_in_still_allows_durable_revocation(tmp_path, monkeypatch):
+    from mcp_server import agent_sessions
+
+    config = tmp_path / "settings.json"
+    server = server_module.Server(settings={"require_agent_sessions": True}, settings_path=config)
+    server._state = "running"
+    identity = server.create_agent_session("Project seat")
+    lock = agent_sessions.lock_profile_file
+
+    @contextmanager
+    def fail_on_exit(path, **kwargs):
+        with lock(path, **kwargs) as directory:
+            yield directory
+        raise server_module.SettingsError("Lock descriptor cleanup failed after replacement.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_sessions, "lock_profile_file", fail_on_exit)
+        server.set_agent_session_persistent(identity, True)
+    assert server.agent_session_is_persistent(identity)
+    server.revoke_agent_session(identity)
+    assert agent_sessions.AgentSessionStore(config).load() == []
+
+
+def test_stopping_before_a_pruned_snapshot_preserves_other_saved_sessions(tmp_path, monkeypatch):
+    config = tmp_path / "settings.json"
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    server = server_module.Server(settings=settings, settings_path=config)
+    server._state = "running"
+    identities = []
+    for label in ("First", "Second"):
+        folder = tmp_path / label
+        folder.mkdir()
+        identity = server.create_agent_session(label)
+        server.approve_project_folder(str(folder), session_id=identity)
+        server.set_agent_session_persistent(identity, True)
+        identities.append(identity)
+    (tmp_path / "First").rmdir()
+    before = server._agent_store.path.read_bytes()
+    entered, release = threading.Event(), threading.Event()
+    save = server._save_agent_sessions
+
+    def pause(changes, **kwargs):
+        entered.set()
+        assert release.wait(timeout=5)
+        save(changes, **kwargs)
+
+    monkeypatch.setattr(server, "_save_agent_sessions", pause)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        request = executor.submit(server._project_for_principal, f"agent:{identities[0]}")
+        try:
+            assert entered.wait(timeout=5)
+            assert server.stop()["state"] != "running"
+        finally:
+            release.set()
+        with pytest.raises(protocol.ProtocolError, match="Start the MCP server"):
+            request.result(timeout=5)
+    assert server._agent_store.path.read_bytes() == before
+    assert [record.session_id for record in server._agent_store.load()] == identities
+
+
+@pytest.mark.parametrize("change", ["transient_stat_failure", "external_records"])
+def test_unavailable_saved_session_cannot_be_revived_by_unchecking(tmp_path, monkeypatch, change):
+    config = tmp_path / "settings.json"
+    server = server_module.Server(settings={"require_agent_sessions": True}, settings_path=config)
+    server._state = "running"
+    identity = server.create_agent_session("Project seat")
+    token = server.agent_session_token(identity).encode()
+    server.set_agent_session_persistent(identity, True)
+    if change == "transient_stat_failure":
+
+        def unavailable():
+            raise PermissionError("Profile temporarily unreachable.")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(server._agent_store, "_current_stamp", unavailable)
+            server._service_actions()
+    else:
+        external = server_module.AgentSessionStore(config)
+        saved = external.load()
+        external.save([])
+        server._service_actions()
+        external.save(saved)
+
+    assert server.agent_session_rows() == [(identity, "Project seat", True, False)]
+    with pytest.raises(protocol.ToolError, match="Reload saved sessions"):
+        server.set_agent_session_persistent(identity, False)
+    assert server._authenticate_agent(token) is None
+    assert not server._agent_principal_is_live(f"agent:{identity}")
+
+
+@pytest.mark.parametrize("cause", ["cancelled", "timeout"])
+def test_folder_approval_rechecks_authority_at_saved_profile_replace(tmp_path, monkeypatch, cause):
+    from mcp_server import agent_sessions
+
+    config = tmp_path / "settings.json"
+    now = [100.0]
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    server = server_module.Server(settings=settings, settings_path=config, clock=lambda: now[0])
+    server._state = "running"
+    identity = server.create_agent_session("Project seat")
+    server.set_agent_session_persistent(identity, True)
+    folder = tmp_path / "project"
+    folder.mkdir()
+    project = server._current_project(identity)
+    operation = server._register_operation(
+        "request_project_folder",
+        kind="blocking",
+        task_id=None,
+        principal=f"agent:{identity}",
+        deadline_s=10,
+        project=project,
+    )
+    lock = agent_sessions.lock_profile_file
+    before = server._agent_store.path.read_bytes()
+
+    @contextmanager
+    def pause_before_lock(path, **kwargs):
+        if cause == "cancelled":
+            operation.cancel_event.set()
+        else:
+            now[0] += 15
+        with lock(path, **kwargs) as directory:
+            yield directory
+
+    monkeypatch.setattr(agent_sessions, "lock_profile_file", pause_before_lock)
+    with pytest.raises(protocol.ToolError) as refusal:
+        server.approve_project_folder(
+            str(folder),
+            session_id=identity,
+            approved_operation=operation,
+            expected_project=project,
+        )
+    assert refusal.value.details == {"reason": cause}
+    assert server._current_project(identity) is project
+    assert server._agent_store.path.read_bytes() == before
+
+
 def test_failed_bind_keeps_another_instances_saved_sessions_current(tmp_path, monkeypatch):
     config = tmp_path / "settings.json"
     settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)], "port": 0}
@@ -5580,6 +5718,46 @@ def test_failed_bind_keeps_another_instances_saved_sessions_current(tmp_path, mo
     assert second.agent_sessions() == []
     assert first._agent_store.path.read_bytes() == before
     assert first._authenticate_agent(token.encode()) == f"agent:{identity}"
+
+
+def test_startup_sweep_does_not_invalidate_its_own_pruned_profile(tmp_path, monkeypatch, lifecycle):
+    config = tmp_path / "settings.json"
+    settings = {
+        "require_agent_sessions": True,
+        "allowed_roots": [str(tmp_path)],
+        "port": 0,
+        "local_token": "C" * 43,
+    }
+    first = server_module.Server(settings=settings, settings_path=config)
+    first._state = "running"
+    identity = first.create_agent_session("Project seat")
+    token = first.agent_session_token(identity).encode()
+    folder = tmp_path / "project"
+    folder.mkdir()
+    first.approve_project_folder(str(folder), session_id=identity)
+    first.set_agent_session_persistent(identity, True)
+    folder.rmdir()
+
+    restored = server_module.Server(settings=settings, settings_path=config)
+    store = restored._agent_store
+    current_stamp = store._current_stamp
+    swept = False
+
+    def sweep_after_replacement():
+        nonlocal swept
+        stamp = current_stamp()
+        if not swept and store._stamp is not None and stamp != store._stamp:
+            swept = True
+            assert restored.status()["state"] == "starting"
+            restored._service_actions()
+        return stamp
+
+    monkeypatch.setattr(store, "_current_stamp", sweep_after_replacement)
+    restored.bind()
+    assert swept
+    assert restored.project_status(identity) == {"projectRoot": None, "projectFolders": []}
+    assert restored._authenticate_agent(token) == f"agent:{identity}"
+    restored.stop()
 
 
 @pytest.mark.parametrize("unavailable", [False, True])
@@ -5630,10 +5808,10 @@ def test_temporary_sessions_remain_available_during_a_saved_session_write(tmp_pa
     entered, release = threading.Event(), threading.Event()
     save = server._agent_store.save
 
-    def blocked(records):
+    def blocked(records, **kwargs):
         entered.set()
         assert release.wait(timeout=5)
-        save(records)
+        save(records, **kwargs)
 
     def check_temporary():
         principal = f"agent:{temporary}"
@@ -5672,7 +5850,7 @@ def test_failed_root_narrowing_leaves_all_grants_intact_until_retry(tmp_path, mo
     kept.mkdir()
     narrowed = settings | {"allowed_roots": [str(kept)]}
 
-    def fail(_records):
+    def fail(_records, **_kwargs):
         raise server_module.SettingsError("The profile is temporarily read-only.")
 
     with monkeypatch.context() as patch:

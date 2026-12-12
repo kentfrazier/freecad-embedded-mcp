@@ -1363,8 +1363,6 @@ def test_modeless_agent_manager_routes_copy_persistence_and_revocation(monkeypat
     (copy_action,) = dialog.actions
     assert copy_action.shortcuts == "copy"
     assert copy_action.shortcut_context == commands.QtCore.Qt.WidgetWithChildrenShortcut
-    assert not copy_action.isEnabled()
-    sessions.setCurrentItem(sessions.rows[1])
     assert copy_action.isEnabled()
     copy_first = next(
         widget
@@ -1373,9 +1371,13 @@ def test_modeless_agent_manager_routes_copy_persistence_and_revocation(monkeypat
         and widget.panel is sessions.rows[0].panel
         and widget.text() == "Copy Token"
     )
+    monkeypatch.setattr(FakeApp, "focusWidget", lambda: copy_first, raising=False)
+    assert not sessions.selectedItems()
+    copy_action.triggered.emit()
+    assert FakeClipboard.text_value == server.agent_session_token(first)
+    sessions.setCurrentItem(sessions.rows[1])
     copy_first.clicked.emit()
     assert FakeClipboard.text_value == server.agent_session_token(first)
-    monkeypatch.setattr(FakeApp, "focusWidget", lambda: copy_first, raising=False)
     copy_action.triggered.emit()
     assert FakeClipboard.text_value == server.agent_session_token(first)
     monkeypatch.setattr(FakeApp, "focusWidget", lambda: sessions)
@@ -1395,7 +1397,7 @@ def test_modeless_agent_manager_routes_copy_persistence_and_revocation(monkeypat
     sessions.itemChanged.emit(row, 2)
     assert server.agent_session_is_persistent(first)
 
-    def fail(_records):
+    def fail(_records, **_kwargs):
         raise server_module.SettingsError("Could not save agent sessions.")
 
     with monkeypatch.context() as patch:
@@ -1434,6 +1436,7 @@ def test_modeless_agent_manager_routes_copy_persistence_and_revocation(monkeypat
     revoke_second.clicked.emit()
     assert server.agent_sessions() == []
     assert not sessions._visible and dialog.minimum_width == 340
+    assert not copy_action.isEnabled()
     assert FakeClipboard.text_value == ""
     assert dialog.adjust_count == 2
 

@@ -948,7 +948,7 @@ class Server:
         self._doc_entries: dict[str, _DocEntry] = {}
         self._ops_lock = threading.Lock()
         # Serialize project changes across the disk write and in-memory commit.
-        # Request admission and temporary sessions do not need this lock.
+        # Persistent admission also uses it to read a stable profile revision.
         self._project_changes_lock = threading.Lock()
         self._ops: dict[str, _Operation] = {}
         self._direct_gui_jobs = 0  # guarded by _state_lock
@@ -1254,6 +1254,10 @@ class Server:
             with self._state_lock:
                 self._check_project_change(session_id)
                 session = self._require_agent_session(session_id)
+                if session.revoked.is_set():
+                    raise ToolError(
+                        CONSENT_DENIED, "Reload saved sessions before changing persistence."
+                    )
                 if persistent == session.persistent:
                     return
                 updated = replace(session, persistent=persistent)
@@ -1280,17 +1284,28 @@ class Server:
             tuple(grant.directory for grant in session.project.folders),
         )
 
-    def _save_agent_sessions(self, changes: Mapping[str, _AgentSession | None]) -> None:
+    def _save_agent_sessions(
+        self,
+        changes: Mapping[str, _AgentSession | None],
+        *,
+        approved_operation: _Operation | None = None,
+    ) -> None:
         """Write proposed records while holding only the project changes lock."""
         with self._state_lock:
+            self._check_project_change(None)
             saved = self._saved_agent_sessions()
         for session_id, updated in changes.items():
             if updated is not None and updated.persistent:
                 saved[session_id] = self._saved_agent_session(session_id, updated)
             else:
                 saved.pop(session_id, None)
+
+        def check_commit():
+            with self._state_lock:
+                self._check_project_change(None, approved_operation)
+
         try:
-            self._agent_store.save(list(saved.values()))
+            self._agent_store.save(list(saved.values()), before_replace=check_commit)
         except SettingsError as exc:
             raise ToolError(
                 VALIDATION_FAILED,
@@ -1354,6 +1369,8 @@ class Server:
             return
         try:
             with self._state_lock:
+                if self._state != "running":
+                    return
                 sessions = {
                     identity: session
                     for identity, session in self._agent_sessions.items()
@@ -1381,7 +1398,7 @@ class Server:
         """Check saved credentials without blocking unrelated state readers."""
         with self._state_lock:
             session = self._agent_sessions.get(session_id)
-            if self._state != "running" or session is None:
+            if self._state != "running" or session is None or session.revoked.is_set():
                 return None
             if not session.persistent:
                 return session
@@ -1675,14 +1692,18 @@ class Server:
     ) -> None:
         """Save then publish a scope while holding the project changes lock."""
         session_id = project.session_id
+        persistent = False
         if session_id is not None:
             with self._state_lock:
                 session = self._require_agent_session(session_id)
                 updated = replace(session, project=project)
-            if updated.persistent:
-                self._save_agent_sessions({session_id: updated})
+                persistent = updated.persistent
+            if persistent:
+                self._save_agent_sessions(
+                    {session_id: updated}, approved_operation=approved_operation
+                )
         with self._state_lock, self._ops_lock:
-            self._check_project_change(session_id)
+            self._check_project_change(session_id, None if persistent else approved_operation)
             if session_id is None:
                 self._project = project
             else:

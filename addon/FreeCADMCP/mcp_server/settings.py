@@ -266,7 +266,7 @@ def suppress_project_trust_warning(path=None) -> None:
         write_profile_json(settings, path, directory)
 
 
-def write_profile_json(data, path, directory, *, label="settings file"):
+def write_profile_json(data, path, directory, *, label="settings file", before_replace=None):
     """Replace a profile JSON file atomically while holding its lock."""
     payload = json.dumps(data, indent=2)
     stem = os.path.splitext(os.path.basename(path))[0]
@@ -281,6 +281,8 @@ def write_profile_json(data, path, directory, *, label="settings file"):
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
+            if before_replace is not None:
+                before_replace()
             os.replace(tmp_path, path)
         except OSError as exc:
             raise SettingsError(f"Cannot write {label} {os.fspath(path)!r}: {exc}") from exc

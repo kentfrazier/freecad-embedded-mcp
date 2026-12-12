@@ -12,6 +12,7 @@ import json
 import os
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 
@@ -209,7 +210,12 @@ class AgentSessionStore:
             self._stamp = stamp
             return sessions
 
-    def save(self, sessions: list[SavedAgentSession]) -> None:
+    def save(
+        self,
+        sessions: list[SavedAgentSession],
+        *,
+        before_replace: Callable[[], None] | None = None,
+    ) -> None:
         payload = {
             "version": 1,
             "sessions": [
@@ -226,14 +232,29 @@ class AgentSessionStore:
                 for session in sessions
             ],
         }
-        with lock_profile_file(self.path, label="saved sessions file") as directory:
-            if not self.is_current():
-                raise SettingsError("Saved agent sessions changed. Restart the MCP server.")
-            write_profile_json(payload, self.path, directory, label="saved sessions file")
-            self._digest = _profile_digest(payload)
-            # The replacement has committed. An unavailable stamp blocks future
-            # authentication and writes until this profile is loaded again.
-            try:
-                self._stamp = self._current_stamp() or _UNAVAILABLE_STAMP
-            except OSError:
-                self._stamp = _UNAVAILABLE_STAMP
+        digest = _profile_digest(payload)
+        committed = False
+        try:
+            with lock_profile_file(self.path, label="saved sessions file") as directory:
+                if not self.is_current():
+                    raise SettingsError("Saved agent sessions changed. Restart the MCP server.")
+                write_profile_json(
+                    payload,
+                    self.path,
+                    directory,
+                    label="saved sessions file",
+                    before_replace=before_replace,
+                )
+                committed = True
+                self._digest = digest
+                # An unavailable stamp blocks future authentication and writes
+                # until this profile is loaded again.
+                try:
+                    self._stamp = self._current_stamp() or _UNAVAILABLE_STAMP
+                except OSError:
+                    self._stamp = _UNAVAILABLE_STAMP
+        except SettingsError:
+            # Lock cleanup can fail after the durable replacement. The caller
+            # still needs to publish the state of the committed file.
+            if not committed:
+                raise
