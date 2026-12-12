@@ -77,6 +77,7 @@ LATEST_LEGACY_PROTOCOL_VERSION = LEGACY_PROTOCOL_VERSIONS[-1]
 BATCH_REVISION = "2025-03-26"
 
 MAX_LEGACY_SESSIONS = 32
+MAX_LEGACY_ENROLLMENT_SESSIONS = 4
 MAX_INFLIGHT_LEGACY_REQUESTS = 32
 MAX_BATCH_REQUEST_MEMBERS = 32
 SESSION_IDLE_TIMEOUT_S = 3600.0
@@ -437,7 +438,14 @@ class LegacyProtocol:
                     headers=(("WWW-Authenticate", "Bearer"),),
                 )
             self._prune_locked()
-            if len(self._sessions) >= MAX_LEGACY_SESSIONS:
+            enrollment = principal == SESSION_REQUEST_PRINCIPAL
+            # Legacy enrollment has a separate budget from model transports.
+            active = sum(
+                (session.principal == SESSION_REQUEST_PRINCIPAL) == enrollment
+                for session in self._sessions.values()
+            )
+            limit = MAX_LEGACY_ENROLLMENT_SESSIONS if enrollment else MAX_LEGACY_SESSIONS
+            if active >= limit:
                 return _error_reply(503, INTERNAL_ERROR, SESSION_LIMIT_MESSAGE)
             session = _LegacySession(
                 session_id=session_id,

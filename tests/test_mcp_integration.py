@@ -13,6 +13,7 @@ and never acquire a legacy session implicitly.
 import http.client
 import json
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -1001,6 +1002,13 @@ def test_profile_token_can_request_only_a_locally_approved_temporary_session(tmp
             (args["label"], "Collaborate on the plate", None),
             (args["label"], "Collaborate on the plate", None),
         ]
+        retry = _read_sse(call(args))[-1]["result"]
+        assert retry["structuredContent"]["error"]["details"] == {
+            "reason": "session_exists",
+            "nextAction": "manage_agent_sessions",
+        }
+        assert "org.freecad-mcp/sessionToken" not in retry["_meta"]
+        assert len(prompts) == 2
 
         _, listed, _ = _read_json(post("tools/list", credential=token))
         assert "inspect_documents" in {tool["name"] for tool in listed["result"]["tools"]}
@@ -1019,6 +1027,79 @@ def test_profile_token_can_request_only_a_locally_approved_temporary_session(tmp
     finally:
         server.stop()
         waker.join()
+
+
+def test_only_one_session_request_can_wait_for_local_approval(tmp_path, monkeypatch):
+    config = tmp_path / "settings.json"
+    config.write_text(json.dumps({"port": 0, "require_agent_sessions": True}), encoding="utf-8")
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    waker = ts._reset_dispatcher_for_tests()
+    pending, release = threading.Event(), threading.Event()
+
+    def confirm(*_args, **_kwargs):
+        pending.set()
+        assert release.wait(5)
+        return False, False
+
+    monkeypatch.setattr(ts.server_module.gui_approval, "confirm_agent_session", confirm)
+
+    def enroll(label):
+        body, headers = _modern(
+            "tools/call",
+            1,
+            {
+                "name": "request_agent_session",
+                "arguments": {"label": label, "reason": "Working on a model"},
+            },
+        )
+        headers["Authorization"] = f"Bearer {server.connection_token()}"
+        headers["Mcp-Name"] = "request_agent_session"
+        return _post(server._http, body, headers)
+
+    try:
+        first = enroll("First")
+        assert pending.wait(3)
+        _, second, _ = _read_json(enroll("Second"))
+        assert second["result"]["structuredContent"]["error"]["details"] == {
+            "reason": "session_request_pending"
+        }
+        assert server.pending_operation_count() == 1
+        release.set()
+        first_result = _read_sse(first)[-1]["result"]
+        assert first_result["structuredContent"]["error"]["details"] == {"reason": "declined"}
+    finally:
+        release.set()
+        server.stop()
+        waker.join()
+
+
+@pytest.mark.parametrize("cutoff", ["deadline", "shutdown"])
+def test_session_grant_publication_checks_the_enrollment_lifetime(cutoff):
+    now = 100.0
+    server = ts.server_module.Server(settings={"require_agent_sessions": True}, clock=lambda: now)
+    server._state = "running"
+    op = server._register_operation(
+        "request_agent_session",
+        kind="blocking",
+        task_id=None,
+        principal=ts.protocol.SESSION_REQUEST_PRINCIPAL,
+        deadline_s=30.0,
+        project=server._session_request_scope,
+    )
+    if cutoff == "deadline":
+        now = op.deadline_mono
+    else:
+        server._state = "draining"
+
+    with pytest.raises(ts.protocol.ToolError) as refusal:
+        server.create_agent_session("Late approval", approved_operation=op)
+    if cutoff == "deadline":
+        assert refusal.value.code == "CONSENT_DENIED"
+        assert refusal.value.details == {"reason": "timeout"}
+    else:
+        assert refusal.value.code == "SERVER_BUSY"
+    assert server.agent_sessions() == []
 
 
 @pytest.mark.parametrize("revision", ["2025-03-26", "2025-11-25"])
@@ -1077,7 +1158,18 @@ def test_legacy_enrollment_metadata_and_credential_scope(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize(
-    "decision", ["approve", "decline", "replaced", "overlapping", "redirected", "cancelled"]
+    "decision",
+    [
+        "approve",
+        "decline",
+        "replaced",
+        "overlapping",
+        "redirected",
+        "cancelled",
+        "new_grant",
+        "removed_grant",
+        "roots_changed",
+    ],
 )
 def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeypatch, decision):
     config = tmp_path / "settings.json"
@@ -1101,10 +1193,30 @@ def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeyp
     waker = ts._reset_dispatcher_for_tests()
     profile_token = server.connection_token()
     prompts = []
-    if decision == "overlapping":
+    if decision in {"overlapping", "new_grant", "removed_grant"}:
         existing = server.create_agent_session("Current owner")
-        server.approve_project_folder(str(project), session_id=existing)
+        if decision == "overlapping":
+            server.approve_project_folder(str(project), session_id=existing)
+        elif decision == "removed_grant":
+            other_project = workspace / "other-project"
+            other_project.mkdir()
+            server.approve_project_folder(str(other_project), session_id=existing)
     before = server.agent_sessions()
+    if decision in {"new_grant", "removed_grant", "roots_changed"}:
+        check_available = server.check_project_folder_available
+
+        def change_after_check(directory, session_id):
+            checked = check_available(directory, session_id)
+            if session_id is None and prompts:
+                if decision == "new_grant":
+                    server.approve_project_folder(str(project), session_id=existing)
+                elif decision == "removed_grant":
+                    server.revoke_project_folder(session_id=existing)
+                else:
+                    server.apply_settings(server.settings | {"allowed_roots": []})
+            return checked
+
+        monkeypatch.setattr(server, "check_project_folder_available", change_after_check)
 
     def confirm(_gui, label, reason, *, directory, show_warning, cancel_event, **_kwargs):
         prompts.append((label, reason, directory, show_warning))
@@ -1137,16 +1249,18 @@ def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeyp
             assert str(outside) not in repr(result)
             assert not prompts and not server.agent_sessions()
             return
-        if decision != "approve":
+        if decision not in {"approve", "removed_grant"}:
             error = result["structuredContent"]["error"]
             assert error["code"] == "CONSENT_DENIED"
             assert (
                 error["details"]["reason"]
                 == {
                     "decline": "declined",
-                    "replaced": "target_changed",
+                    "replaced": "folder_target_changed",
                     "overlapping": "project_overlap",
                     "cancelled": "cancelled",
+                    "new_grant": "project_changed",
+                    "roots_changed": "allowed_roots_changed",
                 }[decision]
             )
             assert server.agent_sessions() == before

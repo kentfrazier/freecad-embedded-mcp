@@ -327,6 +327,19 @@ def test_session_limit_returns_503_at_32_sessions():
     assert "MCP session limit reached" in overflow.payload["error"]["message"]
 
 
+def test_enrollment_transports_have_separate_session_limits(monkeypatch):
+    monkeypatch.setattr(legacy, "MAX_LEGACY_SESSIONS", 1)
+    monkeypatch.setattr(legacy, "MAX_LEGACY_ENROLLMENT_SESSIONS", 1)
+    adapter = make_adapter(make_server())
+    principal = protocol.SESSION_REQUEST_PRINCIPAL
+    session_of(initialize(adapter, principal=principal))
+    assert initialize(adapter, principal=principal).status == 503
+    session_of(initialize(adapter))
+    assert initialize(adapter).status == 503
+    adapter.revoke_principal(principal)
+    session_of(initialize(adapter, principal=principal))
+
+
 def test_idle_session_expires_but_active_session_survives():
     clock = FakeClock()
     server = make_server(clock=clock)

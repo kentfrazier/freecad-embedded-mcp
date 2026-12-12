@@ -38,7 +38,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -1261,7 +1261,12 @@ class Server:
             session.label.casefold() == label.casefold()
             for session in self._agent_sessions.values()
         ):
-            raise ToolError(VALIDATION_FAILED, "Use a distinct name for each agent session.")
+            raise ToolError(
+                VALIDATION_FAILED,
+                "A session already has this name. In Manage Agent Sessions, "
+                "copy its token or revoke it before retrying.",
+                {"reason": "session_exists", "nextAction": "manage_agent_sessions"},
+            )
 
     def create_agent_session(
         self,
@@ -1285,23 +1290,18 @@ class Server:
                 raise ToolError(
                     CONSENT_DENIED,
                     "The project folder changed. Approve it again.",
-                    {"reason": "target_changed"},
+                    {"reason": "folder_target_changed"},
                 )
             checked_grants = self.check_project_folder_available(root, None)
-        with self._state_lock, self._ops_lock:
+        project_change = (
+            self._project_changes_lock if approved_folder is not None else nullcontext()
+        )
+        with project_change, self._state_lock, self._ops_lock:
             self._check_agent_session_admission(label)
             session_id = uuid.uuid4().hex
             project = _ProjectScope(session_id=session_id)
             if approved_folder is not None:
-                if (
-                    roots.configured != self._configured_roots()
-                    or not self._other_session_grants(None) <= checked_grants
-                ):
-                    raise ToolError(
-                        CONSENT_DENIED,
-                        "Agent folder grants or allowed roots changed. Request approval again.",
-                        {"reason": "project_changed"},
-                    )
+                self._check_folder_commit(roots, checked_grants, session_id=None)
                 project = _ProjectScope(
                     root=approved_folder.path,
                     folders=(_FolderGrant(approved_folder.path, approved_folder),),
@@ -1725,19 +1725,8 @@ class Server:
         with self._project_changes_lock:
             with self._state_lock, self._ops_lock:
                 self._check_project_change(session_id, approved_operation, expected_project)
-                if roots.configured != self._configured_roots():
-                    raise ToolError(
-                        CONSENT_DENIED,
-                        "Allowed roots changed. Approve the folder again.",
-                        {"reason": "allowed_roots_changed"},
-                    )
+                self._check_folder_commit(roots, checked_grants, session_id=session_id)
                 current = self._current_project(session_id)
-                if not self._other_session_grants(session_id) <= checked_grants:
-                    raise ToolError(
-                        CONSENT_DENIED,
-                        "Agent folder grants changed. Request approval again.",
-                        {"reason": "project_changed"},
-                    )
             if any(
                 grant.root == approved_directory and grant.is_current() for grant in current.folders
             ):
@@ -1747,6 +1736,27 @@ class Server:
             self._change_project(project, approved_operation=approved_operation)
         self._publish_grant_change(session_id)
         return project
+
+    def _check_folder_commit(
+        self,
+        roots: _AllowedRoots,
+        checked_grants: frozenset[_FolderGrant],
+        *,
+        session_id: str | None,
+    ) -> None:
+        """Under state and operation locks, reject additions since the filesystem checks."""
+        if roots.configured != self._configured_roots():
+            raise ToolError(
+                CONSENT_DENIED,
+                "Allowed roots changed. Approve the folder again.",
+                {"reason": "allowed_roots_changed"},
+            )
+        if not self._other_session_grants(session_id) <= checked_grants:
+            raise ToolError(
+                CONSENT_DENIED,
+                "Agent folder grants changed. Request approval again.",
+                {"reason": "project_changed"},
+            )
 
     def revoke_project_folder(
         self, directory: str | None = None, *, session_id: str | None = None
@@ -3480,6 +3490,14 @@ class Server:
                     {"reason": "server_not_running", "state": self._state},
                 )
             with self._ops_lock:
+                if name == _SESSION_REQUEST_TOOL and any(
+                    active.name == _SESSION_REQUEST_TOOL for active in self._ops.values()
+                ):
+                    raise ToolError(
+                        SERVER_BUSY,
+                        "A session request is already pending in FreeCAD. Wait for it to finish.",
+                        {"reason": "session_request_pending"},
+                    )
                 if len(self._ops) >= MAX_OPERATIONS:
                     raise ToolError(
                         SERVER_BUSY,

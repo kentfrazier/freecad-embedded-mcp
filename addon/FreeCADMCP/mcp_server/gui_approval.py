@@ -59,17 +59,22 @@ def confirm_agent_session(
     if directory is not None:
         message += "\n\n" + _tr("Project folder and subfolders (read and write)") + "\n"
         message += directory if directory.isprintable() else repr(directory)
+        message += "\n" + _tr(
+            "The agent can load, edit, save and export models, including overwriting files. "
+            "Discarding unsaved changes still requires approval."
+        )
     message += "\n\n" + _tr("Reason") + "\n"
     message += reason if reason.isprintable() else repr(reason)
+    message += "\n\n" + _tr("The session lasts until you revoke it or stop the MCP server.")
     if show_warning:
         message += "\n\n" + _tr(_FOLDER_TRUST_WARNING)
     return _confirm(
         gui,
         message,
         title=_tr("FreeCAD MCP — Session Request"),
-        approve_text=_tr("Approve Session and Folder")
+        approve_text=_tr("Create Session and Approve Folder")
         if directory is not None
-        else _tr("Allow Once"),
+        else _tr("Create Session"),
         cancel_event=cancel_event,
         timeout_s=timeout_s,
         warning=show_warning,

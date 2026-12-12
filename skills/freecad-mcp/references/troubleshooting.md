@@ -28,7 +28,7 @@ Read `details.reason` first. When `details.nextTool` exists, call that tool next
 
 1. Call `discover_capabilities`. It does not use the GUI thread. Treat one transport error as transient and re-query before concluding failure.
 2. If the client still cannot connect, the embedded server is not running. It lives inside FreeCAD's GUI process, so enable auto-start in MCP Settings or enable the add-on's server start for unattended runs.
-3. For HTTP 401, check that every request sends the bearer token for the running mode. Copy the endpoint from **Connection Details…**. Use its token in shared mode, or copy the individual token from **Manage Agent Sessions…** in separate-session mode.
+3. For HTTP 401, check that every request sends the bearer token for the running mode. **Connection Details…** shows the shared token or the session request token. In separate-session mode, use a named session token from **Manage Agent Sessions…** or [session enrollment](protocol-security.md#session-enrollment) for model calls.
 4. `PATH_NOT_ALLOWED` can mean the path is outside `allowed_roots` or the active folder grants, or that a relative path has no working folder. An absolute `recovery_directory` is implicitly allowed outside project mode.
    - `reason: allowed_root_redirected` means a recorded root now points outside its saved location. Ask the FreeCAD operator to add the new destination under **Allowed roots** in **MCP Settings…** if they intend to allow it.
 

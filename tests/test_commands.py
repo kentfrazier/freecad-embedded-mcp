@@ -667,7 +667,8 @@ def test_settings_refuses_invalid_ip_or_empty_roots(monkeypatch, field, value):
 
 
 @pytest.mark.parametrize("remote", [False, True])
-def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch, remote):
+@pytest.mark.parametrize("separate", [False, True])
+def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch, remote, separate):
     host = "0.0.0.0" if remote else "127.0.0.1"
     status = _status(
         state="running",
@@ -678,12 +679,14 @@ def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch, re
             "remote_enabled": remote,
             "allowed_ips": "192.168.1.0/24",
             "configured_port": 9876,
+            "require_agent_sessions": separate,
         },
     )
     active = server_module.Server(
         settings=dict(
             SAVED_SETTINGS,
             remote_enabled=remote,
+            require_agent_sessions=separate,
             local_token="active-loopback-token",
             token="active-network-token",
         ),
@@ -695,6 +698,8 @@ def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch, re
     monkeypatch.setattr(server_module, "get_server", lambda: active)
     monkeypatch.setattr(commands, "_network_host", lambda: "192.168.1.50")
     window = _make_window(monkeypatch, [])
+    rows = []
+    monkeypatch.setattr(FakeLayout, "addRow", lambda self, *row: rows.append(row))
 
     commands.ConnectionDetailsCommand().Activated()
 
@@ -710,7 +715,7 @@ def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch, re
     assert all("0.0.0.0" not in message for message in ts.FakeConsole.messages)
     assert all("0.0.0.0" not in message for message, _ms in window.status_bar.messages)
     # The dialog used the ACTIVE server's token, never a stale saved one.
-    active_token = active.settings["token" if remote else "local_token"]
+    active_token = active.connection_token()
     assert all(active_token not in message for message, _ms in window.status_bar.messages)
     assert active_token not in "".join(ts.FakeConsole.messages)
     # Masking: one token field, holding the ACTIVE token, password-echoed
@@ -721,6 +726,8 @@ def test_connection_details_dialog_masks_token_and_maps_endpoint(monkeypatch, re
     assert len(token_fields) == 1
     assert token_fields[0].text() == active_token
     assert token_fields[0].isReadOnly() is True
+    label = "Session request token:" if separate else "Bearer token:"
+    assert (label, token_fields[0]) in rows
     copy = next(widget for widget in FakeWidget.instances if widget.text() == "Copy Token")
     assert copy.isEnabled()
     assert FakeClipboard.calls == []

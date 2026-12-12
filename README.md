@@ -124,7 +124,7 @@ The menu also provides:
 - **Manage Project Folders…** — approve, revoke or switch working folders in shared mode.
 - **Manage Agent Sessions…** — create or revoke individual credentials and manage their folder access in separate-session mode.
 - **End Project Access** — revoke all shared-mode folder grants immediately.
-- **Connection Details…** — endpoint, access mode, bind address, and allowed IPs. Shared mode shows the profile token here. Separate sessions use credentials from **Manage Agent Sessions…**.
+- **Connection Details…** — endpoint, access mode, bind address, and allowed IPs. Shared mode shows the shared bearer. Separate-session mode shows the session request token. **Manage Agent Sessions…** lists the credentials for model access.
 - **MCP Settings…** — port, auto-start, network access, allowed IPs, allowed roots, verified recovery copies, Python access, the project folder warning, and separate agent sessions. Scripting, allowed roots, recovery settings, and the warning preference apply when saved. Recovery changes that depend on switching to separate sessions take effect with that restart. Port, network access, allowed IPs, and the session setting take effect on the next server start.
 
 A status-bar indicator shows the confirmed state, such as **MCP: Running (Local only)**, **MCP: Running (Network enabled)**, **MCP: Running — GUI blocked**, **MCP: Starting**, **MCP: Stopping (N operations)**, or **MCP: Stopped**, and opens **Connection Details…** when clicked.
@@ -156,6 +156,8 @@ A session with no folder grants has an empty document inventory and needs a gran
 To let an agent request its own session, copy the **Session request token** from **Connection Details…**. This distinct credential works for enrollment only while separate sessions are enabled. The client calls `request_agent_session` with a `label`, a short `reason`, and an optional absolute folder `path`. FreeCAD shows the session name, folder, and reason in one approval prompt. The session is temporary. If you approve a folder in that prompt, FreeCAD sets it as the session’s working folder.
 
 The client reads the issued credential from `result._meta["org.freecad-mcp/sessionToken"]` and uses it as the bearer token for model requests. A legacy Streamable HTTP client closes the enrollment transport with its request token and initializes a new transport with the issued token. For clients that cannot read result metadata or switch bearer tokens, create the session in **Manage Agent Sessions…** and copy its token manually. After connecting, the agent can use `request_project_folder` for additional folder access.
+
+FreeCAD handles one enrollment request at a time. If approval succeeds and the client misses the result, the approved session remains visible in **Manage Agent Sessions…**. The operator can copy its token to reconnect or revoke it before retrying. Legacy enrollment can use up to four transport sessions in a separate pool from model transports.
 
 If you distributed a request token from an earlier development build that reused the shared credential, rotate that profile credential before switching to shared access.
 
@@ -485,7 +487,7 @@ The CI workflow runs the lock check, Ruff lint, Ruff format check, add-on compil
 
 | Area | Changes |
 | --- | --- |
-| **Architecture** | One embedded server speaks MCP over Streamable HTTP (JSON-RPC + SSE) at `http://127.0.0.1:9876/mcp`. **Connection Details…** shows the endpoint and the shared-mode bearer token. In separate-session mode, copy the client’s token from **Manage Agent Sessions…**. |
+| **Architecture** | One embedded server speaks MCP over Streamable HTTP (JSON-RPC + SSE) at `http://127.0.0.1:9876/mcp`. **Connection Details…** shows the endpoint and the applicable shared or enrollment credential. **Manage Agent Sessions…** shows the credentials for individual sessions. |
 | **Protocol** | XML-RPC with ad-hoc dictionaries became the MCP JSON-RPC wire protocol, version `2026-07-28`, with request-metadata headers, capability negotiation, and session-based support for the 2025 Streamable HTTP revisions. |
 | **Tools** | Fifteen loosely typed tools became a structured surface validated against JSON input and output schemas, with structured error codes and paginated results. `run_script` is opt-in through the `allow_scripts` setting. `execute_code` became `run_script`; `get_view` became `capture_view`; `get_rpc_status` became `discover_capabilities`; `inspect_documents` was added for live document inventory; `create_objects` adds atomic 1–32 object creation. |
 | **Security** | Both modes require bearer authentication. Local mode binds loopback and checks Host/Origin. Network mode binds all interfaces and has an optional CIDR allow-list. Shared mode uses the profile credential, and separate-session mode uses individual session credentials. File paths follow `allowed_roots` and active grants. Recovery writes to the configured directory in shared mode and the session working folder in separate-session mode. |
