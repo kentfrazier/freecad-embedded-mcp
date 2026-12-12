@@ -1446,8 +1446,8 @@ def test_inventory_and_discovery_use_admitted_scope_after_grant_addition(project
     with pytest.raises(protocol.ToolError) as excinfo:
         server._probe_capabilities(admitted, new.Name)
     assert excinfo.value.code == protocol.DOCUMENT_NOT_FOUND
-    discovered = server._tool_discover_capabilities(ctx, {"refresh": True, "detail": "full"})
-    assert discovered["capabilities"]["supportedTypesDocument"] == old.Name
+    probe = server._tool_discover_capabilities(ctx, {"refresh": True, "detail": "full"})
+    assert probe.snapshot["supportedTypesDocument"] == old.Name
 
 
 def test_queued_path_rechecks_partial_revocation_before_effects(project_server):
@@ -4859,7 +4859,12 @@ def test_desktop_placement_and_shape_edits_do_not_request_a_link_visibility_scan
     assert server._link_visibility_epoch == server._checked_link_visibility_epoch
 
 
-def test_timed_out_named_refresh_cannot_replace_the_cache(named_session_pair, monkeypatch):
+@pytest.mark.parametrize("entrypoint", ["server/discover", "discover_capabilities"])
+def test_timed_out_named_refresh_cannot_replace_the_cache(
+    named_session_pair,
+    monkeypatch,
+    entrypoint,
+):
     server, ((alpha, first, scope), _) = named_session_pair
     old, delayed = FakeDoc("Old"), FakeDoc("Delayed")
     for doc in (old, delayed):
@@ -4879,15 +4884,31 @@ def test_timed_out_named_refresh_cannot_replace_the_cache(named_session_pair, mo
 
     monkeypatch.setattr(server, "_probe_capabilities", blocked_probe)
     monkeypatch.setattr(server_module, "_PREFLIGHT_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(server_module, "_deadline_for", lambda *_args: 0.05)
     try:
-        result = server.dispatch(
-            validated_view("server/discover", {"refresh": True, "document": "Delayed"}),
-            f"agent:{alpha}",
-            "alpha",
-        )["result"]
+        if entrypoint == "server/discover":
+            result = server.dispatch(
+                validated_view("server/discover", {"refresh": True, "document": "Delayed"}),
+                f"agent:{alpha}",
+                "alpha",
+            )["result"]
+            assert result["refreshError"]["code"] == protocol.GUI_DISPATCH_STUCK
+            assert result["supportedTypesDocument"] == "Old"
+        else:
+            stream = server.dispatch(
+                validated_view(
+                    "tools/call",
+                    {
+                        "name": "discover_capabilities",
+                        "arguments": {"refresh": True},
+                    },
+                ),
+                f"agent:{alpha}",
+                "alpha",
+            )
+            result = drain_stream(stream, 2)[0]["result"]
+            assert result["structuredContent"]["error"]["code"] == protocol.GUI_DISPATCH_STUCK
         assert entered.is_set()
-        assert result["refreshError"]["code"] == protocol.GUI_DISPATCH_STUCK
-        assert result["supportedTypesDocument"] == "Old"
     finally:
         release.set()
         waker.join()
@@ -4923,3 +4944,131 @@ def test_revoked_named_session_cannot_open_another_subscription(named_session_pa
         server.dispatch(
             validated_view("subscriptions/listen", {"notifications": {}}), f"agent:{alpha}", "alpha"
         )
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "relink"),
+    [("server/discover", True), ("discover_capabilities", True), ("server/discover", False)],
+)
+def test_refresh_uses_the_sources_checked_visibility_instead_of_the_old_baseline(
+    named_session_pair,
+    monkeypatch,
+    entrypoint,
+    relink,
+):
+    server, ((alpha, first, scope), _) = named_session_pair
+    old, fresh, desktop = (FakeDoc(name) for name in ("Old", "Fresh", "Desktop"))
+    FC_STATE["documents"] = {doc.Name: doc for doc in (old, fresh, desktop)}
+    for doc in (old, fresh):
+        doc.FileName = str(first / f"{doc.Name}.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+        server.claim_opened_document(doc, scope)
+
+    observer = server_module._DocumentObserver(server)
+    link = types.SimpleNamespace(
+        Document=desktop, getTypeIdOfProperty=lambda _: "App::PropertyXLink"
+    )
+    part = types.SimpleNamespace(InList=[link])
+    fresh.Objects = [part]
+    observer.slotChangedObject(link, "Reference")
+    server._flush_owned_document_updates()
+    assert not server._live_doc_entry(fresh).visible_to_session
+    server._publish_capability_probe(server._probe_capabilities(scope, old.Name), scope)
+
+    part.InList = []
+    observer.slotChangedObject(link, "Reference")
+    calls = []
+
+    def probe_then_reconcile(fn, **_kwargs):
+        calls.append(fn)
+        value = fn()
+        if len(calls) == 1:
+            assert value.snapshot["supportedTypesDocument"] == "Fresh"
+            if relink:
+                part.InList = [link]
+                observer.slotChangedObject(link, "Reference")
+            if entrypoint == "discover_capabilities" or not relink:
+                server._flush_owned_document_updates()
+        return gui_dispatch.Outcome(value=value)
+
+    monkeypatch.setattr(gui_dispatch, "dispatch_to_gui", probe_then_reconcile)
+    if entrypoint == "server/discover":
+        response = server.dispatch(
+            validated_view("server/discover", {"document": "Fresh", "refresh": True}),
+            f"agent:{alpha}",
+            "alpha",
+        )["result"]
+        if relink:
+            assert response["refreshError"]["code"] == protocol.CONSENT_DENIED
+            assert response["supportedTypesDocument"] == "Old"
+        else:
+            assert response["refreshError"] is None
+            assert response["supportedTypesDocument"] == "Fresh"
+    else:
+        stream = server.dispatch(
+            validated_view(
+                "tools/call",
+                {
+                    "name": "discover_capabilities",
+                    "arguments": {"refresh": True},
+                },
+            ),
+            f"agent:{alpha}",
+            "alpha",
+        )
+        result = drain_stream(stream, 2)[0]["result"]
+        error = result["structuredContent"]["error"]
+        assert error["code"] == protocol.CONSENT_DENIED
+        assert error["details"] == {"reason": "project_changed"}
+    assert server._capability_snapshot(scope)["supportedTypesDocument"] == (
+        "Old" if relink else "Fresh"
+    )
+
+
+@pytest.mark.parametrize(
+    "pending_result", ["deadline", "no_budget", "failed_flush", "new_link_event"]
+)
+def test_link_recheck_stays_bounded_and_keeps_the_previous_cache(
+    named_session_pair,
+    monkeypatch,
+    pending_result,
+):
+    server, ((alpha, first, scope), (_, _, _)) = named_session_pair
+    old, fresh, desktop = (FakeDoc(name) for name in ("Old", "Fresh", "Desktop"))
+    FC_STATE["documents"] = {doc.Name: doc for doc in (old, fresh, desktop)}
+    for doc in (old, fresh):
+        doc.FileName = str(first / f"{doc.Name}.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+        server.claim_opened_document(doc, scope)
+    server._publish_capability_probe(server._probe_capabilities(scope, old.Name), scope)
+    previous = server._require_agent_session(alpha).discovery.probe
+    observer = server_module._DocumentObserver(server)
+    now = [100.0]
+    monkeypatch.setattr(server, "_clock", lambda: now[0])
+    monkeypatch.setattr(server_module, "_PREFLIGHT_TIMEOUT_S", 1.0)
+    calls = []
+
+    def dispatch_with_link_events(fn, **_kwargs):
+        calls.append(fn)
+        if len(calls) == 2 and pending_result == "failed_flush":
+            return gui_dispatch.Outcome(error="visibility check failed")
+        result = fn()
+        observer.slotCreatedObject(types.SimpleNamespace(Document=desktop))
+        if pending_result == "deadline":
+            now[0] += 1.0
+        if pending_result == "no_budget":
+            now[0] += 0.95
+        return gui_dispatch.Outcome(value=result)
+
+    monkeypatch.setattr(gui_dispatch, "dispatch_to_gui", dispatch_with_link_events)
+    payload, error = server._refresh_capabilities("Fresh", project=scope)
+    assert payload == {}
+    assert error["code"] == (
+        protocol.GUI_DISPATCH_FAILED
+        if pending_result in {"deadline", "failed_flush"}
+        else protocol.VALIDATION_FAILED
+    )
+    assert len(calls) == (1 if pending_result in {"deadline", "no_budget"} else 2)
+    assert server._require_agent_session(alpha).discovery.probe is previous
+    server._flush_owned_document_updates()
+    assert server._capability_snapshot(scope)["supportedTypesDocument"] == "Old"

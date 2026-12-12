@@ -258,6 +258,7 @@ ASYNC_TIMEOUT_MIN_S = 1.0
 ASYNC_TIMEOUT_MAX_S = 3600.0
 
 _PREFLIGHT_TIMEOUT_S = 30.0
+_MIN_LINK_VISIBILITY_WAIT_S = 0.1
 _APPROVAL_TIMEOUT_S = 30.0
 _RESOURCE_READ_TIMEOUT_S = 10.0
 
@@ -566,6 +567,7 @@ class _CapabilityProbe:
     epoch: int
     link_epoch: int
     source_path: str | None
+    source_entry: _DocEntry | None = field(default=None, repr=False, compare=False)
 
 
 class _ProbeLinkVisibilityPending(ToolError):
@@ -1801,7 +1803,7 @@ class Server:
                         continue
                     visible = source_path is not None
                     visibility_changed = visible != entry.visible_to_session
-                    if visibility_changed:
+                    if visibility_changed and not visible:
                         session.discovery.epoch += 1
                     if visibility_changed or (visible and (session_id, name) in updates):
                         notify.add(session_id)
@@ -2021,11 +2023,14 @@ class Server:
             "refreshError": refresh_error,
         }
 
-    def _wait_for_capability_work(self, fn: Callable[[], Any], timeout: float) -> Any:
+    def _wait_for_capability_work(
+        self, fn: Callable[[], Any], timeout: float, cancel_event: threading.Event | None = None
+    ) -> Any:
         outcome = gui_dispatch.dispatch_to_gui(
             fn,
             timeout=timeout,
             operation_name="discover:refresh",
+            cancel_event=cancel_event,
             on_finished=lambda _outcome: self._maybe_finish_draining(),
         )
         if outcome.error is not None:
@@ -2043,7 +2048,7 @@ class Server:
     ) -> tuple[dict, dict | None]:
         """Commit a probe only after its GUI work succeeds and its scope is verified."""
         project = project or self._project
-        deadline = time.monotonic() + _PREFLIGHT_TIMEOUT_S
+        deadline = self._clock() + _PREFLIGHT_TIMEOUT_S
 
         def candidate() -> _CapabilityProbe | ToolError:
             try:
@@ -2062,27 +2067,38 @@ class Server:
                     raise ToolError(
                         GUI_DISPATCH_FAILED, "capability refresh returned an invalid snapshot"
                     )
-                while True:
-                    try:
-                        return self._publish_capability_probe(probe, project), None
-                    except _ProbeLinkVisibilityPending:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise ToolError(
-                                GUI_DISPATCH_FAILED,
-                                "Capability refresh timed out while checking linked documents.",
-                            ) from None
-                        # Reuse the deferred check to distinguish an actual visibility
-                        # transition from unrelated structural work. No candidate is
-                        # published if this second GUI wait fails.
-                        self._wait_for_capability_work(
-                            self._flush_owned_document_updates, remaining
-                        )
+                return self._accept_capability_probe(probe, project, deadline), None
             except ToolError as exc:
                 error = {"code": exc.code, "message": exc.message}
                 if exc.details is not None:
                     error["details"] = exc.details
                 return {}, error
+
+    def _accept_capability_probe(
+        self,
+        probe: _CapabilityProbe,
+        project: _ProjectScope,
+        deadline: float,
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
+        """Commit after at most one extra GUI pass to settle link visibility."""
+        try:
+            return self._publish_capability_probe(probe, project, cancel_event=cancel_event)
+        except _ProbeLinkVisibilityPending:
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise ToolError(
+                    GUI_DISPATCH_FAILED,
+                    "Capability refresh timed out while checking linked documents.",
+                ) from None
+            # A nearly expired read must not mark the whole GUI stuck while
+            # running an ordinary, already scheduled visibility pass.
+            if remaining < _MIN_LINK_VISIBILITY_WAIT_S:
+                raise
+            self._wait_for_capability_work(
+                self._flush_owned_document_updates, remaining, cancel_event
+            )
+            return self._publish_capability_probe(probe, project, cancel_event=cancel_event)
 
     def _configured_roots(self) -> tuple[str, ...]:
         return tuple(self.settings.get("allowed_roots") or ())
@@ -2179,7 +2195,12 @@ class Server:
             if doc is None and project.restricted
             else _capture_static_capabilities(doc)
         )
-        return _CapabilityProbe(snapshot, visibility, epoch, link_epoch, source_path)
+        source_entry = (
+            self._live_doc_entry(doc)
+            if doc is not None and project.session_id is not None
+            else None
+        )
+        return _CapabilityProbe(snapshot, visibility, epoch, link_epoch, source_path, source_entry)
 
     def _check_probe_visibility(
         self,
@@ -2197,7 +2218,13 @@ class Server:
                 {"reason": "project_changed"},
             )
 
-    def _publish_capability_probe(self, probe: _CapabilityProbe, project: _ProjectScope) -> dict:
+    def _publish_capability_probe(
+        self,
+        probe: _CapabilityProbe,
+        project: _ProjectScope,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
         """Publish a successful probe only if its source is still in scope."""
         roots = self._capture_allowed_roots()
         source_visible = self._capability_source_in_scope(
@@ -2208,17 +2235,25 @@ class Server:
         )
         snapshot = copy.deepcopy(probe.snapshot)
         with self._state_lock, self._capabilities_lock:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ToolError(
+                    CONSENT_DENIED,
+                    "Capability refresh cancelled.",
+                    {"reason": "cancelled"},
+                )
             self._check_probe_visibility(probe, project, roots, source_visible)
             if probe.epoch != self._capability_epoch(project):
                 raise ToolError(
                     VALIDATION_FAILED, "Open documents changed during the probe. Retry the refresh."
                 )
-            if (
-                project.session_id is not None
-                and probe.link_epoch != self._link_visibility_epoch
-                and self._checked_link_visibility_epoch != self._link_visibility_epoch
-            ):
-                raise _ProbeLinkVisibilityPending()
+            if probe.source_entry is not None and probe.link_epoch != self._link_visibility_epoch:
+                if self._checked_link_visibility_epoch != self._link_visibility_epoch:
+                    raise _ProbeLinkVisibilityPending()
+                # The observer may already have marked this source hidden before
+                # the probe observed it. Matching epochs alone are insufficient.
+                self._check_probe_visibility(
+                    probe, project, roots, probe.source_entry.visible_to_session
+                )
             current = self._current_project(project.session_id)
             if probe.visibility == self._project_visibility(current, roots):
                 if project.session_id is None:
@@ -2299,25 +2334,18 @@ class Server:
         # restart that disables scripting.
         return _with_caching(_rpc_result(validated["id"], complete_result(payload)), CACHE_PRIVATE)
 
-    def _tool_discover_capabilities(self, ctx: Any, arguments: dict) -> dict:
-        """The private snapshot tool: no nested GUI dispatch, ever.
-
-        Without ``refresh`` this answers from the published cache and stays
-        GUI-independent. With ``refresh: true`` it runs on the GUI thread
-        already (the server routes it through the ordinary blocking call),
-        so it captures the static snapshot DIRECTLY — a
-        ``_refresh_capabilities`` call here would nest a GUI dispatch —
-        and publishes it under the capabilities lock exactly like the
-        startup/discover refresh path does.
-        """
-
-        project = ctx.project
+    def _tool_discover_capabilities(self, ctx: Any, arguments: dict) -> dict | _CapabilityProbe:
+        """Return cached facts or carry a private probe out of the GUI job."""
         if arguments.get("refresh") is True:
-            capabilities = self._publish_capability_probe(
-                self._probe_capabilities(project, None), project
-            )
-        else:
-            capabilities = self._capability_snapshot(project)
+            return self._probe_capabilities(ctx.project, None)
+        return self._discovery_tool_payload(
+            ctx.project, arguments, self._capability_snapshot(ctx.project)
+        )
+
+    def _discovery_tool_payload(
+        self, project: _ProjectScope, arguments: dict, capabilities: dict
+    ) -> dict:
+        """Project discovery into the validated tool response shape."""
         if arguments.get("detail", "compact") == "full":
             projection = capabilities
         else:
@@ -3072,7 +3100,7 @@ class Server:
                     cancel_event=op.cancel_event,
                     on_finished=lambda _outcome: self._release_operation_on_outcome(op, _outcome),
                 )
-                result = self._blocking_result(name, outcome, op)
+                result = self._blocking_result(name, arguments, outcome, op)
             except ProtocolError as exc:
                 # Infrastructure failure (e.g. schema-violating output):
                 # a JSON-RPC error, never a fabricated tool result.
@@ -3113,7 +3141,7 @@ class Server:
             on_disconnect=None if is_legacy else on_disconnect,
         )
 
-    def _blocking_result(self, name: str, outcome: Any, op: _Operation) -> dict:
+    def _blocking_result(self, name: str, arguments: dict, outcome: Any, op: _Operation) -> dict:
         """Convert one dispatch outcome into the wire tool result.
 
         A retained async Future (FEM) is flattened here: the SSE response
@@ -3132,13 +3160,8 @@ class Server:
             if isinstance(value, ToolError):
                 self._merge_receipt(value, op.checkpoint)
                 return self._error_result(value)
-            if name == "discover_capabilities" and isinstance(value, dict):
-                # The handler captured GUI health mid-flight, while its own
-                # job was still the active dispatch. That job has finalized
-                # before the waiter resolves (health finish precedes future
-                # resolution), so recapture here: the response reports the
-                # dispatcher as it stands after this operation completed.
-                value["gui"] = _gui_health_snapshot()
+            if name == "discover_capabilities" and isinstance(value, _CapabilityProbe):
+                return self._finish_discovery_tool_refresh(value, arguments, op)
             return self._validated_tool_result(name, value)
         error = outcome.error
         if outcome.stuck is not None:
@@ -3148,6 +3171,23 @@ class Server:
             tool_exc = ToolError(GUI_DISPATCH_FAILED, error, details)
         self._merge_receipt(tool_exc, op.checkpoint)
         return self._error_result(tool_exc)
+
+    def _finish_discovery_tool_refresh(
+        self, probe: _CapabilityProbe, arguments: dict, op: _Operation
+    ) -> dict:
+        """Validate the tool result and accept its cache write on the worker."""
+        result = self._validated_tool_result(
+            op.name,
+            self._discovery_tool_payload(op.project, arguments, copy.deepcopy(probe.snapshot)),
+        )
+        with self._direct_gui_scope("tools/call:discover_capabilities") as rejection:
+            if rejection is not None:
+                return self._error_result(ToolError(GUI_DISPATCH_FAILED, rejection.error))
+            try:
+                self._accept_capability_probe(probe, op.project, op.deadline_mono, op.cancel_event)
+            except ToolError as exc:
+                return self._error_result(exc)
+        return result
 
     def _merge_receipt(self, error: ToolError, receipt: dict | None) -> None:
         """Report a published checkpoint on a failed operation.

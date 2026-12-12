@@ -25,7 +25,7 @@ HTTP worker threads never touch FreeCAD. The server sends every document and GUI
 
 Use local mode by default. It binds loopback, accepts loopback peers, and checks Host and Origin. Copy the endpoint from **Connection Details…**. In shared mode, copy the profile token there. In separate-session mode, copy the individual token from **Manage Agent Sessions…**. Send that token in the Authorization header on every request.
 
-Use network mode only when the task requires it. It binds `0.0.0.0` and uses a separate network token. An empty `allowed_ips` list accepts any peer with that token.
+Use network mode only when the task requires it. It binds `0.0.0.0`. Shared mode uses the profile’s network token, and separate-session mode uses individual session tokens. In both modes, an empty `allowed_ips` list lets any peer present the applicable credential.
 
 The server does not provide TLS or CORS. Never forward, proxy, or tunnel the endpoint to an untrusted network.
 
