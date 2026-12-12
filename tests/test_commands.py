@@ -1112,18 +1112,44 @@ def test_modeless_agent_manager_revokes_only_the_selected_session(monkeypatch):
     window = _make_window(monkeypatch, [])
     monkeypatch.setattr(window, "findChild", lambda *_a: None, raising=False)
     monkeypatch.setattr(commands.QtCore.Qt, "UserRole", 32, raising=False)
-    monkeypatch.setattr(commands.QtCore.Qt, "WA_DeleteOnClose", 55, raising=False)
+    for name in (
+        "WA_DeleteOnClose",
+        "WidgetWithChildrenShortcut",
+        "StrongFocus",
+        "ToolButtonTextOnly",
+        "Checked",
+        "Unchecked",
+    ):
+        monkeypatch.setattr(commands.QtCore.Qt, name, name, raising=False)
+    monkeypatch.setattr(
+        commands.QtGui,
+        "QKeySequence",
+        types.SimpleNamespace(StandardKey=types.SimpleNamespace(Copy="copy")),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        commands.QtGui,
+        "QIcon",
+        types.SimpleNamespace(fromTheme=lambda _name: types.SimpleNamespace(isNull=lambda: True)),
+    )
     monkeypatch.setattr(
         FakeWidget, "setToolTip", lambda self, text: setattr(self, "tip", text), raising=False
     )
     monkeypatch.setattr(FakeClipboard, "text", lambda: "", raising=False)
-    monkeypatch.setattr(FakeLayout, "addLayout", lambda *_a: None, raising=False)
+    for method in ("addLayout", "setContentsMargins", "setSpacing", "activate"):
+        monkeypatch.setattr(FakeLayout, method, lambda *_a: None, raising=False)
 
     class Dialog(FakeWidget):
         def __init__(self, parent):
             super().__init__(parent)
             self.finished = FakeSignal()
             self.shown = False
+
+        def addAction(self, _action):
+            pass
+
+        def adjustSize(self):
+            pass
 
         def setObjectName(self, name):
             self.name = name
@@ -1142,46 +1168,134 @@ def test_modeless_agent_manager_revokes_only_the_selected_session(monkeypatch):
             super().__init__(parent)
             self.rows = []
             self.selected = None
-            self.currentItemChanged = FakeSignal()
+            self.itemSelectionChanged = FakeSignal()
+            self.itemChanged = FakeSignal()
 
         def setAccessibleName(self, _name):
             pass
+
+        def setHeaderLabels(self, _labels):
+            pass
+
+        def setRootIsDecorated(self, _state):
+            pass
+
+        def setUniformRowHeights(self, _state):
+            pass
+
+        def header(self):
+            return types.SimpleNamespace(
+                setSectionsMovable=lambda _state: None,
+                setStretchLastSection=lambda _state: None,
+                setSectionResizeMode=lambda *_args: None,
+                sizeHint=lambda: types.SimpleNamespace(height=lambda: 20),
+            )
+
+        def sizeHintForRow(self, _index):
+            return 20
+
+        def frameWidth(self):
+            return 1
+
+        def setFixedHeight(self, _height):
+            pass
+
+        def setItemWidget(self, row, _column, panel):
+            row.panel = panel
 
         def currentItem(self):
             return self.selected
 
         def setCurrentItem(self, row):
-            previous, self.selected = self.selected, row
-            self.currentItemChanged.emit(row, previous)
+            self.selected = row
+            self.itemSelectionChanged.emit()
+
+        def selectedItems(self):
+            return [self.selected] if self.selected else []
 
         def clear(self):
             self.rows.clear()
             self.setCurrentItem(None)
 
     class Row:
-        def __init__(self, _label, sessions):
+        def __init__(self, sessions, _label):
             sessions.rows.append(self)
 
-        def setData(self, _role, session):
+        def setData(self, _column, _role, session):
             self.session = session
 
-        def data(self, _role):
+        def data(self, _column, _role):
             return self.session
 
+        def setCheckState(self, _column, _state):
+            pass
+
+        def setToolTip(self, _column, _text):
+            pass
+
+        def setSizeHint(self, _column, _size):
+            pass
+
+    class Action(FakeWidget):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.triggered = FakeSignal()
+
+        def setShortcuts(self, _keys):
+            pass
+
+        def setShortcutContext(self, _context):
+            pass
+
+    class Panel(FakeWidget):
+        def sizeHint(self):
+            return object()
+
+    class ToolButton(FakeWidget):
+        def __init__(self, panel):
+            super().__init__()
+            self.panel = panel
+
+        def setAutoRaise(self, _state):
+            pass
+
+        def setFocusPolicy(self, _policy):
+            pass
+
+        def setToolButtonStyle(self, _style):
+            pass
+
+        def setAccessibleName(self, _name):
+            pass
+
+    monkeypatch.setattr(commands.QtGui, "QAction", Action)
     monkeypatch.setattr(commands.QtWidgets, "QDialog", Dialog)
-    monkeypatch.setattr(commands.QtWidgets, "QListWidget", SessionList, raising=False)
-    monkeypatch.setattr(commands.QtWidgets, "QListWidgetItem", Row, raising=False)
+    monkeypatch.setattr(commands.QtWidgets, "QTreeWidget", SessionList, raising=False)
+    monkeypatch.setattr(commands.QtWidgets, "QTreeWidgetItem", Row, raising=False)
+    monkeypatch.setattr(commands.QtWidgets, "QToolButton", ToolButton)
+    monkeypatch.setattr(commands.QtWidgets, "QWidget", Panel)
+    monkeypatch.setattr(
+        commands.QtWidgets,
+        "QHeaderView",
+        types.SimpleNamespace(Stretch=1, ResizeToContents=2),
+        raising=False,
+    )
     monkeypatch.setattr(commands.QtWidgets, "QVBoxLayout", lambda *_a: FakeLayout(), raising=False)
 
     commands.ManageAgentSessionsCommand().Activated()
     dialog = next(widget for widget in FakeWidget.instances if isinstance(widget, Dialog))
     sessions = next(widget for widget in FakeWidget.instances if isinstance(widget, SessionList))
-    revoke = next(widget for widget in FakeWidget.instances if widget.text() == "Revoke Session")
+    assert [row.session for row in sessions.rows] == [first, second]
+    revoke = next(
+        widget
+        for widget in FakeWidget.instances
+        if isinstance(widget, ToolButton)
+        and widget.panel is sessions.rows[0].panel
+        and widget.text() == "Revoke"
+    )
     timer = FakeTimer.instances[-1]
     assert dialog.shown and timer.running
-    assert not revoke.isEnabled()
-    sessions.setCurrentItem(sessions.rows[0])
-    assert revoke.isEnabled() and "Immediately" in revoke.tip
+    assert "Immediately" in revoke.tip
     revoke.clicked.emit()
     assert server.agent_sessions() == [(second, "Second")]
     assert first != second and len(sessions.rows) == 1

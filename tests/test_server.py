@@ -5358,3 +5358,87 @@ def test_shared_discovery_cannot_publish_after_stop_during_source_check(
     waker.join()
     run_gui_cleanups()
     assert server.status()["state"] == "stopped"
+
+
+def test_persisted_revocation_storage_failure_keeps_live_and_saved_state_consistent(
+    tmp_path, monkeypatch
+):
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]},
+        settings_path=tmp_path / "test-settings.json",
+    )
+    server._state = "running"
+    session = server.create_agent_session("Keep my project")
+    server.approve_project_folder(str(tmp_path), session_id=session)
+    server.set_agent_session_persistent(session, True)
+    token = server.agent_session_token(session)
+
+    def fail(_records):
+        raise server_module.SettingsError("The profile is temporarily read-only.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server._agent_store, "save", fail)
+        for change in (
+            lambda: server.set_agent_session_persistent(session, False),
+            lambda: server.revoke_project_folder(str(tmp_path), session_id=session),
+            lambda: server.revoke_agent_session(session),
+        ):
+            with pytest.raises(protocol.ToolError) as excinfo:
+                change()
+            assert excinfo.value.details == {"reason": "session_storage"}
+            assert server.agent_session_is_persistent(session)
+            assert server.project_status(session)["projectFolders"] == [str(tmp_path)]
+            assert server._authenticate_agent(token.encode()) == f"agent:{session}"
+
+    server.revoke_agent_session(session)
+    assert server._authenticate_agent(token.encode()) is None
+    assert server._agent_store.load() == []
+
+
+def test_persisted_grants_can_reopen_without_a_working_folder(tmp_path):
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    config = tmp_path / "test-settings.json"
+    server = server_module.Server(settings=settings, settings_path=config)
+    server._state = "running"
+    session = server.create_agent_session("Keep my project")
+    first, second = tmp_path / "first", tmp_path / "second"
+    for path in (first, second):
+        path.mkdir()
+        server.approve_project_folder(str(path), session_id=session)
+    server.set_agent_session_persistent(session, True)
+    server.revoke_project_folder(str(first), session_id=session)
+
+    restored = server_module.Server(settings=settings, settings_path=config)
+    restored._restore_agent_sessions()
+    assert restored.project_status(session) == {
+        "projectRoot": None,
+        "projectFolders": [str(second)],
+    }
+    scope = restored._current_project(session)
+    ctx = server_module._ProjectContext(restored, scope)
+    assert ctx.canonical_path(str(second / "part.FCStd")) == str(second / "part.FCStd")
+    with pytest.raises(protocol.ToolError, match="Select a working folder"):
+        ctx.canonical_path("part.FCStd")
+
+
+def test_stale_profile_instance_cannot_restore_a_revoked_saved_credential(tmp_path):
+    config = tmp_path / "settings.json"
+    server = server_module.Server(settings={"require_agent_sessions": True}, settings_path=config)
+    server._state = "running"
+    session = server.create_agent_session("Project seat")
+    server.set_agent_session_persistent(session, True)
+    old_token = server.agent_session_token(session)
+
+    other_store = server_module.AgentSessionStore(config)
+    assert [record.session_id for record in other_store.load()] == [session]
+    other_store.save([])
+
+    assert server._authenticate_agent(old_token.encode()) is None
+    with pytest.raises(protocol.ProtocolError):
+        server._project_for_principal(f"agent:{session}")
+    other_session = server.create_agent_session("New seat")
+    with pytest.raises(protocol.ToolError) as excinfo:
+        server.set_agent_session_persistent(other_session, True)
+    assert excinfo.value.details == {"reason": "session_storage"}
+    assert not server.agent_session_is_persistent(other_session)
+    assert other_store.load() == []

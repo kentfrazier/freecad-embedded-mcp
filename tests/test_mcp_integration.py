@@ -444,3 +444,118 @@ def test_agent_credentials_scope_resources_across_connections(tmp_path, monkeypa
     finally:
         server.stop()
         waker.join()
+
+
+def test_only_opted_in_sessions_and_live_grants_survive_restart(tmp_path):
+    config = tmp_path / "settings.json"
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(tmp_path)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+
+    def start():
+        server = ts.server_module.Server(settings_path=config)
+        server.bind()
+        return server
+
+    def discover(server, token):
+        message, headers = _modern("server/discover", 1)
+        headers["Authorization"] = f"Bearer {token}"
+        status, body, _ = _read_json(_post(server._http, message, headers))
+        return status, body
+
+    server = start()
+    try:
+        persistent = server.create_agent_session("Project agent")
+        temporary = server.create_agent_session("Temporary agent")
+        ending = server.create_agent_session("Another agent")
+        persistent_token = server.agent_session_token(persistent)
+        temporary_token = server.agent_session_token(temporary)
+        ending_token = server.agent_session_token(ending)
+        server.approve_project_folder(str(first), session_id=persistent)
+        server.set_agent_session_persistent(persistent, True)
+        server.approve_project_folder(str(second), session_id=persistent)
+        server.set_working_folder(str(second), session_id=persistent)
+        server.set_agent_session_persistent(ending, True)
+        assert not server.agent_session_is_persistent(temporary)
+    finally:
+        server.stop()
+
+    server = start()
+    try:
+        assert discover(server, temporary_token)[0] == 401
+        status, body = discover(server, persistent_token)
+        assert status == 200
+        assert body["result"]["sessionId"] == persistent
+        assert server.agent_session_is_persistent(persistent)
+        assert server.project_status(persistent) == {
+            "projectRoot": str(second),
+            "projectFolders": [str(first), str(second)],
+        }
+        server.revoke_project_folder(str(second), session_id=persistent)
+        server.revoke_agent_session(ending)
+        assert discover(server, ending_token)[0] == 401
+    finally:
+        server.stop()
+
+    server = start()
+    try:
+        assert server.project_status(persistent) == {
+            "projectRoot": None,
+            "projectFolders": [str(first)],
+        }
+        assert discover(server, ending_token)[0] == 401
+        server.set_agent_session_persistent(persistent, False)
+        assert discover(server, persistent_token)[0] == 200
+    finally:
+        server.stop()
+
+    server = start()
+    try:
+        assert server.agent_sessions() == []
+        assert discover(server, persistent_token)[0] == 401
+    finally:
+        server.stop()
+
+
+def test_replaced_saved_directory_requires_a_fresh_grant(tmp_path):
+    config = tmp_path / "settings.json"
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(tmp_path)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    folder = tmp_path / "project"
+    folder.mkdir()
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        session = server.create_agent_session("Designer")
+        server.approve_project_folder(str(folder), session_id=session)
+        server.set_agent_session_persistent(session, True)
+    finally:
+        server.stop()
+
+    moved = folder.rename(tmp_path / "original")
+    folder.mkdir()
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        assert server.agent_session_is_persistent(session)
+        assert server.project_status(session) == {"projectRoot": None, "projectFolders": []}
+        assert server._agent_store.load()[0].folders == ()
+    finally:
+        server.stop()
+
+    folder.rmdir()
+    moved.rename(folder)
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        assert server.project_status(session)["projectFolders"] == []
+        server.approve_project_folder(str(folder), session_id=session)
+        assert server.project_status(session)["projectFolders"] == [str(folder)]
+    finally:
+        server.stop()

@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, replace
 from pathlib import PurePath
 
+from .agent_sessions import SavedFolder
+
 
 def path_in_root(path: str, root: str) -> bool:
     """Test containment of canonical paths, including on different Windows drives."""
@@ -37,6 +39,7 @@ class FolderGrant:
     """One approval lifetime. Reapproving the same path cannot revive old requests."""
 
     root: str
+    directory: SavedFolder | None = None
 
 
 @dataclass(frozen=True)

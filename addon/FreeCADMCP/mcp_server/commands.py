@@ -956,39 +956,132 @@ class ManageAgentSessionsCommand:
         if dialog is None:
             return
         dialog.setWindowTitle(_tr("Manage Agent Sessions"))
-        dialog.setMinimumWidth(520)
-        sessions = QtWidgets.QListWidget(dialog)
+        empty_message = QtWidgets.QLabel(_tr("No agent sessions yet."), dialog)
+        sessions = QtWidgets.QTreeWidget(dialog)
         sessions.setAccessibleName(_tr("Agent sessions"))
+        actions_column, keep_column = 1, 2
+        sessions.setHeaderLabels([_tr("Agent session"), _tr("Actions"), _tr("Keep after restart")])
+        sessions.setRootIsDecorated(False)
+        sessions.setUniformRowHeights(True)
+        header = sessions.header()
+        header.setSectionsMovable(False)
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        header.setSectionResizeMode(actions_column, QtWidgets.QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(keep_column, QtWidgets.QHeaderView.ResizeToContents)
         add = QtWidgets.QPushButton(_tr("New Session…"), dialog)
-        copy_token = QtWidgets.QPushButton(_tr("Copy Token"), dialog)
-        folders = QtWidgets.QPushButton(_tr("Manage Folders…"), dialog)
-        revoke = QtWidgets.QPushButton(_tr("Revoke Session"), dialog)
-        revoke.setToolTip(_tr("Immediately disable this token and cancel this session's work"))
+        copy_action = QtGui.QAction(_tr("Copy Token"), dialog)
+        copy_action.setShortcuts(QtGui.QKeySequence.StandardKey.Copy)
+        copy_action.setShortcutContext(QtCore.Qt.WidgetWithChildrenShortcut)
+        dialog.addAction(copy_action)
         listed_sessions = None
 
-        def selected():
-            item = sessions.currentItem()
-            return item.data(QtCore.Qt.UserRole) if item is not None else None
+        def fit_sessions(count: int) -> None:
+            empty_message.setVisible(count == 0)
+            note.setVisible(count > 0)
+            sessions.setVisible(count > 0)
+            if count:
+                height = (
+                    header.sizeHint().height()
+                    + min(count, 8) * sessions.sizeHintForRow(0)
+                    + 2 * sessions.frameWidth()
+                )
+                sessions.setFixedHeight(height)
+            else:
+                add.setFocus()
+            dialog.setMinimumWidth(520 if count else 340)
+            layout.activate()
+            dialog.adjustSize()
 
-        def update_selection(*_args):
-            for button in (copy_token, folders, revoke):
-                button.setEnabled(selected() is not None)
-            copy_token.setText(_tr("Copy Token"))
+        def row_actions(session_id, label):
+            panel = QtWidgets.QWidget(sessions)
+            controls = QtWidgets.QHBoxLayout(panel)
+            controls.setContentsMargins(3, 1, 3, 1)
+            controls.setSpacing(3)
+            for icon_name, caption, tooltip, callback in (
+                ("edit-copy", _tr("Copy Token"), _tr("Copy token for {session}"), copy),
+                (
+                    "folder-open",
+                    _tr("Manage Folders…"),
+                    _tr("Manage folders for {session}"),
+                    lambda identity: _manage_project_folders(server, identity),
+                ),
+                (
+                    "edit-delete",
+                    _tr("Revoke"),
+                    _tr("Immediately revoke the token for {session} and cancel its work"),
+                    end,
+                ),
+            ):
+                button = QtWidgets.QToolButton(panel)
+                button.setAutoRaise(True)
+                button.setFocusPolicy(QtCore.Qt.StrongFocus)
+                icon = QtGui.QIcon.fromTheme(icon_name)
+                if icon.isNull():
+                    button.setText(caption)
+                    button.setToolButtonStyle(QtCore.Qt.ToolButtonTextOnly)
+                else:
+                    button.setIcon(icon)
+                    button.setIconSize(QtCore.QSize(16, 16))
+                description = tooltip.format(session=label)
+                button.setToolTip(description)
+                button.setAccessibleName(description)
+                button.clicked.connect(
+                    lambda _checked=False, handler=callback: with_session(session_id, handler)
+                )
+                controls.addWidget(button)
+            return panel
 
         def refresh(selection=None):
             nonlocal listed_sessions
-            current = server.agent_sessions()
+            current = [
+                (session_id, label, server.agent_session_is_persistent(session_id))
+                for session_id, label in server.agent_sessions()
+            ]
             if current == listed_sessions:
                 return
-            selection = selection or selected()
+            selected = sessions.currentItem()
+            if selection is None and selected is not None:
+                selection = selected.data(0, QtCore.Qt.UserRole)
+            layout_changed = listed_sessions is None or len(current) != len(listed_sessions)
             listed_sessions = current
-            sessions.clear()
-            for session_id, label in current:
-                row = QtWidgets.QListWidgetItem(f"{label} ({session_id[:8]})", sessions)
-                row.setData(QtCore.Qt.UserRole, session_id)
-                if session_id == selection:
-                    sessions.setCurrentItem(row)
-            update_selection()
+            with QtCore.QSignalBlocker(sessions):
+                sessions.clear()
+                for session_id, label, persistent in current:
+                    row = QtWidgets.QTreeWidgetItem(sessions, [f"{label} ({session_id[:8]})"])
+                    row.setData(0, QtCore.Qt.UserRole, session_id)
+                    row.setCheckState(
+                        keep_column, QtCore.Qt.Checked if persistent else QtCore.Qt.Unchecked
+                    )
+                    row.setToolTip(0, label)
+                    panel = row_actions(session_id, label)
+                    row.setSizeHint(actions_column, panel.sizeHint())
+                    sessions.setItemWidget(row, actions_column, panel)
+                    if session_id == selection:
+                        sessions.setCurrentItem(row)
+            if layout_changed:
+                fit_sessions(len(current))
+            update_copy_action()
+
+        def persistence_changed(row, column):
+            nonlocal listed_sessions
+            if column != keep_column:
+                return
+            session_id = row.data(0, QtCore.Qt.UserRole)
+            persistent = row.checkState(keep_column) == QtCore.Qt.Checked
+            try:
+                server.set_agent_session_persistent(session_id, persistent)
+            except ToolError as exc:
+                with QtCore.QSignalBlocker(sessions):
+                    row.setCheckState(
+                        keep_column, QtCore.Qt.Unchecked if persistent else QtCore.Qt.Checked
+                    )
+                _warn(str(exc), parent=dialog)
+                return
+            listed_sessions = [
+                (identity, label, persistent if identity == session_id else checked)
+                for identity, label, checked in listed_sessions
+            ]
 
         def create():
             label, accepted = QtWidgets.QInputDialog.getText(
@@ -1000,19 +1093,25 @@ class ManageAgentSessionsCommand:
                 except ToolError as exc:
                     _warn(str(exc), parent=dialog)
 
-        def with_session(callback):
-            session_id = selected()
-            if session_id is not None:
-                try:
-                    callback(session_id)
-                except ToolError as exc:
-                    _warn(str(exc), parent=dialog)
-                    refresh()
+        def with_session(session_id, callback):
+            try:
+                callback(session_id)
+            except ToolError as exc:
+                _warn(str(exc), parent=dialog)
+                refresh()
 
         def copy(session_id):
             token = server.agent_session_token(session_id)
             QtWidgets.QApplication.clipboard().setText(token)
-            copy_token.setText(_tr("Copied"))
+            _show_status_bar(_tr("Agent token copied."))
+
+        def update_copy_action():
+            copy_action.setEnabled(bool(sessions.selectedItems()))
+
+        def copy_selected():
+            selected = sessions.selectedItems()
+            if selected:
+                with_session(selected[0].data(0, QtCore.Qt.UserRole), copy)
 
         def end(session_id):
             token = server.agent_session_token(session_id)
@@ -1022,28 +1121,29 @@ class ManageAgentSessionsCommand:
                 clipboard.clear()
             refresh()
 
-        sessions.currentItemChanged.connect(update_selection)
+        sessions.itemChanged.connect(persistence_changed)
+        sessions.itemSelectionChanged.connect(update_copy_action)
+        copy_action.triggered.connect(copy_selected)
         add.clicked.connect(create)
-        copy_token.clicked.connect(lambda: with_session(copy))
-        folders.clicked.connect(
-            lambda: with_session(lambda session_id: _manage_project_folders(server, session_id))
-        )
-        revoke.clicked.connect(lambda: with_session(end))
         close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close, parent=dialog)
         close.rejected.connect(dialog.reject)
         note = QtWidgets.QLabel(
-            _tr("Use a different token for each client. Sessions expire when the server stops."),
+            _tr(
+                "Use a different token for each client. Checked sessions keep their "
+                "credentials and folder grants after a restart."
+            ),
             dialog,
         )
         note.setWordWrap(True)
-        actions = QtWidgets.QHBoxLayout()
-        for button in (add, copy_token, folders, revoke):
-            actions.addWidget(button)
+        footer = QtWidgets.QHBoxLayout()
+        footer.addWidget(add)
+        footer.addStretch(1)
+        footer.addWidget(close)
         layout = QtWidgets.QVBoxLayout(dialog)
+        layout.addWidget(empty_message)
         layout.addWidget(note)
         layout.addWidget(sessions)
-        layout.addLayout(actions)
-        layout.addWidget(close)
+        layout.addLayout(footer)
         _show_manager_dialog(dialog, server, refresh)
 
 
