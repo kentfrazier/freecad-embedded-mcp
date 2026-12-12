@@ -38,7 +38,9 @@ Read `details.reason` first. When `details.nextTool` exists, call that tool next
    For `invalid_document_archive`, check that the model opens cleanly in FreeCAD.
    For `folder_identity_unavailable`, ask the operator to check the folder identified in FreeCAD's Report view.
    For `file_identity_unavailable`, ask the operator to check access to the requested file and to the saved files of documents open in other sessions.
-   For `project_folder_unavailable`, ask the operator to check filesystem availability. Retry when the approved folders are accessible.
+   For `project_folder_unavailable`, retry when the approved folders are accessible or use
+   `request_project_folder` to ask the operator to approve another folder. Use absolute paths
+   there until the operator selects an accessible working folder.
 
 Endpoint, modes, token, and path contract: [protocol-security.md](protocol-security.md#connection), [protocol-security.md](protocol-security.md#settings-and-path-access).
 

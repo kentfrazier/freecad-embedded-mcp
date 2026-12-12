@@ -253,7 +253,23 @@ def save_settings(settings, path=None):
         path = default_settings_path()
     normalized = _normalize_settings(settings, generate_token=False)
     with lock_profile_file(path) as directory:
+        _, previous, _ = _read_settings(path)
+        if previous["allowed_roots"] != normalized["allowed_roots"]:
+            _reconcile_roots_before_widening(
+                path, previous["allowed_roots"], normalized["allowed_roots"]
+            )
         write_profile_json(normalized, path, directory)
+
+
+def _reconcile_roots_before_widening(path, before, after):
+    """Retire excluded saved grants before the settings file drops the narrower policy."""
+    from .agent_sessions import prune_saved_folders
+    from .project_scope import path_in_root
+
+    previous = tuple(os.path.realpath(root) for root in before)
+    proposed = tuple(os.path.realpath(root) for root in after)
+    if any(not any(path_in_root(root, allowed) for allowed in previous) for root in proposed):
+        prune_saved_folders(path, previous)
 
 
 def suppress_project_trust_warning(path=None) -> None:

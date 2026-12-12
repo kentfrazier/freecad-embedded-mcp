@@ -38,7 +38,7 @@ from mcp_server.protocol import (
     META_PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSION,
 )
-from mcp_server.settings import load_settings
+from mcp_server.settings import load_settings, save_settings
 
 TOKEN = "integration-token"
 
@@ -528,6 +528,57 @@ def test_only_opted_in_sessions_and_live_grants_survive_restart(tmp_path):
         assert discover(server, persistent_token)[0] == 401
     finally:
         server.stop()
+
+
+@pytest.mark.parametrize("shared_restart", [False, True])
+def test_widening_after_stop_reconciles_saved_grants(tmp_path, shared_restart):
+    config = tmp_path / "settings.json"
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(tmp_path)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    settings = load_settings(config)
+    excluded = tmp_path / "excluded"
+    kept = tmp_path / "kept"
+    excluded.mkdir()
+    kept.mkdir()
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        identity = server.create_agent_session("Designer")
+        token = server.agent_session_token(identity).encode()
+        server.approve_project_folder(str(excluded), session_id=identity)
+        server.set_agent_session_persistent(identity, True)
+        other = ts.server_module.AgentSessionStore(config)
+        (record,) = other.load()
+        other.save([ts.server_module.replace(record, label="Changed elsewhere")])
+
+        narrowed = settings | {"allowed_roots": [str(kept)]}
+        save_settings(narrowed, config)
+        assert server.apply_settings(narrowed)["profileReloadRequired"]
+        assert other.path.exists()
+        assert other.load()[0].working_folder == str(excluded)
+    finally:
+        server.stop()
+
+    if shared_restart:
+        save_settings(narrowed | {"require_agent_sessions": False}, config)
+        shared = ts.server_module.Server(settings_path=config)
+        shared.bind()
+        try:
+            save_settings(settings | {"require_agent_sessions": False}, config)
+            assert shared.apply_settings(load_settings(config))["applied"] == ["allowed_roots"]
+        finally:
+            shared.stop()
+    save_settings(settings, config)
+    restarted = ts.server_module.Server(settings_path=config)
+    restarted.bind()
+    try:
+        assert restarted._authenticate_agent(token) == f"agent:{identity}"
+        assert restarted.project_status(identity) == {"projectRoot": None, "projectFolders": []}
+        assert restarted._agent_store.load()[0].folders == ()
+    finally:
+        restarted.stop()
 
 
 def test_replaced_saved_directory_requires_a_fresh_grant(tmp_path):

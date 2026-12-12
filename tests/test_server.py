@@ -5955,6 +5955,118 @@ def test_stale_saved_profile_does_not_block_live_root_narrowing(
         restored.stop()
 
 
+@pytest.mark.parametrize("invalidate_first", [False, True])
+def test_unverifiable_profile_with_an_external_only_grant_defers_root_pruning(
+    tmp_path, monkeypatch, invalidate_first
+):
+    config = tmp_path / "settings.json"
+    kept = tmp_path / "kept"
+    external_folder = tmp_path / "external"
+    kept.mkdir()
+    external_folder.mkdir()
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    server = server_module.Server(settings=settings, settings_path=config)
+    server._state = "running"
+    identity = server.create_agent_session("Designer")
+    server.approve_project_folder(str(kept), session_id=identity)
+    server.set_agent_session_persistent(identity, True)
+    other = server_module.AgentSessionStore(config)
+    records = other.load()
+    folder = server_module.SavedFolder.current(str(external_folder))
+    records.append(
+        server_module.SavedAgentSession("1" * 32, "External seat", "B" * 43, folder.path, (folder,))
+    )
+    other.save(records)
+    before = other.path.read_bytes()
+
+    def unavailable():
+        raise PermissionError("The profile is temporarily unreachable.")
+
+    narrowed = settings | {"allowed_roots": [str(kept)]}
+    with monkeypatch.context() as patch:
+        patch.setattr(server._agent_store, "_current_stamp", unavailable)
+        if invalidate_first:
+            server._service_actions()
+        assert server.apply_settings(narrowed)["profileReloadRequired"]
+    assert other.path.read_bytes() == before
+    assert server.settings["allowed_roots"] == narrowed["allowed_roots"]
+    with pytest.raises(protocol.ToolError, match="before widening"):
+        server.check_allowed_roots(settings)
+
+
+@pytest.mark.parametrize("failure", ["permissions", "stamp_after_save"])
+def test_known_unavailable_profile_allows_root_narrowing_before_sweep(
+    tmp_path, monkeypatch, failure
+):
+    config = tmp_path / "settings.json"
+    folder = tmp_path / "project"
+    folder.mkdir()
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    server = server_module.Server(settings=settings, settings_path=config)
+    server._state = "running"
+    identity = server.create_agent_session("Designer")
+    token = server.agent_session_token(identity).encode()
+    server.approve_project_folder(str(folder), session_id=identity)
+    store = server._agent_store
+
+    original_stamp = store._current_stamp
+
+    def stamp_after_save():
+        if store.path.exists():
+            raise PermissionError("The saved file cannot be identified.")
+        return original_stamp()
+
+    if failure == "permissions":
+        if os.name != "posix":
+            pytest.skip("POSIX profile mode bits")
+        server.set_agent_session_persistent(identity, True)
+        store.path.chmod(0o644)
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_current_stamp", stamp_after_save)
+            server.set_agent_session_persistent(identity, True)
+
+    assert server.agent_session_rows() == [(identity, "Designer", True, True)]
+    narrowed = settings | {"allowed_roots": [str(kept)]}
+    assert server.apply_settings(narrowed)["profileReloadRequired"]
+    assert server.settings["allowed_roots"] == [str(kept)]
+    assert server.agent_session_rows() == [(identity, "Designer", True, False)]
+    assert server._authenticate_agent(token) is None
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+def test_failed_grant_retirement_reports_an_application_error(tmp_path, monkeypatch, refresh):
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]},
+        settings_path=tmp_path / "settings.json",
+    )
+    server._state = "running"
+    identity = server.create_agent_session("Designer")
+    project = tmp_path / "project"
+    project.mkdir()
+    server.approve_project_folder(str(project), session_id=identity)
+    server.set_agent_session_persistent(identity, True)
+    project.rmdir()
+
+    def read_only(*_args, **_kwargs):
+        raise server_module.SettingsError("The profile is read-only.")
+
+    monkeypatch.setattr(server._agent_store, "save", read_only)
+    monkeypatch.setattr(gui_dispatch, "dispatch_to_gui", lambda *_a, **_k: pytest.fail("GUI work"))
+    principal = f"agent:{identity}"
+    inspect = validated_view("tools/call", {"name": "inspect_documents", "arguments": {}})
+    response = server.dispatch(inspect, principal, "designer")["result"]
+    assert response["isError"]
+    assert response["structuredContent"]["error"]["details"] == {"reason": "session_storage"}
+    discover = validated_view("server/discover", {"refresh": refresh})
+    response = server.dispatch(discover, principal, "designer")["result"]
+    assert response["supportedTypesDocument"] is None
+    assert response["refreshError"]["details"] == {"reason": "session_storage"}
+    assert response["sessionId"] == identity
+
+
 @pytest.mark.parametrize("persistent", [False, True])
 def test_fresh_requests_retire_a_replaced_grant_and_can_request_access_again(tmp_path, persistent):
     config = tmp_path / "settings.json"
@@ -6059,6 +6171,17 @@ def test_revocation_while_a_folder_check_is_pending_ends_admission(tmp_path, mon
             request.result(timeout=5)
 
 
+def test_replaced_folder_during_a_request_reports_project_change(named_session_pair):
+    server, ((_, folder, admitted), _) = named_session_pair
+    folder.rename(folder.with_name("original"))
+    folder.mkdir()
+
+    with pytest.raises(protocol.ToolError) as refusal:
+        server._check_project(admitted)
+    assert refusal.value.code == protocol.CONSENT_DENIED
+    assert refusal.value.details == {"reason": "project_changed"}
+
+
 def test_task_owner_can_poll_and_cancel_during_a_folder_outage(named_session_pair, monkeypatch):
     server, ((owner, folder, _), (other, _, _)) = named_session_pair
     principal = f"agent:{owner}"
@@ -6085,6 +6208,43 @@ def test_task_owner_can_poll_and_cancel_during_a_folder_outage(named_session_pai
         validated_view("subscriptions/listen", {"notifications": {}}), principal, "owner"
     )
     assert stream.events.get(timeout=0)["method"] == "notifications/subscriptions/acknowledged"
+
+
+def test_agent_can_request_a_reachable_folder_during_an_outage(named_session_pair, monkeypatch):
+    server, ((identity, unavailable, _), _) = named_session_pair
+    reachable = unavailable.with_name("reachable")
+    reachable.mkdir()
+    stat = os.stat
+
+    def intermittent(path, *args, **kwargs):
+        if os.fspath(path) == str(unavailable):
+            raise OSError(errno.EIO, "Filesystem temporarily unreachable")
+        return stat(path, *args, **kwargs)
+
+    prompts = []
+
+    def approve(_gui, directory, **_kwargs):
+        prompts.append(directory)
+        return True, False
+
+    monkeypatch.setattr(os, "stat", intermittent)
+    monkeypatch.setattr(server_module.gui_approval, "confirm_project_folder", approve)
+    _reset_dispatcher_for_tests()
+    request = validated_view(
+        "tools/call",
+        {
+            "name": "request_project_folder",
+            "arguments": {"path": str(reachable), "reason": "Continue CAD work"},
+        },
+    )
+    stream = server.dispatch(request, f"agent:{identity}", "designer")
+    result = drain_stream(stream, 2)[0]["result"]
+    assert not result.get("isError")
+    assert prompts == [str(reachable)]
+    assert server.project_status(identity)["projectFolders"] == [str(unavailable), str(reachable)]
+    assert result["structuredContent"]["projectFolders"] == [str(unavailable), str(reachable)]
+    target = str(reachable / "model.FCStd")
+    assert server.canonical_path(target, project=server._current_project(identity)) == target
 
 
 def test_first_named_grant_requires_a_usable_directory_identity(tmp_path, monkeypatch):

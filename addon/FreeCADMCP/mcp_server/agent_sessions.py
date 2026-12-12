@@ -13,18 +13,24 @@ import os
 import re
 import stat
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from enum import Enum, auto
 from pathlib import Path, PurePath
 
 from mcp_server.agent_paths import file_identity
+from mcp_server.project_scope import path_in_root
 from mcp_server.settings import SettingsError, lock_profile_file, write_profile_json
 
 MAX_AGENT_SESSIONS = 32
 _SESSION_FILENAME = "freecad_mcp_sessions.json"
 _SESSION_ID = re.compile(r"[0-9a-f]{32}")
 _SESSION_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
-_UNAVAILABLE_STAMP: tuple[int, ...] = ()
-_STALE_STAMP = (0,)
+
+
+class _ProfileStatus(Enum):
+    CURRENT = auto()
+    CHANGED = auto()
+    UNAVAILABLE = auto()
 
 
 class StaleSessionProfile(SettingsError):
@@ -153,6 +159,7 @@ class AgentSessionStore:
         self.path = Path(settings_path).with_name(_SESSION_FILENAME)
         self._stamp: tuple[int, ...] | None = None
         self._digest: bytes | None = None
+        self._status = _ProfileStatus.CURRENT
 
     def _current_stamp(self) -> tuple[int, ...] | None:
         try:
@@ -163,12 +170,17 @@ class AgentSessionStore:
     def invalidate(self) -> None:
         """Require a reload after this instance has retired its saved sessions."""
         if not self.profile_changed:
-            self._stamp = _UNAVAILABLE_STAMP
+            self._status = _ProfileStatus.UNAVAILABLE
 
     @property
     def profile_changed(self) -> bool:
         """Whether a different saved snapshot was observed during this load."""
-        return self._stamp is _STALE_STAMP
+        return self._status is _ProfileStatus.CHANGED
+
+    @property
+    def profile_unavailable(self) -> bool:
+        """Whether a read or write failure has already required a reload."""
+        return self._status is _ProfileStatus.UNAVAILABLE
 
     def is_current(self) -> bool:
         try:
@@ -180,7 +192,7 @@ class AgentSessionStore:
         """Compare contents while distinguishing a changed file from a read failure."""
         if self.profile_changed:
             return False
-        if self._stamp is _UNAVAILABLE_STAMP:
+        if self._status is _ProfileStatus.UNAVAILABLE:
             raise SettingsError("Reload saved agent sessions before updating the profile.")
         stamp = self._current_stamp()
         if stamp == self._stamp:
@@ -200,7 +212,7 @@ class AgentSessionStore:
                     raise SettingsError("Saved agent sessions changed during verification.")
                 self._stamp = stamp
                 return True
-        self._stamp = _STALE_STAMP
+        self._status = _ProfileStatus.CHANGED
         return False
 
     def _read_profile(self) -> tuple[object, tuple[int, ...]]:
@@ -221,6 +233,7 @@ class AgentSessionStore:
             except FileNotFoundError:
                 self._stamp = None
                 self._digest = None
+                self._status = _ProfileStatus.CURRENT
                 return []
             except (ValueError, RecursionError):
                 raise _invalid(self.path) from None
@@ -247,6 +260,7 @@ class AgentSessionStore:
                     raise _invalid(self.path)
             self._digest = _profile_digest(raw)
             self._stamp = stamp
+            self._status = _ProfileStatus.CURRENT
             return sessions
 
     def save(
@@ -291,11 +305,38 @@ class AgentSessionStore:
                 # An unavailable stamp blocks future authentication and writes
                 # until this profile is loaded again.
                 try:
-                    self._stamp = self._current_stamp() or _UNAVAILABLE_STAMP
+                    self._stamp = self._current_stamp()
                 except OSError:
-                    self._stamp = _UNAVAILABLE_STAMP
+                    self._stamp = None
+                if self._stamp is None:
+                    self._status = _ProfileStatus.UNAVAILABLE
         except SettingsError:
             # Lock cleanup can fail after the durable replacement. The caller
             # still needs to publish the state of the committed file.
             if not committed:
                 raise
+
+
+def prune_saved_folders(settings_path: str, allowed_roots: tuple[str, ...]) -> None:
+    """Apply the old root policy before replacing it with a wider one."""
+    store = AgentSessionStore(settings_path)
+    try:
+        store.path.stat()
+    except FileNotFoundError:
+        return
+    saved = store.load()
+    updated = []
+    for session in saved:
+        folders = tuple(
+            folder
+            for folder in session.folders
+            if any(path_in_root(folder.path, root) for root in allowed_roots)
+        )
+        working = (
+            session.working_folder
+            if any(folder.path == session.working_folder for folder in folders)
+            else None
+        )
+        updated.append(replace(session, folders=folders, working_folder=working))
+    if updated != saved:
+        store.save(updated)

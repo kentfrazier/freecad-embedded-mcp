@@ -564,6 +564,12 @@ class _ProjectVisibility:
     roots: _AllowedRoots
 
 
+@dataclass(frozen=True)
+class _CheckedFolders:
+    available: tuple[_FolderGrant, ...]
+    unavailable: tuple[_FolderGrant, ...]
+
+
 def _working_folder_required(message: str, *, path: str | None = None) -> ToolError:
     details = {"reason": "working_folder_required", "nextAction": "select_working_folder"}
     if path is not None:
@@ -1306,7 +1312,9 @@ class Server:
         try:
             self._agent_store.save(list(saved.values()), before_replace=check_commit)
         except SettingsError as exc:
-            if defer_on_stale and isinstance(exc, StaleSessionProfile):
+            if defer_on_stale and (
+                isinstance(exc, StaleSessionProfile) or self._agent_store.profile_unavailable
+            ):
                 return False
             raise ToolError(
                 VALIDATION_FAILED,
@@ -1462,6 +1470,8 @@ class Server:
                     try:
                         self._change_project(project)
                     except ToolError as exc:
+                        if (exc.details or {}).get("reason") == "session_storage":
+                            raise
                         raise ProtocolError(INVALID_REQUEST, exc.message, exc.details) from exc
                 self._publish_documents_updated(session_id)
             return project
@@ -1469,18 +1479,9 @@ class Server:
     @staticmethod
     def _revalidate_session_folders(project: _ProjectScope) -> _ProjectScope:
         """Retire missing or replaced approvals and retain inaccessible ones."""
-        folders = []
-        for grant in project.folders:
-            try:
-                if (
-                    grant.directory is not None
-                    and SavedFolder.inspect(grant.root) != grant.directory
-                ):
-                    continue
-            except OSError:
-                pass
-            folders.append(grant)
-        return project.with_folders(tuple(folders))
+        checked = Server._check_directory_identities(project)
+        retained = set(checked.available) | set(checked.unavailable)
+        return project.with_folders(tuple(grant for grant in project.folders if grant in retained))
 
     def _current_project(self, session_id: str | None) -> _ProjectScope:
         if session_id is not None:
@@ -1524,14 +1525,29 @@ class Server:
     def _project_contains(self, path: str, project: _ProjectScope) -> bool:
         return any(path_in_root(path, grant.root) for grant in self._retained_folders(project))
 
-    def _verify_project_folders(self, project: _ProjectScope) -> tuple[_FolderGrant, ...]:
+    @staticmethod
+    def _check_directory_identities(project: _ProjectScope) -> _CheckedFolders:
+        available, unavailable = [], []
+        for grant in project.folders:
+            try:
+                if grant.directory is None or SavedFolder.inspect(grant.root) == grant.directory:
+                    available.append(grant)
+            except OSError:
+                unavailable.append(grant)
+        return _CheckedFolders(tuple(available), tuple(unavailable))
+
+    def _verify_project_folders(self, project: _ProjectScope) -> _CheckedFolders:
         """Read file identities before taking locks to compare approval lifetimes."""
         if project.session_id is not None and self._live_agent_session(project.session_id) is None:
             raise ToolError(CONSENT_DENIED, "The agent session is no longer available.")
-        return project.retained_folders(project)
+        return self._check_directory_identities(project)
 
     def _check_project(
-        self, project: _ProjectScope, verified: tuple[_FolderGrant, ...] | None = None
+        self,
+        project: _ProjectScope,
+        verified: _CheckedFolders | None = None,
+        *,
+        allow_unavailable: bool = False,
     ) -> None:
         """Fail a request once it has lost its entire admitted scope."""
         if verified is None:
@@ -1540,10 +1556,10 @@ class Server:
             session = self._require_agent_session(project.session_id)
             if session.revoked.is_set():
                 raise ToolError(CONSENT_DENIED, "The agent session has ended.")
-        if not self._request_project_is_valid(project, verified):
-            if project.folders and project.active_approvals(
-                self._current_project(project.session_id)
-            ):
+        if not self._request_project_is_valid(project, verified.available):
+            if verified.unavailable and self._retained_folders(project, verified.unavailable):
+                if allow_unavailable:
+                    return
                 raise ToolError(
                     PATH_NOT_ALLOWED,
                     "The approved project folders are unavailable.",
@@ -2284,7 +2300,15 @@ class Server:
         }:
             project = self._project_for_principal(principal, verify_folders=False)
         else:
-            project = self._project_for_principal(principal)
+            try:
+                project = self._project_for_principal(principal)
+            except ToolError as exc:
+                if method == "tools/call":
+                    return _rpc_result(validated["id"], self._error_result(exc))
+                if method == "server/discover":
+                    project = self._project_for_principal(principal, verify_folders=False)
+                    return self._dispatch_discover(validated, project, admission_error=exc)
+                raise ProtocolError(INVALID_REQUEST, exc.message, exc.details) from exc
         if method == "server/discover":
             return self._dispatch_discover(validated, project)
         if method == "tools/list":
@@ -2307,7 +2331,9 @@ class Server:
 
     # -- discovery / tools list (GUI independent, cached responses) ------
 
-    def _dispatch_discover(self, validated: dict, project: _ProjectScope) -> dict:
+    def _dispatch_discover(
+        self, validated: dict, project: _ProjectScope, *, admission_error: ToolError | None = None
+    ) -> dict:
         """Answer ``server/discover`` from the cache or a GUI refresh when requested."""
         params = validated.get("params") or {}
         unknown = set(params) - {"refresh", "document", "_meta"}
@@ -2336,26 +2362,23 @@ class Server:
                     )
                 ),
             )
-        if refresh is not True:
-            # GUI-independent: the latest successful immutable cache.
-            payload = self._discover_payload(self._capability_snapshot(project), None)
-            self._add_session_metadata(payload, project)
-            return _with_caching(
-                _rpc_result(validated["id"], complete_result(payload)),
-                CACHE_PRIVATE,
-            )
-        snapshot, refresh_error = self._refresh_capabilities(document, project=project)
-        if refresh_error is None:
-            payload = self._discover_payload(snapshot, None)
-            self._add_session_metadata(payload, project)
-            # Live document data: ttl 0, private scope.
-            return _with_caching(
-                _rpc_result(validated["id"], complete_result(payload)),
-                CACHE_PRIVATE,
-            )
-        payload = self._discover_payload(self._capability_snapshot(project), refresh_error)
+        if admission_error is not None:
+            snapshot = self._without_document_types(self._static_capabilities or {})
+            refresh_error = {
+                "code": admission_error.code,
+                "message": admission_error.message,
+                "details": admission_error.details,
+            }
+        elif refresh:
+            snapshot, refresh_error = self._refresh_capabilities(document, project=project)
+            if refresh_error is not None:
+                snapshot = self._capability_snapshot(project)
+        else:
+            snapshot, refresh_error = self._capability_snapshot(project), None
+        payload = self._discover_payload(snapshot, refresh_error)
         self._add_session_metadata(payload, project)
-        payload["gui"] = _gui_health_snapshot()
+        if refresh_error is not None:
+            payload["gui"] = _gui_health_snapshot()
         return _with_caching(_rpc_result(validated["id"], complete_result(payload)), CACHE_PRIVATE)
 
     def _discover_payload(self, snapshot: dict, refresh_error: dict | None) -> dict:
@@ -2484,7 +2507,7 @@ class Server:
         self,
         project: _ProjectScope,
         roots: _AllowedRoots,
-        verified: tuple[_FolderGrant, ...] | None = None,
+        verified: _CheckedFolders | None = None,
     ) -> _ProjectVisibility:
         if verified is None:
             verified = self._verify_project_folders(project)
@@ -2495,14 +2518,14 @@ class Server:
                 "Allowed roots changed. Retry the request.",
                 {"reason": "project_changed"},
             )
-        return self._project_visibility(project, roots, verified)
+        return self._project_visibility(project, roots, verified.available)
 
     def _require_unchanged_visibility(
         self,
         project: _ProjectScope,
         visibility: _ProjectVisibility,
         roots: _AllowedRoots,
-        verified: tuple[_FolderGrant, ...] | None = None,
+        verified: _CheckedFolders | None = None,
     ) -> None:
         if self._checked_project_visibility(project, roots, verified) != visibility:
             raise ToolError(
@@ -2584,7 +2607,7 @@ class Server:
         project: _ProjectScope,
         roots: _AllowedRoots,
         source_visible: bool,
-        verified: tuple[_FolderGrant, ...],
+        verified: _CheckedFolders,
     ) -> None:
         """Check a verified source and scope while the state lock is held."""
         self._require_unchanged_visibility(project, probe.visibility, roots, verified)
@@ -2614,7 +2637,9 @@ class Server:
         snapshot = copy.deepcopy(probe.snapshot)
         verified = self._verify_project_folders(project)
         current = self._current_project(project.session_id)
-        current_verified = verified if current is project else current.retained_folders(current)
+        current_verified = (
+            verified.available if current is project else current.retained_folders(current)
+        )
         with self._state_lock, self._capabilities_lock:
             if self._bound and self._state != "running":
                 raise ToolError(
@@ -2717,9 +2742,9 @@ class Server:
                 or (update is not None and update[1])
                 or not source_visible
                 or session.revoked.is_set()
-                or not self._request_project_is_valid(project, verified)
+                or not self._request_project_is_valid(project, verified.available)
                 or roots.configured != self._configured_roots()
-                or self._project_visibility(project, roots, verified) != probe.visibility
+                or self._project_visibility(project, roots, verified.available) != probe.visibility
             ):
                 snapshot = self._without_document_types(snapshot)
         return copy.deepcopy(snapshot)
@@ -2845,9 +2870,10 @@ class Server:
         session_id = admitted.session_id
         verified = self._verify_project_folders(admitted)
         with self._state_lock:
-            self._check_project(admitted, verified)
+            # Nominating a new folder does not use any existing grant.
+            self._check_project(admitted, verified, allow_unavailable=True)
             self._check_approval_active(ctx.operation)
-            folders = self._retained_folders(admitted, verified)
+            folders = self._retained_folders(admitted, verified.available)
             covered = any(path_in_root(directory, grant.root) for grant in folders)
             if not covered:
                 self._check_project_change(session_id, ctx.operation, admitted)
@@ -3165,7 +3191,7 @@ class Server:
     ) -> None:
         """Check the active grant or GUI decision against the current target."""
         project = ctx.project
-        self._check_project(project)
+        self._check_project(project, allow_unavailable=name == "request_project_folder")
         if name == "new_document" and project.session_id is not None and not project.folders:
             raise ToolError(PATH_NOT_ALLOWED, "Request approval for a project folder first.")
         if target is None or not target.get("requires_consent"):
@@ -3244,7 +3270,9 @@ class Server:
         # an admitted operation missing from the registry.
         with self._state_lock:
             if project is not None:
-                self._check_project(project, verified)
+                self._check_project(
+                    project, verified, allow_unavailable=name == "request_project_folder"
+                )
             if self._bound and self._state != "running":
                 raise ToolError(
                     SERVER_BUSY,
@@ -4519,11 +4547,7 @@ class Server:
                 elif saved_changes:
                     saved = self._save_agent_sessions(changed, defer_on_stale=True)
                     profile_reload_required = profile_reload_required or not saved
-                elif (
-                    self._agent_store is not None
-                    and not self._agent_store.is_current()
-                    and self._agent_store.profile_changed
-                ):
+                elif self._agent_store is not None and not self._agent_store.is_current():
                     # Another instance may have saved grants absent from our live snapshot.
                     previous_roots = self._resolve_roots(old.get("allowed_roots") or ())
                     profile_reload_required = profile_reload_required or any(
