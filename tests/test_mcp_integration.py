@@ -39,6 +39,7 @@ from mcp_server.protocol import (
     SUPPORTED_PROTOCOL_VERSION,
 )
 from mcp_server.settings import load_settings, save_settings
+from mcp_server.tools.fem import _create_working_directory
 
 TOKEN = "integration-token"
 
@@ -755,6 +756,34 @@ def test_moved_recorded_root_requires_an_explicit_new_boundary(tmp_path):
         }
     finally:
         restored.stop()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_shared_fem_scratch_respects_recorded_root_boundaries(tmp_path, fallback):
+    original = tmp_path / "original"
+    original.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    roots = [str(original), str(other)] if fallback else [str(original)]
+    server = ts.server_module.Server(
+        settings={"allowed_roots": roots, "allowed_roots_resolved": True}
+    )
+    ctx = ts.server_module._ProjectContext(server, server._project)
+    moved = original.rename(tmp_path / "moved")
+    try:
+        original.symlink_to(moved, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks are unavailable")
+
+    if fallback:
+        scratch = _create_working_directory(ctx, ctx.require_working_folder())
+        assert Path(scratch).parent == other
+        ctx.check_fem_working_directory(scratch)
+    else:
+        with pytest.raises(ts.protocol.ToolError) as exc:
+            _create_working_directory(ctx, ctx.require_working_folder())
+        assert exc.value.code == ts.protocol.PATH_NOT_ALLOWED
+    assert not list(moved.iterdir())
 
 
 def test_replaced_saved_directory_requires_a_fresh_grant(tmp_path):

@@ -176,6 +176,9 @@ class FakeCtx:
     def require_working_folder(self) -> str | None:
         return self.project_root
 
+    def fem_scratch_roots(self) -> tuple[str, ...]:
+        return tuple(self.settings["allowed_roots"])
+
     def check_fem_working_directory(self, path: str) -> None:
         if not any(Path(path).is_relative_to(root) for root in self.settings["allowed_roots"]):
             raise ToolError("PATH_NOT_ALLOWED", "The scratch directory is no longer allowed.")

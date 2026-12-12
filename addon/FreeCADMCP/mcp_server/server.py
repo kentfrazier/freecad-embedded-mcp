@@ -694,6 +694,10 @@ class _ProjectContext:
         self._server._check_project(self.project)
         self._server.canonical_path(path, project=self.project, recovery=False)
 
+    def fem_scratch_roots(self) -> tuple[str, ...]:
+        """Use the live file policy when choosing a shared-mode FEM scratch root."""
+        return self._server._capture_allowed_roots().resolved
+
     def require_document(self, name: str) -> Any:
         doc = self._server.require_document(name, project=self.project)
         if self.project_restricted:
