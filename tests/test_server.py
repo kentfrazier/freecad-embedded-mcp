@@ -5158,7 +5158,7 @@ def test_close_and_flush_rejects_stale_identity_and_preserves_generation(named_s
     FC_STATE["documents"][old.Name] = old
     observer.slotCreatedDocument(old)
     server.claim_opened_document(old, scope)
-    # A reset followed by the reopen callbacks must fall below this baseline.
+    # Advance the generation enough to detect a reset across reopening.
     observer.slotBeforeRecomputeDocument(old)
     observer.slotRecomputedDocument(old)
     previous_generation = server.document_generation(old)
