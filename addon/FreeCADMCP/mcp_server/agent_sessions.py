@@ -24,6 +24,7 @@ _SESSION_FILENAME = "freecad_mcp_sessions.json"
 _SESSION_ID = re.compile(r"[0-9a-f]{32}")
 _SESSION_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 _UNAVAILABLE_STAMP: tuple[int, ...] = ()
+_STALE_STAMP = (0,)
 
 
 class StaleSessionProfile(SettingsError):
@@ -161,26 +162,46 @@ class AgentSessionStore:
 
     def invalidate(self) -> None:
         """Require a reload after this instance has retired its saved sessions."""
-        self._stamp = _UNAVAILABLE_STAMP
+        if not self.profile_changed:
+            self._stamp = _UNAVAILABLE_STAMP
+
+    @property
+    def profile_changed(self) -> bool:
+        """Whether a different saved snapshot was observed during this load."""
+        return self._stamp is _STALE_STAMP
 
     def is_current(self) -> bool:
         try:
-            stamp = self._current_stamp()
-            if stamp == self._stamp:
-                return True
-            if stamp is None or self._digest is None or self._stamp == _UNAVAILABLE_STAMP:
-                return False
-            # A touch or atomic copy of the same private contents is harmless.
-            raw, stamp = self._read_profile()
-            if _profile_digest(raw) != self._digest or stamp != self._current_stamp():
-                return False
-            self._stamp = stamp
+            return self._check_current()
+        except (OSError, SettingsError):
+            return False
+
+    def _check_current(self) -> bool:
+        """Compare contents while distinguishing a changed file from a read failure."""
+        if self.profile_changed:
+            return False
+        if self._stamp is _UNAVAILABLE_STAMP:
+            raise SettingsError("Reload saved agent sessions before updating the profile.")
+        stamp = self._current_stamp()
+        if stamp == self._stamp:
             return True
-        except SettingsError:
-            self._stamp = _UNAVAILABLE_STAMP
-            return False
-        except (OSError, ValueError, RecursionError):
-            return False
+        if stamp is not None and self._digest is not None:
+            # A touch or atomic copy of the same private contents is harmless.
+            try:
+                raw, stamp = self._read_profile()
+                digest = _profile_digest(raw)
+            except SettingsError:
+                self.invalidate()
+                raise
+            except (FileNotFoundError, ValueError, RecursionError):
+                digest = None
+            if digest == self._digest:
+                if stamp != self._current_stamp():
+                    raise SettingsError("Saved agent sessions changed during verification.")
+                self._stamp = stamp
+                return True
+        self._stamp = _STALE_STAMP
+        return False
 
     def _read_profile(self) -> tuple[object, tuple[int, ...]]:
         with self.path.open(encoding="utf-8") as handle:
@@ -254,7 +275,7 @@ class AgentSessionStore:
         committed = False
         try:
             with lock_profile_file(self.path, label="saved sessions file") as directory:
-                if not self.is_current():
+                if not self._check_current():
                     raise StaleSessionProfile(
                         "Saved agent sessions changed. Restart the MCP server."
                     )

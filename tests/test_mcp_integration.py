@@ -452,9 +452,10 @@ def test_only_opted_in_sessions_and_live_grants_survive_restart(tmp_path):
         json.dumps({"port": 0, "allowed_roots": [str(tmp_path)], "require_agent_sessions": True}),
         encoding="utf-8",
     )
-    first, second = tmp_path / "first", tmp_path / "second"
+    first, second, third = tmp_path / "first", tmp_path / "second", tmp_path / "third"
     first.mkdir()
     second.mkdir()
+    third.mkdir()
 
     def start():
         server = ts.server_module.Server(settings_path=config)
@@ -479,6 +480,7 @@ def test_only_opted_in_sessions_and_live_grants_survive_restart(tmp_path):
         server.set_agent_session_persistent(persistent, True)
         server.approve_project_folder(str(second), session_id=persistent)
         server.set_working_folder(str(second), session_id=persistent)
+        server.approve_project_folder(str(third), session_id=ending)
         server.set_agent_session_persistent(ending, True)
         assert not server.agent_session_is_persistent(temporary)
     finally:
@@ -495,6 +497,13 @@ def test_only_opted_in_sessions_and_live_grants_survive_restart(tmp_path):
             "projectRoot": str(second),
             "projectFolders": [str(first), str(second)],
         }
+        assert server.project_status(ending) == {
+            "projectRoot": str(third),
+            "projectFolders": [str(third)],
+        }
+        stored = {record.session_id: record for record in server._agent_store.load()}
+        assert [folder.path for folder in stored[persistent].folders] == [str(first), str(second)]
+        assert [folder.path for folder in stored[ending].folders] == [str(third)]
         server.revoke_project_folder(str(second), session_id=persistent)
         server.revoke_agent_session(ending)
         assert discover(server, ending_token)[0] == 401

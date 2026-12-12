@@ -941,6 +941,7 @@ class Server:
             else None
         )
         self._settings_lock = threading.Lock()
+        self._pending_grant_prune_roots: tuple[str, ...] | None = None
         self._http: McpHTTPServer | None = None
         self._observer: _DocumentObserver | None = None
         self._observer_registered = False
@@ -1437,7 +1438,9 @@ class Server:
             session = self._agent_sessions.get(_agent_id(principal))
             return self._state == "running" and session is not None and not session.revoked.is_set()
 
-    def _project_for_principal(self, principal: str) -> _ProjectScope:
+    def _project_for_principal(
+        self, principal: str, *, verify_folders: bool = True
+    ) -> _ProjectScope:
         if not self.require_agent_sessions:
             return self._project
         session_id = _agent_id(principal)
@@ -1446,12 +1449,16 @@ class Server:
             if session is None:
                 raise ProtocolError(INVALID_REQUEST, "The agent session has ended.")
             current = session.project
+            if not verify_folders:
+                return current
             project, available = self._revalidate_session_folders(current)
             if project is not current:
                 with self._project_changes_lock:
                     with self._state_lock:
                         if self._agent_sessions.get(session_id) is not session:
                             continue
+                        if session.revoked.is_set():
+                            raise ProtocolError(INVALID_REQUEST, "The agent session has ended.")
                     try:
                         self._change_project(project)
                     except ToolError as exc:
@@ -2267,8 +2274,11 @@ class Server:
         failures (those are complete isError results); raises
         :class:`ProtocolError` for protocol-level failures only."""
 
-        project = self._project_for_principal(principal)
         method = validated["method"]
+        if method == "tasks/cancel":
+            self._project_for_principal(principal, verify_folders=False)
+            return self._dispatch_tasks_cancel(validated, principal)
+        project = self._project_for_principal(principal)
         if method == "server/discover":
             return self._dispatch_discover(validated, project)
         if method == "tools/list":
@@ -2279,8 +2289,6 @@ class Server:
             return self._dispatch_tasks_get(validated, principal)
         if method == "tasks/update":
             return self._dispatch_tasks_update(validated, principal)
-        if method == "tasks/cancel":
-            return self._dispatch_tasks_cancel(validated, principal)
         if method == "subscriptions/listen":
             return self._dispatch_listen(validated, principal, connection_id, project=project)
         if method == "resources/list":
@@ -2450,8 +2458,11 @@ class Server:
     def _capture_allowed_roots(self) -> _AllowedRoots:
         """Read effective root destinations before taking server state locks."""
         configured = self._configured_roots()
-        resolved = tuple(os.path.realpath(os.path.expanduser(root)) for root in configured)
-        return _AllowedRoots(configured, resolved)
+        return _AllowedRoots(configured, self._resolve_roots(configured))
+
+    @staticmethod
+    def _resolve_roots(configured: Iterable[str]) -> tuple[str, ...]:
+        return tuple(os.path.realpath(os.path.expanduser(root)) for root in configured)
 
     def _project_visibility(
         self,
@@ -4252,8 +4263,8 @@ class Server:
                         ) from exc
                     raise SettingsError(exc.message) from exc
                 grants.append(_FolderGrant(folder.path, folder))
-            roots = [grant.root for grant in grants]
-            working = session.working_folder if session.working_folder in roots else None
+            grant_paths = {grant.root for grant in grants}
+            working = session.working_folder if session.working_folder in grant_paths else None
             self._agent_sessions[session.session_id] = _AgentSession(
                 session.label,
                 session.token,
@@ -4306,6 +4317,7 @@ class Server:
             self._unwind()
             raise
         with self._state_lock:
+            self._pending_grant_prune_roots = None
             self._state = "running"
             self._bound = True
 
@@ -4427,6 +4439,24 @@ class Server:
 
         return frozenset(name for name in self._definitions if self._tool_enabled(name))
 
+    def check_allowed_roots(self, settings: Mapping[str, Any]) -> None:
+        """Validate the next roots before the settings dialog saves them."""
+        if self._pending_grant_prune_roots is not None:
+            self._check_pending_grant_prune(
+                self._resolve_roots(settings.get("allowed_roots") or ())
+            )
+
+    def _check_pending_grant_prune(self, roots: tuple[str, ...]) -> None:
+        pending = self._pending_grant_prune_roots
+        if pending is not None and any(
+            not any(path_in_root(root, narrowed) for narrowed in pending) for root in roots
+        ):
+            raise ToolError(
+                CONSENT_DENIED,
+                "Restart the MCP server to retire saved grants before widening allowed roots.",
+                {"reason": "profile_reload_required"},
+            )
+
     def apply_settings(self, new_settings: Mapping[str, Any]) -> dict:
         """Adopt saved settings on the GUI thread and report pending restart changes.
 
@@ -4439,8 +4469,8 @@ class Server:
         per tier as ``{"applied": [...], "restartRequired": [...]}``.
         """
 
-        profile_reload_required = False
         with self._settings_lock, self._project_changes_lock:
+            profile_reload_required = self._pending_grant_prune_roots is not None
             old = self.settings
             active = dict(new_settings)
             # Bind-time transport values stay active until a restart.
@@ -4468,26 +4498,35 @@ class Server:
                         active.pop(key, None)
             roots_changed = old.get("allowed_roots") != active.get("allowed_roots")
             roots = (
-                tuple(
-                    os.path.realpath(os.path.expanduser(root))
-                    for root in active.get("allowed_roots") or ()
-                )
-                if roots_changed
+                self._resolve_roots(active.get("allowed_roots") or ())
+                if roots_changed or profile_reload_required
                 else ()
             )
+            self._check_pending_grant_prune(roots)
             if roots_changed:
                 old_project, pruned_project, changed = self._scopes_within_roots(roots)
                 saved_changes = [session for session in changed.values() if session.persistent]
                 if saved_changes and all(session.revoked.is_set() for session in saved_changes):
                     profile_reload_required = True
                 elif saved_changes:
-                    profile_reload_required = not self._save_agent_sessions(
-                        changed, defer_on_stale=True
+                    saved = self._save_agent_sessions(changed, defer_on_stale=True)
+                    profile_reload_required = profile_reload_required or not saved
+                elif (
+                    self._agent_store is not None
+                    and not self._agent_store.is_current()
+                    and self._agent_store.profile_changed
+                ):
+                    # Another instance may have saved grants absent from our live snapshot.
+                    previous_roots = self._resolve_roots(old.get("allowed_roots") or ())
+                    profile_reload_required = profile_reload_required or any(
+                        not any(path_in_root(root, new) for new in roots) for root in previous_roots
                     )
             with self._state_lock, self._ops_lock:
                 previous = self._enabled_tool_names()
                 self.settings = active
                 if roots_changed:
+                    if profile_reload_required:
+                        self._pending_grant_prune_roots = roots
                     # Stop can clear the current scopes while a disk write is pending.
                     for session_id, session in changed.items():
                         if session_id in self._agent_sessions:

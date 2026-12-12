@@ -1326,7 +1326,13 @@ class MCPSettingsCommand:
                 saved["token"] = secrets.token_urlsafe(32)
                 token_generated = True
             try:
+                running = mcp_server_module.get_server()
+                if running is not None:
+                    running.check_allowed_roots(saved)
                 save_settings(saved)
+            except ToolError as exc:
+                _warn(str(exc), parent=dialog)
+                return
             except SettingsError as exc:
                 _report_error(f"[MCP] Cannot save settings: {exc}")
                 _warn(f"Saving the settings failed:\n{exc}\nSettings are unchanged.")

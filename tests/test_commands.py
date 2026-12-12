@@ -590,6 +590,24 @@ def test_settings_dialog_reports_live_failure_and_keeps_saved_edits(monkeypatch,
     assert any("A bearer token was generated" in message for message in ts.FakeConsole.messages)
 
 
+def test_settings_dialog_checks_pending_grant_prune_before_saving(monkeypatch, tmp_path):
+    server = server_module.Server(settings={"require_agent_sessions": True})
+    server._state = "running"
+    server._pending_grant_prune_roots = (str(tmp_path / "kept"),)
+    monkeypatch.setattr(server_module, "_server", server)
+    monkeypatch.setattr(
+        commands, "load_settings", lambda: dict(SAVED_SETTINGS, allowed_roots=[str(tmp_path)])
+    )
+    monkeypatch.setattr(
+        commands, "save_settings", lambda _saved: pytest.fail("unsafe root widening")
+    )
+    FakeWidget.auto_accept = True
+
+    commands.MCPSettingsCommand().Activated()
+
+    assert "Restart the MCP server" in FakeMessageBox.warnings[-1][2]
+
+
 @pytest.mark.parametrize(
     "field,value",
     [("allowed_ips", "not-an-ip"), ("allowed_roots", [])],
