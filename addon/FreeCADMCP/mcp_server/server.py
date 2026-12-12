@@ -1248,7 +1248,7 @@ class Server:
 
     # -- Named agent credentials and project grants ------------------------
 
-    def _check_agent_session_admission(self, label: str) -> None:
+    def _check_agent_session_admission(self, label: str, *, enrollment: bool = False) -> None:
         """Check session creation under the server state lock."""
         if not 1 <= len(label) <= 80:
             raise ToolError(VALIDATION_FAILED, "Enter a session name of 1 to 80 characters.")
@@ -1260,6 +1260,8 @@ class Server:
             session.label.casefold() == label.casefold()
             for session in self._agent_sessions.values()
         ):
+            if not enrollment:
+                raise ToolError(VALIDATION_FAILED, "Use a distinct name for each agent session.")
             raise ToolError(
                 VALIDATION_FAILED,
                 "A session already has this name. Verify it is the session you requested before "
@@ -1299,7 +1301,7 @@ class Server:
             self._project_changes_lock if approved_folder is not None else nullcontext()
         )
         with project_change, self._state_lock, self._ops_lock:
-            self._check_agent_session_admission(label)
+            self._check_agent_session_admission(label, enrollment=approved_operation is not None)
             session_id = uuid.uuid4().hex
             project = _ProjectScope(session_id=session_id)
             if approved_folder is not None:
@@ -3029,15 +3031,26 @@ class Server:
             try:
                 directory = self.project_folder(path)
             except ToolError as exc:
-                # The enrollment credential does not convey folder access.
+                # Give recovery guidance without exposing the resolved path.
+                if exc.code == PATH_NOT_ALLOWED:
+                    raise ToolError(
+                        PATH_NOT_ALLOWED,
+                        "Choose a project folder inside Allowed roots in FreeCAD MCP Settings.",
+                        {
+                            "reason": "project_folder_outside_allowed_roots",
+                            "nextAction": "select_allowed_project_folder",
+                        },
+                    ) from None
                 raise ToolError(
-                    exc.code, "The requested project folder is not available for approval."
+                    exc.code,
+                    "Choose an existing project folder that FreeCAD can access.",
+                    {"reason": "project_folder_unavailable", "nextAction": "check_project_folder"},
                 ) from None
             folder = SavedFolder.current(directory)
             if folder is None:
                 raise ToolError(VALIDATION_FAILED, "The project folder is no longer available.")
         with self._state_lock:
-            self._check_agent_session_admission(label)
+            self._check_agent_session_admission(label, enrollment=True)
         if folder is not None:
             self.check_project_folder_available(folder.path, None)
         approved, suppress_warning = gui_approval.confirm_agent_session(

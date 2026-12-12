@@ -1016,6 +1016,8 @@ def test_profile_token_can_request_only_a_locally_approved_temporary_session(tmp
         assert "org.freecad-mcp/sessionToken" not in retry["_meta"]
         full = _read_sse(call({**args, "label": "Another session"}))[-1]["result"]
         assert full["structuredContent"]["error"]["code"] == "SERVER_BUSY"
+        with pytest.raises(ts.protocol.ToolError, match="Use a distinct name"):
+            server.create_agent_session(args["label"])
         assert len(prompts) == 2
 
         _, listed, _ = _read_json(post("tools/list", credential=token))
@@ -1173,6 +1175,7 @@ def test_legacy_enrollment_metadata_and_credential_scope(tmp_path, monkeypatch, 
         "replaced",
         "overlapping",
         "redirected",
+        "redirected_after",
         "cancelled",
         "new_grant",
         "removed_grant",
@@ -1189,13 +1192,16 @@ def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeyp
     project = workspace / "project"
     project.mkdir(parents=True)
     outside = tmp_path / "other"
-    if decision == "redirected":
-        project.rmdir()
+    if decision in {"redirected", "redirected_after"}:
         outside.mkdir()
+        redirect = workspace / "redirect"
         try:
-            project.symlink_to(outside, target_is_directory=True)
+            redirect.symlink_to(outside, target_is_directory=True)
         except OSError:
             pytest.skip("Directory symlinks are unavailable")
+        if decision == "redirected":
+            project.rmdir()
+            redirect.rename(project)
     server = ts.server_module.Server(settings_path=config)
     server.bind()
     waker = ts._reset_dispatcher_for_tests()
@@ -1231,6 +1237,9 @@ def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeyp
         if decision == "replaced":
             project.rename(workspace / "original-project")
             project.mkdir()
+        if decision == "redirected_after":
+            project.rmdir()
+            redirect.rename(project)
         if decision == "cancelled":
             cancel_event.set()
         return decision != "decline", False
@@ -1253,7 +1262,12 @@ def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeyp
             profile_token,
         )
         if decision == "redirected":
-            assert result["structuredContent"]["error"]["code"] == "PATH_NOT_ALLOWED"
+            error = result["structuredContent"]["error"]
+            assert error["code"] == "PATH_NOT_ALLOWED"
+            assert error["details"] == {
+                "reason": "project_folder_outside_allowed_roots",
+                "nextAction": "select_allowed_project_folder",
+            }
             assert str(outside) not in repr(result)
             assert not prompts and not server.agent_sessions()
             return
@@ -1265,6 +1279,7 @@ def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeyp
                 == {
                     "decline": "declined",
                     "replaced": "folder_target_changed",
+                    "redirected_after": "folder_target_changed",
                     "overlapping": "project_overlap",
                     "cancelled": "cancelled",
                     "new_grant": "project_changed",
@@ -1272,6 +1287,8 @@ def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeyp
                 }[decision]
             )
             assert server.agent_sessions() == before
+            if decision == "redirected_after":
+                assert str(outside) not in repr(result)
             assert "org.freecad-mcp/sessionToken" not in result["_meta"]
             if decision == "overlapping":
                 assert not prompts
