@@ -581,6 +581,95 @@ def test_widening_after_stop_reconciles_saved_grants(tmp_path, shared_restart):
         restarted.stop()
 
 
+def test_widening_reports_when_reconciliation_invalidates_live_saved_sessions(
+    tmp_path, monkeypatch
+):
+    config = tmp_path / "settings.json"
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(tmp_path)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    settings = load_settings(config)
+    excluded = tmp_path / "excluded"
+    kept = tmp_path / "kept"
+    excluded.mkdir()
+    kept.mkdir()
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        identity = server.create_agent_session("Designer")
+        token = server.agent_session_token(identity).encode()
+        server.approve_project_folder(str(excluded), session_id=identity)
+        server.set_agent_session_persistent(identity, True)
+
+        def read_only(*_args, **_kwargs):
+            raise ts.server_module.SettingsError("The session file is temporarily read-only.")
+
+        narrower = save_settings(settings | {"allowed_roots": [str(kept)]}, config)
+        with monkeypatch.context() as patch:
+            patch.setattr(server._agent_store, "save", read_only)
+            with pytest.raises(ts.protocol.ToolError):
+                server.apply_settings(narrower)
+        assert server._authenticate_agent(token) == f"agent:{identity}"
+
+        wider = save_settings(settings, config)
+        assert server.apply_settings(wider)["profileReloadRequired"]
+        assert server._authenticate_agent(token) is None
+        assert server.agent_session_rows() == [(identity, "Designer", True, False)]
+    finally:
+        server.stop()
+
+
+@pytest.mark.parametrize("after_stop", ["widen", "restart"])
+def test_saved_resolved_root_survives_symlink_retargeting(tmp_path, after_stop):
+    config = tmp_path / "settings.json"
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(tmp_path)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    settings = load_settings(config)
+    excluded = tmp_path / "excluded"
+    kept = tmp_path / "kept"
+    child = kept / "child"
+    link = tmp_path / "link"
+    excluded.mkdir()
+    child.mkdir(parents=True)
+    try:
+        link.symlink_to(child, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks are unavailable")
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        identity = server.create_agent_session("Designer")
+        server.approve_project_folder(str(excluded), session_id=identity)
+        server.set_agent_session_persistent(identity, True)
+        other = ts.server_module.AgentSessionStore(config)
+        (record,) = other.load()
+        other.save([ts.server_module.replace(record, label="Changed elsewhere")])
+
+        narrowed = save_settings(settings | {"allowed_roots": [str(link / "..")]}, config)
+        assert narrowed["allowed_roots"] == [str(kept.resolve())]
+        assert server.apply_settings(narrowed)["profileReloadRequired"]
+    finally:
+        server.stop()
+
+    # Retarget both the input alias and the previously resolved directory.
+    link.unlink()
+    link.symlink_to(tmp_path, target_is_directory=True)
+    kept.rename(tmp_path / "previous")
+    kept.symlink_to(tmp_path, target_is_directory=True)
+    if after_stop == "widen":
+        save_settings(settings, config)
+    restored = ts.server_module.Server(settings_path=config)
+    restored.bind()
+    try:
+        assert restored.project_status(identity) == {"projectRoot": None, "projectFolders": []}
+        assert restored._agent_store.load()[0].folders == ()
+    finally:
+        restored.stop()
+
+
 def test_replaced_saved_directory_requires_a_fresh_grant(tmp_path):
     config = tmp_path / "settings.json"
     config.write_text(

@@ -41,6 +41,7 @@ Read `details.reason` first. When `details.nextTool` exists, call that tool next
    For `project_folder_unavailable`, retry when the approved folders are accessible or use
    `request_project_folder` to ask the operator to approve another folder. Use absolute paths
    there until the operator selects an accessible working folder.
+5. For `session_storage` in a tool error or `server/discover`'s `refreshError`, ask the operator to check access to the FreeCAD profile. If saved sessions changed, reload them by restarting the server before retrying the request.
 
 Endpoint, modes, token, and path contract: [protocol-security.md](protocol-security.md#connection), [protocol-security.md](protocol-security.md#settings-and-path-access).
 

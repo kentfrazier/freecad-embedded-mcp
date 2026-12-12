@@ -136,9 +136,49 @@ def test_save_then_load_roundtrip(tmp_path):
     assert loaded["auto_start"] is True
     assert loaded["allowed_ips"] == "127.0.0.1, 10.0.0.0/8"
     assert loaded["allowed_roots"] == [
-        os.path.abspath(os.path.expanduser("~/Projects")),
-        "/tmp",
+        os.path.realpath(os.path.expanduser("~/Projects")),
+        os.path.realpath("/tmp"),
     ]
+
+
+def test_settings_save_resolves_symlink_before_parent_navigation(tmp_path):
+    path = tmp_path / "settings.json"
+    kept = tmp_path / "kept"
+    child = kept / "child"
+    child.mkdir(parents=True)
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(child, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks are unavailable")
+    checked = []
+
+    saved = save_settings(
+        valid_settings(allowed_roots=[str(link / "..")]), path, before_write=checked.append
+    )
+
+    assert saved["allowed_roots"] == [str(kept.resolve())]
+    assert checked == [saved]
+    assert load_settings(path) == saved
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX profile mode bits")
+def test_widening_leaves_settings_unchanged_when_saved_profile_is_not_private(tmp_path):
+    from mcp_server.agent_sessions import AgentSessionStore
+
+    path = tmp_path / "settings.json"
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    saved = save_settings(valid_settings(allowed_roots=[str(kept)]), path)
+    store = AgentSessionStore(path)
+    store.save([])
+    store.path.chmod(0o644)
+    before = path.read_bytes()
+
+    with pytest.raises(SettingsError, match="must be private"):
+        save_settings(saved | {"allowed_roots": [str(tmp_path)]}, path)
+
+    assert path.read_bytes() == before
 
 
 def test_legacy_local_file_gets_a_persistent_token(tmp_path):

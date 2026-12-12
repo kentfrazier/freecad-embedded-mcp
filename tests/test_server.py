@@ -5893,9 +5893,9 @@ def test_failed_root_narrowing_leaves_all_grants_intact_until_retry(tmp_path, mo
     assert all(not server.project_status(identity)["projectFolders"] for identity in sessions)
 
 
-@pytest.mark.parametrize("invalidate_first", [False, True])
+@pytest.mark.parametrize("observe_first", ["neither", "authentication", "sweep"])
 def test_stale_saved_profile_does_not_block_live_root_narrowing(
-    tmp_path, monkeypatch, invalidate_first
+    tmp_path, monkeypatch, observe_first
 ):
     config = tmp_path / "settings.json"
     settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
@@ -5912,11 +5912,14 @@ def test_stale_saved_profile_does_not_block_live_root_narrowing(
     (record,) = external.load()
     external.save([server_module.replace(record, label="Updated elsewhere")])
     before = external.path.read_bytes()
-    if invalidate_first:
-        server._service_actions()
+    if observe_first != "neither":
+        if observe_first == "sweep":
+            server._service_actions()
+        else:
+            assert server._authenticate_agent(token) is None
 
         def fail(*_args, **_kwargs):
-            pytest.fail("already-unavailable saved sessions must not be written")
+            pytest.fail("a known stale profile must not be written")
 
         monkeypatch.setattr(server._agent_store, "save", fail)
 
@@ -6060,6 +6063,15 @@ def test_failed_grant_retirement_reports_an_application_error(tmp_path, monkeypa
     response = server.dispatch(inspect, principal, "designer")["result"]
     assert response["isError"]
     assert response["structuredContent"]["error"]["details"] == {"reason": "session_storage"}
+    for name, arguments, code in (
+        ("run_script", {}, protocol.METHOD_NOT_FOUND),
+        ("missing_tool", {}, protocol.METHOD_NOT_FOUND),
+        ("discover_capabilities", {"refresh": "yes"}, protocol.INVALID_PARAMS),
+    ):
+        request = validated_view("tools/call", {"name": name, "arguments": arguments})
+        with pytest.raises(protocol.ProtocolError) as refusal:
+            server.dispatch(request, principal, "designer")
+        assert refusal.value.code == code
     discover = validated_view("server/discover", {"refresh": refresh})
     response = server.dispatch(discover, principal, "designer")["result"]
     assert response["supportedTypesDocument"] is None

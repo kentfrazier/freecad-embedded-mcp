@@ -321,6 +321,7 @@ def prune_saved_folders(settings_path: str, allowed_roots: tuple[str, ...]) -> N
     """Apply the old root policy before replacing it with a wider one."""
     store = AgentSessionStore(settings_path)
     try:
+        # A profile without saved sessions needs no session lock file.
         store.path.stat()
     except FileNotFoundError:
         return

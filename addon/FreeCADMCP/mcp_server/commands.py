@@ -1327,9 +1327,8 @@ class MCPSettingsCommand:
                 token_generated = True
             try:
                 running = mcp_server_module.get_server()
-                if running is not None:
-                    running.check_allowed_roots(saved)
-                save_settings(saved)
+                check_roots = running.check_allowed_roots if running is not None else None
+                saved = save_settings(saved, before_write=check_roots)
             except ToolError as exc:
                 _warn(str(exc), parent=dialog)
                 return
@@ -1411,10 +1410,7 @@ class MCPSettingsCommand:
             _report_message("[MCP] Applied without restart: " + ", ".join(applied["applied"]) + ".")
         if applied.get("profileReloadRequired"):
             _warn(
-                _tr(
-                    "Allowed roots were applied to the running server. Restart the MCP server "
-                    "to reload saved sessions and recheck their grants."
-                ),
+                _tr("Restart the MCP server to reload saved sessions and recheck their grants."),
                 parent=parent,
             )
         pending = _restart_required(saved, mcp_server_module.server_status())

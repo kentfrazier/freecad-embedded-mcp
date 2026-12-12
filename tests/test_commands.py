@@ -448,7 +448,7 @@ def _clean_commands_state(monkeypatch):
     gui_dispatch._dispatch_health._timeout_seconds = 0.0
     ts._drain_gui_queue()
     monkeypatch.setattr(commands, "load_settings", lambda: dict(SAVED_SETTINGS))
-    monkeypatch.setattr(commands, "save_settings", lambda settings: None)
+    monkeypatch.setattr(commands, "save_settings", _fake_save_settings)
     monkeypatch.setattr(FakeMessageBox, "warnings", [])
     FakeClipboard.calls = []
     FakeTimer.instances = []
@@ -529,13 +529,29 @@ def test_initialize_ui_is_idempotent_and_survives_missing_window(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def _fake_save_settings(settings, *, before_write=None):
+    saved = dict(settings)
+    if before_write is not None:
+        before_write(saved)
+    return saved
+
+
+def _record_settings_save(monkeypatch, saved):
+    def save(settings, *, before_write=None):
+        normalized = _fake_save_settings(settings, before_write=before_write)
+        saved.append(normalized)
+        return normalized
+
+    monkeypatch.setattr(commands, "save_settings", save)
+
+
 def test_settings_save_uses_existing_owner_and_never_restarts(monkeypatch):
     settings = dict(SAVED_SETTINGS)
     settings["token"] = ""
     settings["remote_enabled"] = True
     saved = []
     monkeypatch.setattr(commands, "load_settings", lambda: dict(settings))
-    monkeypatch.setattr(commands, "save_settings", lambda value: saved.append(dict(value)))
+    _record_settings_save(monkeypatch, saved)
     monkeypatch.setattr(server_module, "start_server", lambda: pytest.fail("implicit start"))
     monkeypatch.setattr(server_module, "stop_server", lambda: pytest.fail("implicit stop"))
     monkeypatch.setattr(server_module, "server_status", lambda: _status(state="stopped"))
@@ -558,7 +574,7 @@ def test_settings_dialog_reports_live_failure_and_keeps_saved_edits(monkeypatch,
     monkeypatch.setattr(commands, "load_settings", lambda: dict(original))
     saved = []
     refreshed = []
-    monkeypatch.setattr(commands, "save_settings", lambda value: saved.append(dict(value)))
+    _record_settings_save(monkeypatch, saved)
     monkeypatch.setattr(commands, "_controller_settings_changed", lambda: refreshed.append(True))
     calls = []
 
@@ -566,7 +582,7 @@ def test_settings_dialog_reports_live_failure_and_keeps_saved_edits(monkeypatch,
         calls.append(settings)
         if len(calls) == 1:
             raise protocol.ToolError(protocol.VALIDATION_FAILED, "Cannot save agent sessions.")
-        return {"applied": ["allowed_roots"], "restartRequired": []}
+        return {"applied": ["allowed_roots"], "restartRequired": [], "profileReloadRequired": True}
 
     class Dialog(FakeWidget):
         def exec(self):
@@ -588,6 +604,8 @@ def test_settings_dialog_reports_live_failure_and_keeps_saved_edits(monkeypatch,
     assert saved[0]["token"] and all(value["token"] == saved[0]["token"] for value in saved)
     assert refreshed == [True]
     assert any("A bearer token was generated" in message for message in ts.FakeConsole.messages)
+    if retry:
+        assert "reload saved sessions" in FakeMessageBox.warnings[-1][2]
 
 
 def test_settings_dialog_checks_pending_grant_prune_before_saving(monkeypatch, tmp_path):
@@ -598,14 +616,14 @@ def test_settings_dialog_checks_pending_grant_prune_before_saving(monkeypatch, t
     monkeypatch.setattr(
         commands, "load_settings", lambda: dict(SAVED_SETTINGS, allowed_roots=[str(tmp_path)])
     )
-    monkeypatch.setattr(
-        commands, "save_settings", lambda _saved: pytest.fail("unsafe root widening")
-    )
+    saved = []
+    _record_settings_save(monkeypatch, saved)
     FakeWidget.auto_accept = True
 
     commands.MCPSettingsCommand().Activated()
 
     assert "Restart the MCP server" in FakeMessageBox.warnings[-1][2]
+    assert saved == []
 
 
 @pytest.mark.parametrize(
@@ -617,7 +635,7 @@ def test_settings_refuses_invalid_ip_or_empty_roots(monkeypatch, field, value):
     settings[field] = value
     saved = []
     monkeypatch.setattr(commands, "load_settings", lambda: dict(settings))
-    monkeypatch.setattr(commands, "save_settings", lambda result: saved.append(result))
+    _record_settings_save(monkeypatch, saved)
     FakeWidget.auto_accept = True
 
     commands.MCPSettingsCommand().Activated()

@@ -68,7 +68,7 @@ def _default_allowed_roots():
     return [os.path.abspath(os.path.expanduser("~"))]
 
 
-def _normalize_settings(raw, *, generate_token):
+def _normalize_settings(raw, *, generate_token, resolve_roots=False):
     """Validate a raw settings mapping and return the normalized dict.
 
     The loopback token is always provisioned. The network token is required
@@ -121,7 +121,8 @@ def _normalize_settings(raw, *, generate_token):
     for root in roots:
         if not isinstance(root, str) or not root.strip():
             raise SettingsError(f"Invalid allowed_roots entry: {root!r}")
-        expanded = os.path.abspath(os.path.expanduser(root))
+        expanded = os.path.expanduser(root)
+        expanded = os.path.realpath(expanded) if resolve_roots else os.path.abspath(expanded)
         if expanded not in normalized_roots:
             normalized_roots.append(expanded)
 
@@ -247,18 +248,21 @@ def _read_settings(path):
     return raw, settings, shared
 
 
-def save_settings(settings, path=None):
-    """Validate and atomically persist ``settings`` with user-only permissions."""
+def save_settings(settings, path=None, *, before_write=None):
+    """Persist normalized settings, pruning excluded saved grants before widening roots."""
     if path is None:
         path = default_settings_path()
-    normalized = _normalize_settings(settings, generate_token=False)
+    normalized = _normalize_settings(settings, generate_token=False, resolve_roots=True)
     with lock_profile_file(path) as directory:
+        if before_write is not None:
+            before_write(normalized)
         _, previous, _ = _read_settings(path)
         if previous["allowed_roots"] != normalized["allowed_roots"]:
             _reconcile_roots_before_widening(
                 path, previous["allowed_roots"], normalized["allowed_roots"]
             )
         write_profile_json(normalized, path, directory)
+    return normalized
 
 
 def _reconcile_roots_before_widening(path, before, after):
@@ -266,10 +270,9 @@ def _reconcile_roots_before_widening(path, before, after):
     from .agent_sessions import prune_saved_folders
     from .project_scope import path_in_root
 
-    previous = tuple(os.path.realpath(root) for root in before)
-    proposed = tuple(os.path.realpath(root) for root in after)
-    if any(not any(path_in_root(root, allowed) for allowed in previous) for root in proposed):
-        prune_saved_folders(path, previous)
+    # Use the earlier saved boundary even if one of its paths has since moved.
+    if any(not any(path_in_root(root, allowed) for allowed in before) for root in after):
+        prune_saved_folders(path, tuple(before))
 
 
 def suppress_project_trust_warning(path=None) -> None:

@@ -1299,6 +1299,10 @@ class Server:
         with self._state_lock:
             self._check_project_change(None)
             saved = self._saved_agent_sessions()
+        if defer_on_stale and (
+            self._agent_store.profile_changed or self._agent_store.profile_unavailable
+        ):
+            return False
         for session_id, updated in changes.items():
             if updated is not None and updated.persistent:
                 saved[session_id] = self._saved_agent_session(session_id, updated)
@@ -2304,7 +2308,10 @@ class Server:
                 project = self._project_for_principal(principal)
             except ToolError as exc:
                 if method == "tools/call":
-                    return _rpc_result(validated["id"], self._error_result(exc))
+                    project = self._project_for_principal(principal, verify_folders=False)
+                    return self._dispatch_tools_call(
+                        validated, principal, connection_id, project, admission_error=exc
+                    )
                 if method == "server/discover":
                     project = self._project_for_principal(principal, verify_folders=False)
                     return self._dispatch_discover(validated, project, admission_error=exc)
@@ -2912,7 +2919,13 @@ class Server:
     # -- tools/call -------------------------------------------------------
 
     def _dispatch_tools_call(
-        self, validated: dict, principal: str, connection_id: Any, project: _ProjectScope
+        self,
+        validated: dict,
+        principal: str,
+        connection_id: Any,
+        project: _ProjectScope,
+        *,
+        admission_error: ToolError | None = None,
     ) -> dict | StreamResponse:
         """Validate one tools/call, run consent, then route to the task or blocking path."""
         params = validated["params"]
@@ -2950,6 +2963,8 @@ class Server:
         validate_schema(arguments, definition["inputSchema"])
 
         request_id = validated["id"]
+        if admission_error is not None:
+            return _rpc_result(request_id, self._error_result(admission_error))
         if project.session_id is not None:
             try:
                 check_session_arguments(name, arguments)
@@ -4271,7 +4286,7 @@ class Server:
         if self._agent_store is None:
             return
         saved = self._agent_store.load()
-        roots = self._capture_allowed_roots().resolved
+        roots = self._configured_roots()
         for session in saved:
             grants = []
             for folder in session.folders:
@@ -4478,9 +4493,7 @@ class Server:
     def check_allowed_roots(self, settings: Mapping[str, Any]) -> None:
         """Validate the next roots before the settings dialog saves them."""
         if self._pending_grant_prune_roots is not None:
-            self._check_pending_grant_prune(
-                self._resolve_roots(settings.get("allowed_roots") or ())
-            )
+            self._check_pending_grant_prune(tuple(settings.get("allowed_roots") or ()))
 
     def _check_pending_grant_prune(self, roots: tuple[str, ...]) -> None:
         pending = self._pending_grant_prune_roots
@@ -4534,7 +4547,7 @@ class Server:
                         active.pop(key, None)
             roots_changed = old.get("allowed_roots") != active.get("allowed_roots")
             roots = (
-                self._resolve_roots(active.get("allowed_roots") or ())
+                tuple(active.get("allowed_roots") or ())
                 if roots_changed or profile_reload_required
                 else ()
             )
@@ -4549,7 +4562,7 @@ class Server:
                     profile_reload_required = profile_reload_required or not saved
                 elif self._agent_store is not None and not self._agent_store.is_current():
                     # Another instance may have saved grants absent from our live snapshot.
-                    previous_roots = self._resolve_roots(old.get("allowed_roots") or ())
+                    previous_roots = tuple(old.get("allowed_roots") or ())
                     profile_reload_required = profile_reload_required or any(
                         not any(path_in_root(root, new) for new in roots) for root in previous_roots
                     )
@@ -4574,6 +4587,17 @@ class Server:
                             )
                             self._capabilities_source_path = None
                 changed_tools = previous != self._enabled_tool_names()
+                has_saved_sessions = any(
+                    session.persistent for session in self._agent_sessions.values()
+                )
+            if (
+                has_saved_sessions
+                and not profile_reload_required
+                and not self._agent_store.is_current()
+            ):
+                profile_reload_required = (
+                    self._agent_store.profile_changed or self._agent_store.profile_unavailable
+                )
         if profile_reload_required:
             self._invalidate_stale_agent_sessions(wait=True)
         if changed_tools:
