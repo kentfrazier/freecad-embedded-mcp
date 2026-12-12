@@ -13,6 +13,7 @@ No sockets: requests are driven through ``protocol.validate_request`` +
 """
 
 import base64
+import errno
 import json
 import os
 import queue
@@ -5869,6 +5870,39 @@ def test_failed_root_narrowing_leaves_all_grants_intact_until_retry(tmp_path, mo
     assert all(not server.project_status(identity)["projectFolders"] for identity in sessions)
 
 
+def test_stale_saved_profile_does_not_block_live_root_narrowing(tmp_path):
+    config = tmp_path / "settings.json"
+    settings = {"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]}
+    server = server_module.Server(settings=settings, settings_path=config)
+    server._state = "running"
+    saved, temporary = (server.create_agent_session(label) for label in ("Saved", "Temporary"))
+    for identity, name in ((saved, "saved"), (temporary, "temporary")):
+        folder = tmp_path / name
+        folder.mkdir()
+        server.approve_project_folder(str(folder), session_id=identity)
+    token = server.agent_session_token(saved).encode()
+    server.set_agent_session_persistent(saved, True)
+    external = server_module.AgentSessionStore(config)
+    external.load()
+    external.save([])
+    before = external.path.read_bytes()
+
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    result = server.apply_settings(settings | {"allowed_roots": [str(kept)]})
+    assert result == {
+        "applied": ["allowed_roots"],
+        "restartRequired": [],
+        "profileReloadRequired": True,
+    }
+    assert server.settings["allowed_roots"] == [str(kept)]
+    assert server.project_status(temporary) == {"projectRoot": None, "projectFolders": []}
+    assert server._authenticate_agent(token) is None
+    assert external.path.read_bytes() == before
+    server.apply_settings(settings)
+    assert server.project_status(temporary)["projectFolders"] == []
+
+
 @pytest.mark.parametrize("persistent", [False, True])
 def test_fresh_requests_retire_a_replaced_grant_and_can_request_access_again(tmp_path, persistent):
     config = tmp_path / "settings.json"
@@ -5894,6 +5928,40 @@ def test_fresh_requests_retire_a_replaced_grant_and_can_request_access_again(tmp
     replacement = server.approve_project_folder(str(folder), session_id=identity)
     assert replacement.root == str(folder)
     assert not server._request_project_is_valid(admitted)
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_temporary_filesystem_outage_preserves_the_grant(tmp_path, monkeypatch, persistent):
+    server = server_module.Server(
+        settings={"require_agent_sessions": True, "allowed_roots": [str(tmp_path)]},
+        settings_path=tmp_path / "settings.json",
+    )
+    server._state = "running"
+    identity = server.create_agent_session("Project seat")
+    folder = tmp_path / "project"
+    folder.mkdir()
+    original = server.approve_project_folder(str(folder), session_id=identity)
+    server.set_agent_session_persistent(identity, persistent)
+    store = server._agent_store.path
+    before = store.read_bytes() if persistent else None
+    stat = os.stat
+
+    def intermittent(path, *args, **kwargs):
+        if os.fspath(path) == str(folder):
+            raise OSError(errno.EIO, "Filesystem temporarily unreachable")
+        return stat(path, *args, **kwargs)
+
+    principal = f"agent:{identity}"
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", intermittent)
+        with pytest.raises(protocol.ProtocolError, match="temporarily unavailable") as refusal:
+            server._project_for_principal(principal)
+        assert refusal.value.data == {"reason": "project_folder_unavailable"}
+        assert server._current_project(identity) is original
+    assert server._project_for_principal(principal) is original
+    assert server._request_project_is_valid(original)
+    if persistent:
+        assert store.read_bytes() == before
 
 
 def test_first_named_grant_requires_a_usable_directory_identity(tmp_path, monkeypatch):

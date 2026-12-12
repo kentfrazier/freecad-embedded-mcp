@@ -26,6 +26,10 @@ _SESSION_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 _UNAVAILABLE_STAMP: tuple[int, ...] = ()
 
 
+class StaleSessionProfile(SettingsError):
+    """The saved session set no longer matches this instance's snapshot."""
+
+
 @dataclass(frozen=True)
 class SavedFolder:
     path: str
@@ -33,15 +37,23 @@ class SavedFolder:
     inode: int
 
     @classmethod
-    def current(cls, path: str) -> SavedFolder | None:
-        """Identify the canonical directory, including replacements at the same path."""
+    def inspect(cls, path: str) -> SavedFolder | None:
+        """Identify a directory, distinguishing absence from inaccessible storage."""
         try:
             info = os.stat(path)
-            if stat.S_ISDIR(info.st_mode) and os.path.realpath(path) == path:
+            if stat.S_ISDIR(info.st_mode) and os.path.realpath(path, strict=True) == path:
                 return cls(path, *file_identity(info))
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             pass
         return None
+
+    @classmethod
+    def current(cls, path: str) -> SavedFolder | None:
+        """Return only an identity that can currently be verified."""
+        try:
+            return cls.inspect(path)
+        except OSError:
+            return None
 
     def is_current(self) -> bool:
         return self == self.current(self.path)
@@ -237,7 +249,9 @@ class AgentSessionStore:
         try:
             with lock_profile_file(self.path, label="saved sessions file") as directory:
                 if not self.is_current():
-                    raise SettingsError("Saved agent sessions changed. Restart the MCP server.")
+                    raise StaleSessionProfile(
+                        "Saved agent sessions changed. Restart the MCP server."
+                    )
                 write_profile_json(
                     payload,
                     self.path,

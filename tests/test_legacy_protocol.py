@@ -21,6 +21,7 @@ import queue
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -1197,3 +1198,22 @@ def test_legacy_initialization_rechecks_a_credential_revoked_after_http_admissio
     assert result["reply"].status == 401
     assert not adapter._sessions
     assert initialize(adapter, principal=f"agent:{remaining}").status == 200
+
+
+def test_legacy_registration_does_not_wait_for_profile_writes(tmp_path):
+    server = server_module.Server(
+        settings={"require_agent_sessions": True}, settings_path=tmp_path / "settings.json"
+    )
+    server._state = "running"
+    saved, temporary = (server.create_agent_session(label) for label in ("Saved", "Temporary"))
+    server.set_agent_session_persistent(saved, True)
+    adapter = legacy.LegacyProtocol(
+        server.dispatch, principal_is_live=server._agent_principal_is_live
+    )
+    with ThreadPoolExecutor(max_workers=2) as executor, server._project_changes_lock:
+        # The HTTP layer has already verified the tokens before registration.
+        replies = [
+            executor.submit(initialize, adapter, principal=f"agent:{identity}")
+            for identity in (saved, temporary)
+        ]
+        assert all(reply.result(timeout=2).status == 200 for reply in replies)

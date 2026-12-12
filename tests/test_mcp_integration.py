@@ -28,7 +28,7 @@ import test_server as ts
 
 # ``test_server`` binds the stub tool modules and then releases the stub
 # package, so these imports resolve the real modules.
-from mcp_server.http_server import McpHTTPServer
+from mcp_server.http_server import McpHTTPServer, _McpRequestHandler
 from mcp_server.legacy_protocol import (
     LEGACY_PROTOCOL_VERSIONS,
 )
@@ -557,5 +557,42 @@ def test_replaced_saved_directory_requires_a_fresh_grant(tmp_path):
         assert server.project_status(session)["projectFolders"] == []
         server.approve_project_folder(str(folder), session_id=session)
         assert server.project_status(session)["projectFolders"] == [str(folder)]
+    finally:
+        server.stop()
+
+
+def test_legacy_initialize_rechecks_saved_profile_after_reading_the_request(tmp_path, monkeypatch):
+    config = tmp_path / "settings.json"
+    config.write_text(json.dumps({"port": 0, "require_agent_sessions": True}), encoding="utf-8")
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    try:
+        identity = server.create_agent_session("Persistent client")
+        server.set_agent_session_persistent(identity, True)
+        token = server.agent_session_token(identity)
+        other = ts.server_module.AgentSessionStore(config)
+        other.load()
+        authenticate = _McpRequestHandler._authenticated_principal
+        calls = []
+
+        def revision_changes_after_initial_auth(handler):
+            principal = authenticate(handler)
+            calls.append(principal)
+            if len(calls) == 1:
+                other.save([])
+            return principal
+
+        monkeypatch.setattr(
+            _McpRequestHandler,
+            "_authenticated_principal",
+            revision_changes_after_initial_auth,
+        )
+        request = _initialize(LEGACY_PROTOCOL_VERSIONS[-1])
+        status, _, _ = _read_json(
+            _post(server._http, request, {"Authorization": f"Bearer {token}"})
+        )
+        assert status == 401
+        assert calls == [f"agent:{identity}", None]
+        assert server._http.legacy._sessions == {}
     finally:
         server.stop()

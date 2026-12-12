@@ -1246,11 +1246,13 @@ def test_modeless_agent_manager_routes_copy_persistence_and_revocation(monkeypat
         def verticalScrollBar(self):
             return types.SimpleNamespace(sizeHint=lambda: types.SimpleNamespace(width=lambda: 14))
 
-        def setItemWidget(self, row, _column, panel):
-            row.panel = panel
+        def setItemWidget(self, row, column, widget):
+            row.widgets[column] = widget
+            if column == 1:
+                row.panel = widget
 
-        def itemWidget(self, row, _column):
-            return row.panel
+        def itemWidget(self, row, column):
+            return row.widgets.get(column)
 
         def topLevelItemCount(self):
             return len(self.rows)
@@ -1275,19 +1277,13 @@ def test_modeless_agent_manager_routes_copy_persistence_and_revocation(monkeypat
     class Row:
         def __init__(self, sessions, _label):
             sessions.rows.append(self)
-            self.checks = {}
+            self.widgets = {}
 
         def setData(self, _column, _role, session):
             self.session = session
 
         def data(self, _column, _role):
             return self.session
-
-        def setCheckState(self, column, state):
-            self.checks[column] = state
-
-        def checkState(self, column):
-            return self.checks[column]
 
         def setToolTip(self, _column, _text):
             pass
@@ -1313,6 +1309,13 @@ def test_modeless_agent_manager_routes_copy_persistence_and_revocation(monkeypat
         def isAncestorOf(self, widget):
             return getattr(widget, "panel", None) is self
 
+    class Checkbox(FakeWidget):
+        def setAccessibleName(self, name):
+            self.accessible_name = name
+
+        def setFocusPolicy(self, policy):
+            self.focus_policy = policy
+
     class ToolButton(FakeWidget):
         def __init__(self, panel):
             super().__init__()
@@ -1334,6 +1337,7 @@ def test_modeless_agent_manager_routes_copy_persistence_and_revocation(monkeypat
     monkeypatch.setattr(commands.QtWidgets, "QDialog", Dialog)
     monkeypatch.setattr(commands.QtWidgets, "QTreeWidget", SessionList, raising=False)
     monkeypatch.setattr(commands.QtWidgets, "QTreeWidgetItem", Row, raising=False)
+    monkeypatch.setattr(commands.QtWidgets, "QCheckBox", Checkbox)
     monkeypatch.setattr(commands.QtWidgets, "QToolButton", ToolButton)
     monkeypatch.setattr(commands.QtWidgets, "QWidget", Panel)
     monkeypatch.setattr(
@@ -1393,8 +1397,11 @@ def test_modeless_agent_manager_routes_copy_persistence_and_revocation(monkeypat
     )
     manage_first.clicked.emit()
     assert managed == [first]
-    row.setCheckState(2, commands.QtCore.Qt.Checked)
-    sessions.itemChanged.emit(row, 2)
+    keep = sessions.itemWidget(row, 2)
+    assert keep.accessible_name == "Keep First after restart"
+    assert keep.focus_policy == commands.QtCore.Qt.StrongFocus
+    keep.setChecked(True)
+    keep.toggled.emit(True)
     assert server.agent_session_is_persistent(first)
 
     def fail(_records, **_kwargs):
@@ -1402,13 +1409,13 @@ def test_modeless_agent_manager_routes_copy_persistence_and_revocation(monkeypat
 
     with monkeypatch.context() as patch:
         patch.setattr(server._agent_store, "save", fail)
-        row.setCheckState(2, commands.QtCore.Qt.Unchecked)
-        sessions.itemChanged.emit(row, 2)
-    assert row.checkState(2) == commands.QtCore.Qt.Checked
+        keep.setChecked(False)
+        keep.toggled.emit(False)
+    assert keep.isChecked()
     assert server.agent_session_is_persistent(first)
     assert "Could not save agent sessions" in FakeMessageBox.warnings[-1][2]
-    row.setCheckState(2, commands.QtCore.Qt.Unchecked)
-    sessions.itemChanged.emit(row, 2)
+    keep.setChecked(False)
+    keep.toggled.emit(False)
     assert not server.agent_session_is_persistent(first)
     revoke = next(
         widget

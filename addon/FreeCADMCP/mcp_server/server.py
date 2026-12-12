@@ -54,6 +54,7 @@ from mcp_server.agent_sessions import (
     AgentSessionStore,
     SavedAgentSession,
     SavedFolder,
+    StaleSessionProfile,
 )
 from mcp_server.http_server import McpHTTPServer, StreamResponse
 from mcp_server.legacy_protocol import authentication_principal
@@ -1289,7 +1290,8 @@ class Server:
         changes: Mapping[str, _AgentSession | None],
         *,
         approved_operation: _Operation | None = None,
-    ) -> None:
+        defer_on_stale: bool = False,
+    ) -> bool:
         """Write proposed records while holding only the project changes lock."""
         with self._state_lock:
             self._check_project_change(None)
@@ -1307,12 +1309,15 @@ class Server:
         try:
             self._agent_store.save(list(saved.values()), before_replace=check_commit)
         except SettingsError as exc:
+            if defer_on_stale and isinstance(exc, StaleSessionProfile):
+                return False
             raise ToolError(
                 VALIDATION_FAILED,
                 "Could not save agent sessions. Check access to the FreeCAD profile. "
                 "Restart the server if the saved sessions changed.",
                 {"reason": "session_storage"},
             ) from exc
+        return True
 
     def _agent_session_current(self, session: _AgentSession) -> bool:
         return not session.revoked.is_set() and (
@@ -1424,7 +1429,10 @@ class Server:
         return f"{_AGENT_PRINCIPAL_PREFIX}{matched_id}"
 
     def _agent_principal_is_live(self, principal: str) -> bool:
-        return self._live_agent_session(_agent_id(principal)) is not None
+        """Check in-memory admission under the adapter's registration lock."""
+        with self._state_lock:
+            session = self._agent_sessions.get(_agent_id(principal))
+            return self._state == "running" and session is not None and not session.revoked.is_set()
 
     def _project_for_principal(self, principal: str) -> _ProjectScope:
         if not self.require_agent_sessions:
@@ -1435,19 +1443,43 @@ class Server:
             if session is None:
                 raise ProtocolError(INVALID_REQUEST, "The agent session has ended.")
             current = session.project
-            project = current.with_folders(current.retained_folders(current))
-            if project is current:
-                return current
-            with self._project_changes_lock:
-                with self._state_lock:
-                    if self._agent_sessions.get(session_id) is not session:
-                        continue
-                try:
-                    self._change_project(project)
-                except ToolError as exc:
-                    raise ProtocolError(INVALID_REQUEST, exc.message, exc.details) from exc
-            self._publish_documents_updated(session_id)
+            project, available = self._revalidate_session_folders(current)
+            if project is not current:
+                with self._project_changes_lock:
+                    with self._state_lock:
+                        if self._agent_sessions.get(session_id) is not session:
+                            continue
+                    try:
+                        self._change_project(project)
+                    except ToolError as exc:
+                        raise ProtocolError(INVALID_REQUEST, exc.message, exc.details) from exc
+                self._publish_documents_updated(session_id)
+            if project.folders and not available:
+                raise ProtocolError(
+                    INVALID_REQUEST,
+                    "The approved project folders are temporarily unavailable.",
+                    {"reason": "project_folder_unavailable"},
+                )
             return project
+
+    @staticmethod
+    def _revalidate_session_folders(project: _ProjectScope) -> tuple[_ProjectScope, bool]:
+        """Retire missing or replaced approvals and retain inaccessible ones."""
+        folders = []
+        available = False
+        for grant in project.folders:
+            try:
+                if (
+                    grant.directory is not None
+                    and SavedFolder.inspect(grant.root) != grant.directory
+                ):
+                    continue
+            except OSError:
+                folders.append(grant)
+                continue
+            folders.append(grant)
+            available = True
+        return project.with_folders(tuple(folders)), available
 
     def _current_project(self, session_id: str | None) -> _ProjectScope:
         if session_id is not None:
@@ -4184,17 +4216,22 @@ class Server:
         if self._agent_store is None:
             return
         saved = self._agent_store.load()
+        roots = self._capture_allowed_roots().resolved
         for session in saved:
             grants = []
             for folder in session.folders:
+                problem = None
                 try:
-                    location_matches = self.project_folder(folder.path) == folder.path
-                except ToolError:
-                    location_matches = False
-                if not location_matches or not folder.is_current():
+                    if SavedFolder.inspect(folder.path) != folder:
+                        problem = "The approved directory is missing or its identity changed."
+                    elif not any(path_in_root(folder.path, root) for root in roots):
+                        problem = "The directory is outside the allowed roots."
+                except OSError as exc:
+                    problem = exc.strerror or str(exc)
+                if problem:
                     FreeCAD.Console.PrintWarning(
                         f"[MCP] Saved session {session.label!r} could not restore folder "
-                        f"{folder.path!r}. Check the allowed roots and approve the folder again.\n"
+                        f"{folder.path!r}. {problem}\n"
                     )
                     continue
                 try:
@@ -4394,6 +4431,7 @@ class Server:
         per tier as ``{"applied": [...], "restartRequired": [...]}``.
         """
 
+        profile_reload_required = False
         with self._settings_lock, self._project_changes_lock:
             old = self.settings
             active = dict(new_settings)
@@ -4432,7 +4470,9 @@ class Server:
             if roots_changed:
                 old_project, pruned_project, changed = self._scopes_within_roots(roots)
                 if any(session.persistent for session in changed.values()):
-                    self._save_agent_sessions(changed)
+                    profile_reload_required = not self._save_agent_sessions(
+                        changed, defer_on_stale=True
+                    )
             with self._state_lock, self._ops_lock:
                 previous = self._enabled_tool_names()
                 self.settings = active
@@ -4452,6 +4492,8 @@ class Server:
                             )
                             self._capabilities_source_path = None
                 changed_tools = previous != self._enabled_tool_names()
+        if profile_reload_required:
+            self._invalidate_stale_agent_sessions(wait=True)
         if changed_tools:
             self._registry.publish_tools_list_changed()
         if roots_changed:
@@ -4470,7 +4512,10 @@ class Server:
             deferred
             | {key for key in _RESTART_SETTINGS_KEYS if old.get(key) != new_settings.get(key)}
         )
-        return {"applied": applied, "restartRequired": restart}
+        result = {"applied": applied, "restartRequired": restart}
+        if profile_reload_required:
+            result["profileReloadRequired"] = True
+        return result
 
     def _scopes_within_roots(
         self, roots: tuple[str, ...]

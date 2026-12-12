@@ -1073,9 +1073,6 @@ class ManageAgentSessionsCommand:
                         name += _tr(" — Unavailable")
                     row = QtWidgets.QTreeWidgetItem(sessions, [name])
                     row.setData(0, QtCore.Qt.UserRole, session_id)
-                    row.setCheckState(
-                        keep_column, QtCore.Qt.Checked if persistent else QtCore.Qt.Unchecked
-                    )
                     row.setToolTip(
                         0,
                         label if available else _tr("Restart the server to reload saved sessions."),
@@ -1083,24 +1080,31 @@ class ManageAgentSessionsCommand:
                     panel = row_actions(session_id, label, available)
                     row.setSizeHint(actions_column, panel.sizeHint())
                     sessions.setItemWidget(row, actions_column, panel)
+                    keep = QtWidgets.QCheckBox(sessions)
+                    keep.setAccessibleName(
+                        _tr("Keep {session} after restart").format(session=label)
+                    )
+                    keep.setFocusPolicy(QtCore.Qt.StrongFocus)
+                    keep.setEnabled(available)
+                    keep.setChecked(persistent)
+                    keep.toggled.connect(
+                        lambda checked, identity=session_id, checkbox=keep: persistence_changed(
+                            identity, checkbox, checked
+                        )
+                    )
+                    sessions.setItemWidget(row, keep_column, keep)
                     if session_id == selection:
                         sessions.setCurrentItem(row)
             fit_sessions(len(current), resize_dialog=resize_dialog)
             update_copy_action()
 
-        def persistence_changed(row, column):
+        def persistence_changed(session_id, checkbox, persistent):
             nonlocal listed_sessions
-            if column != keep_column:
-                return
-            session_id = row.data(0, QtCore.Qt.UserRole)
-            persistent = row.checkState(keep_column) == QtCore.Qt.Checked
             try:
                 server.set_agent_session_persistent(session_id, persistent)
             except ToolError as exc:
-                with QtCore.QSignalBlocker(sessions):
-                    row.setCheckState(
-                        keep_column, QtCore.Qt.Unchecked if persistent else QtCore.Qt.Checked
-                    )
+                with QtCore.QSignalBlocker(checkbox):
+                    checkbox.setChecked(not persistent)
                 _warn(str(exc), parent=dialog)
                 refresh()
                 return
@@ -1142,7 +1146,9 @@ class ManageAgentSessionsCommand:
                 for index in range(sessions.topLevelItemCount()):
                     row = sessions.topLevelItem(index)
                     panel = sessions.itemWidget(row, actions_column)
-                    if panel is not None and panel.isAncestorOf(focused):
+                    if focused is sessions.itemWidget(row, keep_column) or (
+                        panel is not None and panel.isAncestorOf(focused)
+                    ):
                         selected = [row]
                         break
             if selected:
@@ -1159,7 +1165,6 @@ class ManageAgentSessionsCommand:
                     clipboard.clear()
             refresh()
 
-        sessions.itemChanged.connect(persistence_changed)
         copy_action.triggered.connect(copy_selected)
         add.clicked.connect(create)
         close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close, parent=dialog)
@@ -1396,6 +1401,14 @@ class MCPSettingsCommand:
             )
         if applied["applied"]:
             _report_message("[MCP] Applied without restart: " + ", ".join(applied["applied"]) + ".")
+        if applied.get("profileReloadRequired"):
+            _warn(
+                _tr(
+                    "Allowed roots were applied to the running server. Restart the MCP server "
+                    "to reload saved sessions and recheck their grants."
+                ),
+                parent=parent,
+            )
         pending = _restart_required(saved, mcp_server_module.server_status())
         if any(
             key in applied["restartRequired"] for key in ("recovery_enabled", "recovery_directory")
