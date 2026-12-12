@@ -4617,7 +4617,9 @@ def test_desktop_link_updates_the_target_session_without_notifying_a_sibling(
 
     part = types.SimpleNamespace(Document=target, InList=[])
     target.Objects = [part]
-    desktop_link = types.SimpleNamespace(Document=source)
+    desktop_link = types.SimpleNamespace(
+        Document=source, getTypeIdOfProperty=lambda _name: "App::PropertyXLink"
+    )
     observer = server_module._DocumentObserver(server)
 
     pending_probe = server._probe_capabilities(project, None)
@@ -4627,9 +4629,11 @@ def test_desktop_link_updates_the_target_session_without_notifying_a_sibling(
         observer.slotChangedObject(desktop_link, "LinkedObject")
     assert len(callbacks) == 1
     assert server._capability_snapshot(project).get("supportedTypesDocument") is None
-    with pytest.raises(protocol.ToolError, match="changed during the probe"):
+    with pytest.raises(server_module._ProbeLinkVisibilityPending):
         server._publish_capability_probe(pending_probe, project)
     callbacks.pop()()
+    with pytest.raises(protocol.ToolError, match="changed during the probe"):
+        server._publish_capability_probe(pending_probe, project)
 
     assert not server._read_documents(project)["documents"]
     assert server._capability_snapshot(project).get("supportedTypesDocument") is None
@@ -4756,36 +4760,85 @@ def test_removing_dynamic_link_restores_the_source_owner_inventory(named_session
     assert [row["name"] for row in server._read_documents(scope)["documents"]] == ["OwnedAssembly"]
 
 
-def test_sibling_gui_work_after_a_named_http_probe_does_not_interrupt_its_refresh(
+@pytest.mark.parametrize("sibling_job", ["activation", "unrelated_object", "cross_document_link"])
+def test_named_refresh_checks_link_changes_without_rejecting_unrelated_work(
     named_session_pair,
     monkeypatch,
+    sibling_job,
 ):
-    server, ((alpha, first, _), (_, second, scope_b)) = named_session_pair
-    for name, folder, scope in (
-        ("Alpha", first, server._current_project(alpha)),
-        ("Beta", second, scope_b),
-    ):
+    server, ((alpha, first, scope_a), (_, second, scope_b)) = named_session_pair
+    for name, folder, scope in (("Alpha", first, scope_a), ("Beta", second, scope_b)):
         doc = FakeDoc(name)
         doc.FileName = str(folder / "model.FCStd")
         doc.supportedTypes = lambda: ["Part::Feature"]
         FC_STATE["documents"][name] = doc
         server.claim_opened_document(doc, scope)
+    alpha_doc, beta_doc = (FC_STATE["documents"][name] for name in ("Alpha", "Beta"))
     observer = server_module._DocumentObserver(server)
+    calls = []
 
     def dispatch_then_edit(fn, **_kwargs):
+        calls.append(fn)
         outcome = gui_dispatch.Outcome(value=fn())
-        observer.slotCreatedObject(types.SimpleNamespace(Document=FC_STATE["documents"]["Beta"]))
+        if len(calls) == 1:
+            # The probe is still private even after the GUI callable returned.
+            assert server._require_agent_session(alpha).discovery.probe is None
+            if sibling_job == "unrelated_object":
+                observer.slotCreatedObject(types.SimpleNamespace(Document=beta_doc))
+            if sibling_job == "cross_document_link":
+                link = types.SimpleNamespace(
+                    Document=beta_doc, getTypeIdOfProperty=lambda _name: "App::PropertyXLink"
+                )
+                alpha_doc.Objects = [types.SimpleNamespace(InList=[link])]
+                observer.slotChangedObject(link, "Reference")
+            observer.slotActivateDocument(beta_doc)
+            observer.slotActivateDocument(alpha_doc)  # Restore the active model after a Beta edit.
         return outcome
 
     monkeypatch.setattr(gui_dispatch, "dispatch_to_gui", dispatch_then_edit)
     reply = server.dispatch(
         validated_view("server/discover", {"refresh": True}), f"agent:{alpha}", "alpha"
     )["result"]
-    assert reply["refreshError"] is None
-    assert reply["supportedTypesDocument"] == "Alpha"
+    if sibling_job == "cross_document_link":
+        assert reply["refreshError"]["code"] == protocol.VALIDATION_FAILED
+        assert reply["supportedTypesDocument"] is None
+        assert server._require_agent_session(alpha).discovery.probe is None
+    else:
+        assert reply["refreshError"] is None
+        assert reply["supportedTypesDocument"] == "Alpha"
+        assert server._capability_snapshot(scope_a)["supportedTypesDocument"] == "Alpha"
+    assert len(calls) == (1 if sibling_job == "activation" else 2)
 
 
-def test_ordinary_desktop_value_edit_does_not_request_a_link_visibility_scan(
+def test_rejected_named_refresh_keeps_its_last_successful_cache(named_session_pair, monkeypatch):
+    server, ((alpha, first, scope), _) = named_session_pair
+    old, fresh = FakeDoc("Old"), FakeDoc("Fresh")
+    for doc in (old, fresh):
+        doc.FileName = str(first / f"{doc.Name}.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+        FC_STATE["documents"][doc.Name] = doc
+        server.claim_opened_document(doc, scope)
+    server._publish_capability_probe(server._probe_capabilities(scope, old.Name), scope)
+    observer = server_module._DocumentObserver(server)
+
+    def dispatch_then_relabel(fn, **_kwargs):
+        outcome = gui_dispatch.Outcome(value=fn())
+        observer.slotRelabelDocument(old)
+        server._flush_owned_document_updates()
+        return outcome
+
+    monkeypatch.setattr(gui_dispatch, "dispatch_to_gui", dispatch_then_relabel)
+    result = server.dispatch(
+        validated_view("server/discover", {"refresh": True, "document": "Fresh"}),
+        f"agent:{alpha}",
+        "alpha",
+    )["result"]
+    assert result["refreshError"]["code"] == protocol.VALIDATION_FAILED
+    assert result["supportedTypesDocument"] == "Old"
+    assert server._capability_snapshot(scope)["supportedTypesDocument"] == "Old"
+
+
+def test_desktop_placement_and_shape_edits_do_not_request_a_link_visibility_scan(
     named_session_pair,
     monkeypatch,
 ):
@@ -4797,25 +4850,48 @@ def test_ordinary_desktop_value_edit_does_not_request_a_link_visibility_scan(
         lambda _delay, callback: callbacks.append(callback),
     )
     desktop = FakeDoc("Desktop")
-    obj = types.SimpleNamespace(
-        Document=desktop, getTypeIdOfProperty=lambda _name: "App::PropertyPlacement"
-    )
-    server_module._DocumentObserver(server).slotChangedObject(obj, "Placement")
+    native_types = {"Placement": "App::PropertyPlacement", "Shape": "Part::PropertyPartShape"}
+    obj = types.SimpleNamespace(Document=desktop, getTypeIdOfProperty=native_types.__getitem__)
+    observer = server_module._DocumentObserver(server)
+    observer.slotChangedObject(obj, "Placement")
+    observer.slotChangedObject(obj, "Shape")
     assert callbacks == []
     assert server._link_visibility_epoch == server._checked_link_visibility_epoch
 
 
-def test_named_probe_cannot_publish_after_its_deadline(named_session_pair):
+def test_timed_out_named_refresh_cannot_replace_the_cache(named_session_pair, monkeypatch):
     server, ((alpha, first, scope), _) = named_session_pair
-    doc = FakeDoc("Owned")
-    doc.FileName = str(first / "model.FCStd")
-    doc.supportedTypes = lambda: ["Part::Feature"]
-    FC_STATE["documents"] = {doc.Name: doc}
-    server.claim_opened_document(doc, scope)
-    probe = server._probe_capabilities(scope, None)
-    with pytest.raises(protocol.ToolError, match="timed out before publishing"):
-        server._publish_capability_probe(probe, scope, deadline_mono=0.0)
-    assert server._require_agent_session(alpha).discovery.probe is None
+    old, delayed = FakeDoc("Old"), FakeDoc("Delayed")
+    for doc in (old, delayed):
+        doc.FileName = str(first / f"{doc.Name}.FCStd")
+        doc.supportedTypes = lambda: ["Part::Feature"]
+        FC_STATE["documents"][doc.Name] = doc
+        server.claim_opened_document(doc, scope)
+    probe_types = server._probe_capabilities
+    server._publish_capability_probe(probe_types(scope, old.Name), scope)
+    entered, release = threading.Event(), threading.Event()
+    waker = _reset_dispatcher_for_tests()
+
+    def blocked_probe(project, document):
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return probe_types(project, document)
+
+    monkeypatch.setattr(server, "_probe_capabilities", blocked_probe)
+    monkeypatch.setattr(server_module, "_PREFLIGHT_TIMEOUT_S", 0.05)
+    try:
+        result = server.dispatch(
+            validated_view("server/discover", {"refresh": True, "document": "Delayed"}),
+            f"agent:{alpha}",
+            "alpha",
+        )["result"]
+        assert entered.is_set()
+        assert result["refreshError"]["code"] == protocol.GUI_DISPATCH_STUCK
+        assert result["supportedTypesDocument"] == "Old"
+    finally:
+        release.set()
+        waker.join()
+    assert server._capability_snapshot(scope)["supportedTypesDocument"] == "Old"
 
 
 def test_grant_ancestry_preserves_unavailable_grant_root_for_local_diagnostics(

@@ -401,6 +401,7 @@ _LINK_NEUTRAL_PROPERTY_TYPES = frozenset(
         "App::PropertyLength",
         "App::PropertyPlacement",
         "App::PropertyVector",
+        "Part::PropertyPartShape",
     }
 )
 
@@ -562,8 +563,20 @@ def _working_folder_required(message: str, *, path: str | None = None) -> ToolEr
 class _CapabilityProbe:
     snapshot: dict
     visibility: _ProjectVisibility
-    epoch: tuple[int, int]
+    epoch: int
+    link_epoch: int
     source_path: str | None
+
+
+class _ProbeLinkVisibilityPending(ToolError):
+    """A link event needs a GUI visibility check before using a candidate."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            VALIDATION_FAILED,
+            "Linked document visibility changed. Retry the refresh.",
+            {"reason": "project_changed"},
+        )
 
 
 @dataclass
@@ -925,7 +938,7 @@ class Server:
         )
         self._capabilities_epoch = 0
         self._capabilities_lock = threading.Lock()
-        self._owned_document_updates: dict[tuple[str, str], tuple[_DocEntry, int]] = {}
+        self._owned_document_updates: dict[tuple[str, str], tuple[_DocEntry, bool]] = {}
         self._owned_document_update_scheduled = False
         self._link_visibility_epoch = 0
         self._checked_link_visibility_epoch = 0
@@ -1692,18 +1705,26 @@ class Server:
                 if session_id is None and not self.require_agent_sessions:
                     self._publish_documents_updated(None)
                 elif session_id is not None:
-                    self._queue_owned_document_update(session_id, name, entry)
+                    self._queue_owned_document_update(session_id, name, entry, invalidate=bump)
             except Exception:
                 pass  # observer callbacks must never raise into FreeCAD
 
-    def _queue_owned_document_update(self, session_id: str, name: str, entry: _DocEntry) -> None:
-        """Mark an owned document dirty without walking the native model."""
+    def _queue_owned_document_update(
+        self, session_id: str, name: str, entry: _DocEntry, *, invalidate: bool
+    ) -> None:
+        """Queue a document update, keeping activation separate from model changes."""
         with self._state_lock, self._capabilities_lock:
             session = self._agent_sessions.get(session_id)
             if session is None:
                 return
-            session.discovery.epoch += 1
-            self._owned_document_updates[session_id, name] = (entry, session.discovery.epoch)
+            if invalidate:
+                session.discovery.epoch += 1
+            key = (session_id, name)
+            previous = self._owned_document_updates.get(key)
+            self._owned_document_updates[key] = (
+                entry,
+                invalidate or bool(previous and previous[1]),
+            )
         self._schedule_owned_document_updates()
 
     def _queue_link_visibility_check(self) -> None:
@@ -1787,9 +1808,10 @@ class Server:
                     entry.visible_to_session = visible
                     probe = session.discovery.probe
                     if probe and probe.snapshot.get("supportedTypesDocument") == name:
-                        session.discovery.probe = (
-                            replace(probe, source_path=source_path) if visible else None
-                        )
+                        if not visible:
+                            session.discovery.probe = None
+                        elif probe.source_path != source_path:
+                            session.discovery.probe = replace(probe, source_path=source_path)
         finally:
             with self._capabilities_lock:
                 for key, update in updates.items():
@@ -1999,63 +2021,63 @@ class Server:
             "refreshError": refresh_error,
         }
 
+    def _wait_for_capability_work(self, fn: Callable[[], Any], timeout: float) -> Any:
+        outcome = gui_dispatch.dispatch_to_gui(
+            fn,
+            timeout=timeout,
+            operation_name="discover:refresh",
+            on_finished=lambda _outcome: self._maybe_finish_draining(),
+        )
+        if outcome.error is not None:
+            if outcome.stuck is not None:
+                raise _stuck_tool_error(outcome)
+            raise ToolError(
+                GUI_DISPATCH_FAILED,
+                f"capability refresh failed: {outcome.error}",
+                {"traceback": outcome.traceback} if outcome.traceback else None,
+            )
+        return outcome.value
+
     def _refresh_capabilities(
         self, document: str | None, *, project: _ProjectScope | None = None
     ) -> tuple[dict, dict | None]:
-        """Refresh shared or session-owned types on the GUI thread.
-
-        The shared refresh publishes only after a successful dispatcher outcome.
-        A named refresh publishes in its own GUI turn so a later job in another
-        session cannot invalidate it. Its cache write uses the same deadline.
-        """
+        """Commit a probe only after its GUI work succeeds and its scope is verified."""
         project = project or self._project
         deadline = time.monotonic() + _PREFLIGHT_TIMEOUT_S
 
         def candidate() -> _CapabilityProbe | ToolError:
             try:
-                probe = self._probe_capabilities(project, document)
-                if project.session_id is not None:
-                    self._publish_capability_probe(probe, project, deadline_mono=deadline)
-                return probe
+                return self._probe_capabilities(project, document)
             except ToolError as exc:
                 return exc
 
         with self._direct_gui_scope("discover:refresh") as rejection:
             if rejection is not None:
                 return {}, {"code": GUI_DISPATCH_FAILED, "message": rejection.error}
-            outcome = gui_dispatch.dispatch_to_gui(
-                candidate,
-                timeout=_PREFLIGHT_TIMEOUT_S,
-                operation_name="discover:refresh",
-                on_finished=lambda _outcome: self._maybe_finish_draining(),
-            )
-            if outcome.error is not None:
-                if outcome.stuck is not None:
-                    stuck_error = _stuck_tool_error(outcome)
-                    return {}, {
-                        "code": stuck_error.code,
-                        "message": stuck_error.message,
-                        "details": stuck_error.details,
-                    }
-                error: dict = {
-                    "code": GUI_DISPATCH_FAILED,
-                    "message": f"capability refresh failed: {outcome.error}",
-                }
-                if outcome.traceback:
-                    error["details"] = {"traceback": outcome.traceback}
-                return {}, error
-            probe = outcome.value
-            if not isinstance(probe, (_CapabilityProbe, ToolError)):
-                return {}, {
-                    "code": GUI_DISPATCH_FAILED,
-                    "message": "capability refresh returned an invalid snapshot",
-                }
             try:
+                probe = self._wait_for_capability_work(candidate, _PREFLIGHT_TIMEOUT_S)
                 if isinstance(probe, ToolError):
                     raise probe
-                if project.session_id is not None:
-                    return self._read_completed_session_probe(probe, project), None
-                return self._publish_capability_probe(probe, project), None
+                if not isinstance(probe, _CapabilityProbe):
+                    raise ToolError(
+                        GUI_DISPATCH_FAILED, "capability refresh returned an invalid snapshot"
+                    )
+                while True:
+                    try:
+                        return self._publish_capability_probe(probe, project), None
+                    except _ProbeLinkVisibilityPending:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise ToolError(
+                                GUI_DISPATCH_FAILED,
+                                "Capability refresh timed out while checking linked documents.",
+                            ) from None
+                        # Reuse the deferred check to distinguish an actual visibility
+                        # transition from unrelated structural work. No candidate is
+                        # published if this second GUI wait fails.
+                        self._wait_for_capability_work(
+                            self._flush_owned_document_updates, remaining
+                        )
             except ToolError as exc:
                 error = {"code": exc.code, "message": exc.message}
                 if exc.details is not None:
@@ -2131,12 +2153,11 @@ class Server:
             path_in_root(path, grant.root) for grant in visibility.folders
         )
 
-    def _capability_epoch(self, project: _ProjectScope) -> tuple[int, int]:
-        """Read probe and link-visibility generations under the server locks."""
+    def _capability_epoch(self, project: _ProjectScope) -> int:
+        """Read the matching probe generation under the server locks."""
         if project.session_id is None:
-            return self._capabilities_epoch, 0
-        session = self._require_agent_session(project.session_id)
-        return session.discovery.epoch, self._link_visibility_epoch
+            return self._capabilities_epoch
+        return self._require_agent_session(project.session_id).discovery.epoch
 
     def _probe_capabilities(self, project: _ProjectScope, document: str | None) -> _CapabilityProbe:
         """Probe the admitted scope on the GUI thread and record its visibility policy."""
@@ -2144,6 +2165,7 @@ class Server:
         with self._state_lock, self._capabilities_lock:
             visibility = self._checked_project_visibility(project, roots)
             epoch = self._capability_epoch(project)
+            link_epoch = self._link_visibility_epoch
         if document is not None:
             doc = self.require_document(document, project=project)
         else:
@@ -2157,7 +2179,7 @@ class Server:
             if doc is None and project.restricted
             else _capture_static_capabilities(doc)
         )
-        return _CapabilityProbe(snapshot, visibility, epoch, source_path)
+        return _CapabilityProbe(snapshot, visibility, epoch, link_epoch, source_path)
 
     def _check_probe_visibility(
         self,
@@ -2175,25 +2197,7 @@ class Server:
                 {"reason": "project_changed"},
             )
 
-    def _read_completed_session_probe(
-        self, probe: _CapabilityProbe, project: _ProjectScope
-    ) -> dict:
-        """Return the completed GUI read if its grant and file policy still permit it."""
-        roots = self._capture_allowed_roots()
-        source_visible = self._capability_source_in_scope(
-            probe.snapshot, probe.source_path, probe.visibility, isolated=True
-        )
-        with self._state_lock, self._capabilities_lock:
-            self._check_probe_visibility(probe, project, roots, source_visible)
-            if probe.epoch[0] != self._capability_epoch(project)[0]:
-                raise ToolError(
-                    VALIDATION_FAILED, "Open documents changed during the probe. Retry the refresh."
-                )
-        return copy.deepcopy(probe.snapshot)
-
-    def _publish_capability_probe(
-        self, probe: _CapabilityProbe, project: _ProjectScope, *, deadline_mono: float | None = None
-    ) -> dict:
+    def _publish_capability_probe(self, probe: _CapabilityProbe, project: _ProjectScope) -> dict:
         """Publish a successful probe only if its source is still in scope."""
         roots = self._capture_allowed_roots()
         source_visible = self._capability_source_in_scope(
@@ -2209,10 +2213,12 @@ class Server:
                 raise ToolError(
                     VALIDATION_FAILED, "Open documents changed during the probe. Retry the refresh."
                 )
-            if deadline_mono is not None and time.monotonic() >= deadline_mono:
-                raise ToolError(
-                    GUI_DISPATCH_FAILED, "Capability refresh timed out before publishing."
-                )
+            if (
+                project.session_id is not None
+                and probe.link_epoch != self._link_visibility_epoch
+                and self._checked_link_visibility_epoch != self._link_visibility_epoch
+            ):
+                raise _ProbeLinkVisibilityPending()
             current = self._current_project(project.session_id)
             if probe.visibility == self._project_visibility(current, roots):
                 if project.session_id is None:
@@ -2268,13 +2274,15 @@ class Server:
             snapshot, probe.source_path, probe.visibility, isolated=True
         )
         with self._state_lock, self._capabilities_lock:
+            update = self._owned_document_updates.get(
+                (session_id, snapshot.get("supportedTypesDocument"))
+            )
             if (
                 cache.probe is not probe
                 or cache.epoch != epoch
                 or link_epoch != self._link_visibility_epoch
                 or link_epoch != self._checked_link_visibility_epoch
-                or (session_id, snapshot.get("supportedTypesDocument"))
-                in self._owned_document_updates
+                or (update is not None and update[1])
                 or not source_visible
                 or not self._request_project_is_valid(project)
                 or roots.configured != self._configured_roots()
