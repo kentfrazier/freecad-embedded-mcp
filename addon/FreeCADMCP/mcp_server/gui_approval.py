@@ -11,6 +11,14 @@ from PySide import QtCore, QtWidgets
 from .protocol import CONSENT_DENIED, ToolError
 
 _CANCEL_CHECK_MS = 100
+_FOLDER_TRUST_WARNING = (
+    "Only approve folders you trust. Opening an .FCStd file can execute "
+    "embedded Python with your user permissions."
+)
+
+
+def _tr(text: str) -> str:
+    return QtWidgets.QApplication.translate("FreeCADMCP", text)
 
 
 def confirm_operation(
@@ -34,6 +42,41 @@ def confirm_operation(
     return approved
 
 
+def confirm_agent_session(
+    gui: Any,
+    label: str,
+    reason: str,
+    *,
+    directory: str | None,
+    show_warning: bool,
+    cancel_event: threading.Event,
+    timeout_s: float,
+) -> tuple[bool, bool]:
+    """Approve a temporary session and its optional initial folder together."""
+    message = _tr('An MCP client requests a temporary session named "{session}".').format(
+        session=label if label.isprintable() else repr(label)
+    )
+    if directory is not None:
+        message += "\n\n" + _tr("Project folder and subfolders (read and write)") + "\n"
+        message += directory if directory.isprintable() else repr(directory)
+    message += "\n\n" + _tr("Reason") + "\n"
+    message += reason if reason.isprintable() else repr(reason)
+    if show_warning:
+        message += "\n\n" + _tr(_FOLDER_TRUST_WARNING)
+    return _confirm(
+        gui,
+        message,
+        title=_tr("FreeCAD MCP — Session Request"),
+        approve_text=_tr("Approve Session and Folder")
+        if directory is not None
+        else _tr("Allow Once"),
+        cancel_event=cancel_event,
+        timeout_s=timeout_s,
+        warning=show_warning,
+        checkbox_text=_tr("Don't show this warning again") if show_warning else None,
+    )
+
+
 def confirm_project_folder(
     gui: Any,
     directory: str,
@@ -46,14 +89,9 @@ def confirm_project_folder(
     timeout_s: float | None = None,
 ) -> tuple[bool, bool]:
     """Ask for a folder grant and return the decision and warning preference."""
-    translate = QtWidgets.QApplication.translate
-
-    def tr(text: str) -> str:
-        return translate("FreeCADMCP", text)
-
     folder = directory if directory.isprintable() else repr(directory)
     if session_label is None:
-        message = tr(
+        message = _tr(
             "Approve this folder and its subfolders for all authenticated MCP clients?\n\n"
             "{folder}\n\n"
             "The grant lasts until you revoke it or stop the MCP server. "
@@ -61,30 +99,27 @@ def confirm_project_folder(
             "Discarding unsaved changes and running submitted Python still require approval."
         ).format(folder=folder)
     else:
-        message = tr(
+        message = _tr(
             "Approve this folder and its subfolders for agent session {session}?\n\n"
             "{folder}\n\n"
             "The agent can load, edit, save and export models, including overwriting files. "
             "Discarding unsaved changes still requires approval."
         ).format(session=session_label, folder=folder)
     if reason is not None:
-        message += "\n\n" + tr("Reason from the MCP client") + "\n"
+        message += "\n\n" + _tr("Reason from the MCP client") + "\n"
         message += reason if reason.isprintable() else repr(reason)
     if show_warning:
-        message += "\n\n" + tr(
-            "Only approve folders you trust. Opening an .FCStd file can execute "
-            "embedded Python with your user permissions."
-        )
+        message += "\n\n" + _tr(_FOLDER_TRUST_WARNING)
     return _confirm(
         gui,
         message,
-        title=tr("Approve Project Folder"),
-        approve_text=tr("Approve Project Folder"),
+        title=_tr("Approve Project Folder"),
+        approve_text=_tr("Approve Project Folder"),
         cancel_event=cancel_event,
         timeout_s=timeout_s,
         parent=parent,
         warning=show_warning,
-        checkbox_text=tr("Don't show this warning again") if show_warning else None,
+        checkbox_text=_tr("Don't show this warning again") if show_warning else None,
     )
 
 

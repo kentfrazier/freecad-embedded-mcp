@@ -376,7 +376,10 @@ def test_agent_credentials_scope_resources_across_connections(tmp_path, monkeypa
         beta_token = server.agent_session_token(beta)
         assert alpha_token != beta_token
         shared_token = load_settings(config)["local_token"]
-        assert request(shared_token, "server/discover")[0] == 401
+        status, result, _ = request(shared_token, "server/discover")
+        assert status == 200
+        assert result["result"]["capabilities"] == {"tools": {"listChanged": False}}
+        assert "freecadSnapshot" not in result["result"]
         assert request(alpha, "server/discover")[0] == 401
         for token, identity in ((alpha_token, alpha), (beta_token, beta)):
             state = inventory(token)
@@ -559,3 +562,224 @@ def test_replaced_saved_directory_requires_a_fresh_grant(tmp_path):
         assert server.project_status(session)["projectFolders"] == [str(folder)]
     finally:
         server.stop()
+
+
+def test_profile_token_can_request_only_a_locally_approved_temporary_session(tmp_path, monkeypatch):
+    config = tmp_path / "settings.json"
+    config.write_text(json.dumps({"port": 0, "require_agent_sessions": True}), encoding="utf-8")
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    waker = ts._reset_dispatcher_for_tests()
+    profile_token = server.connection_token()
+    tool_name = "request_agent_session"
+    prompts = []
+    approved = False
+
+    def confirm(_gui, label, reason, *, directory, **_kwargs):
+        prompts.append((label, reason, directory))
+        return approved, False
+
+    monkeypatch.setattr(ts.server_module.gui_approval, "confirm_agent_session", confirm)
+
+    def post(method, params=None, *, name=None, credential=profile_token):
+        body, headers = _modern(method, 7, params)
+        if name is not None:
+            headers["Mcp-Name"] = name
+        headers["Authorization"] = f"Bearer {credential}"
+        return _post(server._http, body, headers)
+
+    def call(arguments, *, credential=profile_token):
+        return post(
+            "tools/call",
+            {"name": tool_name, "arguments": arguments},
+            name=tool_name,
+            credential=credential,
+        )
+
+    try:
+        _, discovery, _ = _read_json(post("server/discover"))
+        assert discovery["result"]["capabilities"] == {"tools": {"listChanged": False}}
+        assert "freecadSnapshot" not in discovery["result"]
+        assert _read_json(post("server/discover", {"refresh": True}))[0] == 404
+        _, listed, _ = _read_json(post("tools/list"))
+        assert [tool["name"] for tool in listed["result"]["tools"]] == [tool_name]
+        for method, params, name in (
+            ("resources/list", {}, None),
+            ("resources/read", {"uri": "freecad://documents"}, "freecad://documents"),
+            ("subscriptions/listen", {}, None),
+            ("tools/call", {"name": "inspect_documents"}, "inspect_documents"),
+            ("tools/call", {"name": "request_project_folder"}, "request_project_folder"),
+        ):
+            assert _read_json(post(method, params, name=name))[0] == 404
+
+        args = {"label": "Plate design", "reason": "Collaborate on the plate"}
+        assert _read_json(call({**args, "persistent": True}))[0] == 400
+        assert prompts == []
+        declined = _read_sse(call(args))[-1]["result"]
+        assert declined["structuredContent"]["error"]["code"] == "CONSENT_DENIED"
+        assert server.agent_sessions() == []
+
+        approved = True
+        response = call(args)
+        assert "no-store" in response.getheader("Cache-Control")
+        result = _read_sse(response)[-1]["result"]
+        session = result["structuredContent"]
+        token = result["_meta"]["org.freecad-mcp/sessionToken"]
+        assert token != profile_token
+        assert token not in repr(result["content"]) and token not in repr(session)
+        assert session["sessionLabel"] == "Plate design"
+        assert session["persistent"] is False
+        assert not server.agent_session_is_persistent(session["sessionId"])
+        assert server.project_status(session["sessionId"])["projectFolders"] == []
+        assert prompts == [
+            ("Plate design", "Collaborate on the plate", None),
+            ("Plate design", "Collaborate on the plate", None),
+        ]
+
+        _, listed, _ = _read_json(post("tools/list", credential=token))
+        assert "inspect_documents" in {tool["name"] for tool in listed["result"]["tools"]}
+        assert tool_name not in {tool["name"] for tool in listed["result"]["tools"]}
+        assert _read_json(call(args, credential=token))[0] == 404
+        inventory = _read_sse(
+            post(
+                "tools/call",
+                {"name": "inspect_documents"},
+                name="inspect_documents",
+                credential=token,
+            )
+        )[-1]["result"]["structuredContent"]
+        assert inventory["sessionId"] == session["sessionId"]
+        assert inventory["projectFolders"] == inventory["documents"] == []
+    finally:
+        server.stop()
+        waker.join()
+
+
+@pytest.mark.parametrize("revision", ["2025-03-26", "2025-11-25"])
+def test_legacy_enrollment_metadata_and_credential_scope(tmp_path, monkeypatch, revision):
+    config = tmp_path / "settings.json"
+    config.write_text(json.dumps({"port": 0, "require_agent_sessions": True}), encoding="utf-8")
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    waker = ts._reset_dispatcher_for_tests()
+    profile_token = server.connection_token()
+    monkeypatch.setattr(
+        ts.server_module.gui_approval, "confirm_agent_session", lambda *_a, **_kw: (True, False)
+    )
+
+    def initialize(token):
+        auth = {"Authorization": f"Bearer {token}"}
+        status, body, headers = _read_json(_post(server._http, _initialize(revision), auth))
+        assert status == 200
+        assert ("resources" in body["result"]["capabilities"]) == (token != profile_token)
+        session_headers = {**auth, "Mcp-Session-Id": headers["mcp-session-id"]}
+        initialized = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        response = _post(server._http, initialized, session_headers)
+        assert response.status == 202
+        response.read()
+        return session_headers
+
+    try:
+        request_headers = initialize(profile_token)
+        list_call = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+        _, listing, _ = _read_json(_post(server._http, list_call, request_headers))
+        assert [tool["name"] for tool in listing["result"]["tools"]] == ["request_agent_session"]
+        request_call = {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "request_agent_session",
+                "arguments": {"label": "Legacy modeler", "reason": "Edit a model"},
+            },
+        }
+        response = _post(server._http, request_call, request_headers)
+        assert "no-store" in response.getheader("Cache-Control")
+        result = _read_sse(response)[-1]["result"]
+        token = result["_meta"]["org.freecad-mcp/sessionToken"]
+        assert token not in repr(result["content"])
+        reused = {**request_headers, "Authorization": f"Bearer {token}"}
+        assert _read_json(_post(server._http, list_call, reused))[0] == 404
+
+        model_headers = initialize(token)
+        _, listing, _ = _read_json(_post(server._http, list_call, model_headers))
+        tool_names = {tool["name"] for tool in listing["result"]["tools"]}
+        assert "inspect_documents" in tool_names and "request_agent_session" not in tool_names
+    finally:
+        server.stop()
+        waker.join()
+
+
+@pytest.mark.parametrize("decision", ["approve", "decline", "replaced", "overlapping"])
+def test_agent_enrollment_and_initial_project_grant_are_atomic(tmp_path, monkeypatch, decision):
+    config = tmp_path / "settings.json"
+    config.write_text(
+        json.dumps({"port": 0, "allowed_roots": [str(tmp_path)], "require_agent_sessions": True}),
+        encoding="utf-8",
+    )
+    project = tmp_path / "project"
+    project.mkdir()
+    server = ts.server_module.Server(settings_path=config)
+    server.bind()
+    waker = ts._reset_dispatcher_for_tests()
+    profile_token = server.connection_token()
+    prompts = []
+    if decision == "overlapping":
+        existing = server.create_agent_session("Current owner")
+        server.approve_project_folder(str(project), session_id=existing)
+    before = server.agent_sessions()
+
+    def confirm(_gui, label, reason, *, directory, show_warning, **_kwargs):
+        prompts.append((label, reason, directory, show_warning))
+        if decision == "replaced":
+            project.rename(tmp_path / "original-project")
+            project.mkdir()
+        return decision != "decline", False
+
+    monkeypatch.setattr(ts.server_module.gui_approval, "confirm_agent_session", confirm)
+    monkeypatch.setattr(
+        ts.server_module, "load_settings", lambda: {"show_project_trust_warning": True}
+    )
+
+    def call(tool, arguments, token):
+        body, headers = _modern("tools/call", 1, {"name": tool, "arguments": arguments})
+        headers["Mcp-Name"] = tool
+        headers["Authorization"] = f"Bearer {token}"
+        return _read_sse(_post(server._http, body, headers))[-1]["result"]
+
+    try:
+        result = call(
+            "request_agent_session",
+            {"label": "Plate modeler", "reason": "Edit the plate", "path": str(project)},
+            profile_token,
+        )
+        if decision != "approve":
+            error = result["structuredContent"]["error"]
+            assert error["code"] == "CONSENT_DENIED"
+            assert (
+                error["details"]["reason"]
+                == {
+                    "decline": "declined",
+                    "replaced": "target_changed",
+                    "overlapping": "project_overlap",
+                }[decision]
+            )
+            assert server.agent_sessions() == before
+            assert "org.freecad-mcp/sessionToken" not in result["_meta"]
+            if decision == "overlapping":
+                assert not prompts
+            return
+
+        session = result["structuredContent"]
+        token = result["_meta"]["org.freecad-mcp/sessionToken"]
+        assert session["persistent"] is False
+        assert session["projectRoot"] == str(project)
+        assert session["projectFolders"] == [str(project)]
+        inventory = call("inspect_documents", {}, token)["structuredContent"]
+        assert inventory["sessionId"] == session["sessionId"]
+        assert inventory["projectRoot"] == str(project)
+        assert inventory["projectFolders"] == [str(project)]
+        assert prompts == [("Plate modeler", "Edit the plate", str(project), True)]
+    finally:
+        server.stop()
+        waker.join()
