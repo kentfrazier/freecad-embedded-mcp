@@ -2,7 +2,7 @@ name: test
 
 on:
   push:
-    branches: [main, embedded-mcp]
+    branches: [hardened]
   pull_request:
 
 jobs:
