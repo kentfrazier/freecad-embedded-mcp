@@ -45,7 +45,7 @@ The repository also ships an installable agent skill (`skills/freecad-mcp/`) tha
 - `tests/` — pytest suite mirroring the source; runs headless with stubs (no FreeCAD install needed).
 - `examples/cantilever_fem.py` — manual, stdlib-only MCP client demo (not a test).
 - `examples/native_contract_probe.py` — stdlib-only probe client that drives live FreeCAD through the server. Default mode verifies the native contract. `--dev` and `--sweep` use macOS crash recovery for development and constraint-form sweeps.
-- `skills/freecad-mcp/` — the agent skill (`SKILL.md` + 16 `references/` files); distributed from the repo via `npx skills add kentfrazier/freecad-embedded-mcp`, not packaged with the add-on.
+- `skills/freecad-mcp/` — the agent skill (`SKILL.md` + 16 `references/` files). Install it from `https://github.com/kentfrazier/freecad-embedded-mcp/tree/hardened/skills/freecad-mcp`. The skill ships separately from the add-on.
 - `.native-contract/` — generated probe journal and artifacts; gitignored, never commit.
 - `.github/workflows/test.yml` — CI gate.
 - `assets/` — demo images referenced by README.
@@ -116,14 +116,14 @@ Every completion MUST pass both ruff gates. Run `uv run ruff check .` and `uv ru
 - `mcp_server/input_aliases.py` — liberal-input normalization: closed alias tables (`build_table`) and the request walker (`normalize_arguments`) that tool normalizers run at dispatch, before schema validation, consent, and task storage (see `TOOL_DESIGN.md`).
 - `mcp_server/object_validation.py` — mutation gate and geometry reports. `mcp_server/tasks.py` — task store. `mcp_server/subscriptions.py` — connection-scoped bounded queues. `mcp_server/settings.py` — atomic, fail-closed settings (`port`, `local_token`, `token`, `session_request_seed`, `auto_start`, `remote_enabled`, `allowed_ips`, `allowed_roots`, `recovery_enabled`, `recovery_directory`, `allow_scripts`, `show_project_trust_warning`, `require_agent_sessions`). `mcp_server/ip_parse.py` — strict `allowed_ips` parsing.
 - `mcp_server/tools/` — `documents`, `import_model`, `objects`, `geometry`, `sketch`, `features`, `parameters`, `export`, `view`, `fem`, `script`, and `recovery`.
-- `pyproject.toml` — pytest config plus the ruff lint/format rules. `package.xml` — Addon Manager manifest (repo `kentfrazier/freecad-embedded-mcp`, branch `main`, FreeCAD range 1.1.3–26.3.99). `README.md` — install, handshake, and tool docs. `skills/freecad-mcp/SKILL.md` — agent-skill entry point.
+- `pyproject.toml` — pytest config plus the ruff lint/format rules. `package.xml` — Addon Manager manifest (repo `kentfrazier/freecad-embedded-mcp`, branch `hardened`, FreeCAD range 1.1.3–26.3.99). `README.md` — install, handshake, and tool docs. `FORK.md` — upstream comparison and contribution links. `skills/freecad-mcp/SKILL.md` — agent-skill entry point.
 
 ## Runtime/Tooling Preferences
 
 - Package manager: **uv** (lockfile committed; keep `uv lock --check` green).
 - Python `>= 3.11`; pinned `3.11` locally (`.python-version`) and in CI.
 - **Zero runtime dependencies** — the add-on runs inside FreeCAD's bundled Python. Do not add any. The dev group is pytest and ruff only.
-- Distribution: the add-on ships via git and the FreeCAD Addon Manager (`package.xml`); no wheel is built or published — `pyproject.toml` is a virtual package with no build system.
+- Distribution uses the fork’s `hardened` branch via git and the FreeCAD Addon Manager (`package.xml`). The fork’s `main` mirrors upstream `main`. The `pyproject.toml` is a virtual package with no build system.
 
 ## Testing & QA
 

@@ -2,13 +2,18 @@
 
 FreeCAD add-on that embeds a Model Context Protocol server inside FreeCAD. MCP clients connect over bearer-authenticated HTTP. FreeCAD listens on loopback by default and supports opt-in network access.
 
-This fork adds stable FreeCAD 26.3 support, bearer authentication on loopback, file access restrictions, and confirmation in FreeCAD for sensitive operations. Python execution is opt-in and requires confirmation for each call. [Upstream FreeCAD Embedded MCP](https://github.com/bradsjm/freecad-embedded-mcp)
+## About this fork
+
+We forked FreeCAD Embedded MCP to address security concerns around local authentication, file access, and approval of sensitive operations. The goal is to contribute these changes upstream. The `hardened` branch is available for users who want to run the changes while that work is in progress.
+
+[Install the maintained fork](#install-the-add-on) · [Compare with the current upstream release](FORK.md) · [Upstream project](https://github.com/bradsjm/freecad-embedded-mcp)
 
 ## Contents
 
-- [Demo](#demo)
+- [Original demos](#original-demos)
 - [Install the add-on](#install-the-add-on)
 - [Work in approved project folders](#work-in-approved-project-folders)
+- [Give agents separate sessions](#give-agents-separate-sessions)
 - [Endpoint and security](#endpoint-and-security)
 - [Protocol surface](#protocol-surface)
 - [Connecting an MCP client](#connecting-an-mcp-client)
@@ -45,9 +50,9 @@ The upstream rewrite **embeds the MCP server in FreeCAD's own process**, so clie
 
 ## Install the add-on
 
-Install the fork's `main` branch through FreeCAD's Add-on Manager, or copy the add-on into FreeCAD's `Mod` directory. The server supports FreeCAD 1.1.3 and later 1.1.x releases, plus stable FreeCAD 26.3.x releases. It runs inside FreeCAD's bundled Python 3.11 or newer.
+Install the fork’s `hardened` branch through FreeCAD’s Add-on Manager, or copy the add-on into your user `Mod` directory. The server supports FreeCAD 1.1.3 and later 1.1.x releases, plus stable FreeCAD 26.3.x releases. It runs inside FreeCAD’s bundled Python 3.11 or newer.
 
-If you're switching from another FreeCAD MCP installation, remove that copy and its custom repository entry first. The add-ons use the same workbench name.
+If you already run upstream FreeCAD MCP or an older fork installation, stop the MCP server and remove that add-on copy before installing `hardened`. Both versions register the same workbench. If you added the old copy as a custom repository, remove that entry and add the source below. Keep your FreeCAD profile and models.
 
 ### Install with the Add-on Manager
 
@@ -59,11 +64,14 @@ If you're switching from another FreeCAD MCP installation, remove that copy and 
    | Field | Value |
    | --- | --- |
    | Repository URL | `https://github.com/kentfrazier/freecad-embedded-mcp` |
-   | Branch | `main` |
+   | Branch | `hardened` |
 
 5. Confirm with **OK** and close Preferences.
 6. Open **Tools → Addon Manager**.
-7. Select the fork in the source filter, search for **FreeCAD MCP**, and click **Install**.
+7. Select the fork’s custom repository in the source filter, search for **FreeCAD MCP**, and click **Install**.
+8. Restart FreeCAD. Use the same custom repository for Add-on Manager updates.
+
+The Add-on Manager takes the repository URL and branch as separate fields. [FreeCAD custom repository guide](https://freecad.github.io/Website/dev/academy/guides/reference/)
 
 ### Install manually
 
@@ -93,19 +101,21 @@ The returned path takes precedence over the examples above. A manual copy must p
 Copy or symlink the add-on directory:
 
 ```bash
-git clone --branch main https://github.com/kentfrazier/freecad-embedded-mcp.git
+git clone --branch hardened --single-branch https://github.com/kentfrazier/freecad-embedded-mcp.git
 cd freecad-embedded-mcp
 
 # Copy (Linux, FreeCAD 26.3)
 mkdir -p ~/.local/share/FreeCAD/v26-3/Mod/
 cp -r addon/FreeCADMCP ~/.local/share/FreeCAD/v26-3/Mod/
 
-# Symlink (macOS, FreeCAD 1.1) — updates automatically with the repository
+# Symlink (macOS, FreeCAD 1.1)
 mkdir -p ~/Library/Application\ Support/FreeCAD/v1-1/Mod/
 ln -s "$(pwd)/addon/FreeCADMCP" ~/Library/Application\ Support/FreeCAD/v1-1/Mod/FreeCADMCP
 ```
 
-Restart FreeCAD after installing. The Add-on Manager represents compatibility as a single range, so the server checks the supported release families at startup.
+Restart FreeCAD after installing. For manual updates, shut down FreeCAD and pull the latest `hardened` commit. If you installed a copy, replace that copy with the updated `addon/FreeCADMCP` directory before restarting. A symlink uses the updated checkout directly.
+
+The Add-on Manager represents compatibility as a single range, so the server checks the supported release families at startup.
 
 Select **MCP Addon** from the workbench list to see the add-on UI.
 
@@ -419,17 +429,19 @@ Prefer structured mutation tools when they cover the operation. Successful scrip
 
 The repository ships an [agent skill](skills/freecad-mcp/SKILL.md). It teaches coding agents how to drive this server: the tool contract, FreeCAD modeling patterns, geometry validation, FEM, and export. It complements the MCP connection: the agent still talks to `http://127.0.0.1:9876/mcp`, while the skill explains how to use the tools effectively.
 
-[`npx skills`](https://github.com/vercel-labs/skills) is the official installer for the open agent skills ecosystem. It requires Node.js and supports Claude Code, Codex, Cursor, and more than 75 other agents.
+The examples use the fork’s `hardened` branch directly. The installer supports Claude Code, Codex, and other agents. Check its current Node.js requirement before running it. [Skills CLI reference](https://github.com/vercel-labs/skills/blob/main/docs/commands.md)
 
 ```bash
+skill_source=https://github.com/kentfrazier/freecad-embedded-mcp/tree/hardened/skills/freecad-mcp
+
 # List the skill without installing
-npx skills add kentfrazier/freecad-embedded-mcp --list
+npx skills add "$skill_source" --list
 
 # Install interactively (auto-detects installed agents; symlinks by default)
-npx skills add kentfrazier/freecad-embedded-mcp
+npx skills add "$skill_source"
 
 # Install globally to specific agents, non-interactive
-npx skills add kentfrazier/freecad-embedded-mcp --skill freecad-mcp -g -a claude-code -a codex -y
+npx skills add "$skill_source" -g -a claude-code -a codex -y
 ```
 
 Project installs land in `./<agent>/skills/` (for example `.claude/skills/`). Global installs use `~/<agent>/skills/` for all projects when `-g` is set. The CLI symlinks to one canonical copy by default; pass `--copy` when symlinks are not available.
@@ -437,7 +449,7 @@ Project installs land in `./<agent>/skills/` (for example `.claude/skills/`). Gl
 To use the skill once without installing:
 
 ```bash
-npx skills use kentfrazier/freecad-embedded-mcp --skill freecad-mcp --agent claude-code
+npx skills use kentfrazier/freecad-embedded-mcp@freecad-mcp --agent claude-code
 ```
 
 Manage an installed skill with:
